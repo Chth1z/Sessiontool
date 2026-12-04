@@ -201,7 +201,7 @@ details.acct-dd div>button.tab.on{background:var(--bg);box-shadow:none}
 .bucket h2{font-size:11.5px;font-weight:600;color:var(--faint);letter-spacing:.1em;margin:30px 0 6px 14px}
 
 /* 一行一个会话。整行可点的链接铺在最底下，右下角的按钮浮在它上面 */
-.row{display:block;padding:12px 14px 9px;border-radius:12px;margin-left:calc(var(--d,0)*28px);position:relative;transition:background-color .14s,box-shadow .14s}
+.row{display:block;padding:12px 14px 9px;border-radius:12px;margin-left:calc(var(--d,0)*28px);position:relative;content-visibility:auto;contain-intrinsic-size:auto 88px;transition:background-color .14s,box-shadow .14s}
 .row:hover,.row:has(.cover:focus){background:var(--panel);box-shadow:0 0 0 1px var(--line),var(--lift)}
 .row:after{content:"";position:absolute;left:0;top:14px;bottom:14px;width:3px;border-radius:2px;background:var(--c);opacity:0;transform:scaleY(.4);transition:opacity .16s,transform .2s var(--ease)}
 .row:hover:after,.row:has(.cover:focus):after{opacity:1;transform:none}
@@ -291,8 +291,8 @@ mark.cur{background:var(--cur)}
 .files li a:hover b{text-decoration:underline}
 .files small{color:var(--faint);margin-left:10px}
 
-/* 一轮对话：你的消息 → 过程（可折起）→ 最终答复，左侧一条竖线把它们串起来 */
-.turn{margin:38px 0}
+/* 一轮对话：你的消息 → 过程（可折起）→ 最终答复，左侧一条竖线把它们串起来；离屏轮次按需布局绘制 */
+.turn{margin:38px 0;content-visibility:auto;contain-intrinsic-size:auto 320px}
 .msg{display:flex;gap:14px;margin:14px 0;scroll-margin-top:82px}
 .av{flex:none;width:30px;height:30px;border-radius:50%;display:grid;place-items:center;font-size:12.5px;font-weight:700;color:var(--on-accent)}
 .asst{--sc:var(--claude)}
@@ -445,8 +445,8 @@ details.fold.flash,details.tool.flash,.sent.flash{border-radius:10px;animation:g
 .statusbox{margin-top:14px;padding:10px 14px;border:1px solid var(--line);border-radius:11px;background:var(--panel);font-size:13px}
 .statusbox b{font-weight:600}
 .statusbox p{margin:4px 0 0;color:var(--mut)}
-.go{display:block;margin-top:14px;padding:9px;border-radius:10px;background:var(--fg);color:var(--bg);text-align:center;text-decoration:none;font-weight:600;font-size:13.5px;transition:opacity .14s}
-.go:hover{opacity:.88}
+.dbody .go{display:block;margin-top:14px;padding:9px;border-radius:10px;background:var(--fg);color:var(--bg);text-align:center;text-decoration:none;font-weight:600;font-size:13.5px;transition:opacity .14s}
+.dbody .go:hover{opacity:.88}
 .dbody section{margin-top:26px}
 .dbody h3{margin:0 0 8px;font-size:11px;font-weight:600;color:var(--faint);letter-spacing:.1em}
 .field{margin:10px 0}
@@ -558,6 +558,7 @@ table.grid td:first-child{max-width:18em;overflow:hidden;text-overflow:ellipsis}
 .quota{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px;margin-top:14px}
 .qcard{padding:11px 13px;border:1px solid var(--line);border-radius:11px;background:var(--bg)}
 .qh{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}
+.qh-who{display:inline-flex;align-items:center;gap:6px;min-width:0}
 .qh small{font-size:11px;color:var(--faint)}
 .meter{display:grid;grid-template-columns:44px minmax(0,1fr) auto;align-items:center;gap:8px;margin:5px 0;font-size:12px}
 .meter .ml{color:var(--mut)}
@@ -604,8 +605,8 @@ ol.toplist b{grid-column:2;grid-row:1/span 2;align-self:center;font-variant-nume
 @keyframes beat{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--ok) 55%,transparent)}70%,100%{box-shadow:0 0 0 6px transparent}}
 .ib.spin .ic{animation:spin .7s linear infinite}
 .shimmer{animation:shimmer 1.1s linear infinite}
-/* 换主题的一瞬间让颜色过渡，平时不带 */
-.theming,.theming *{transition:background-color .3s,color .3s,border-color .3s,fill .3s,stroke .3s!important}
+/* 换主题的一瞬间只对主要容器做颜色过渡，避免在数万节点的长会话上触发全树 * 过渡重算 */
+.theming,.theming body,.theming aside,.theming nav,.theming main,.theming .bar,.theming .filters,.theming .card,.theming .big,.theming .kpi,.theming .row,.theming .msg .body,.theming .digest-box,.theming .quip-card,.theming details.fold,.theming pre,.theming code,.theming .drawer,.theming .modal{transition:background-color .28s,color .28s,border-color .28s!important}
 
 @media(prefers-reduced-motion:no-preference){
   /* 页面之间切换：整体淡入淡出，侧栏原地不动，会话/统计滑块在文字下方平滑滑动，点开的那条标题长成新页面的大标题 */
@@ -626,7 +627,7 @@ ol.toplist b{grid-column:2;grid-row:1/span 2;align-self:center;font-variant-nume
   .session h1{view-transition-name:title}
 
   .live.on i{animation:beat 2.4s ease-out infinite}
-  #list:not(.still) .row{animation:rise .38s var(--ease) both;animation-delay:calc(var(--i,0)*22ms)}
+  #list:not(.still) .row.stagger{animation:rise .38s var(--ease) both;animation-delay:calc(var(--i,0)*22ms)}
   .hs,.turn.new,.day.new{animation:rise .32s var(--ease) both}
   .toast{animation:rise .24s var(--ease)}
   .find{animation:pop .18s var(--ease)}
@@ -643,6 +644,7 @@ ol.toplist b{grid-column:2;grid-row:1/span 2;align-self:center;font-variant-nume
 @media print{
   .layout>nav,.shell>aside,.bar,.find,.toasts,.floats,.progress,.copy,.cc,.live,.newpill,.tip,.filters{display:none!important}
   .shell,.layout,.shell>main,.session main{display:block!important;height:auto!important;overflow:visible!important}
+  .row,.turn{content-visibility:visible!important}
   .page{max-width:none!important;padding:0!important}
   pre{max-height:none}
 }

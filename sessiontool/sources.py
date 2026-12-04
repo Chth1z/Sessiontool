@@ -15,6 +15,41 @@ EMAIL_EXACT = re.compile(r'^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$')
 GEMINI_CLI_EMAIL = re.compile(r'(?:applyAuthResult:\s*email=|authenticated successfully as\s+)([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})')
 
 
+def _scandir(path):
+    try:
+        return os.scandir(path)
+    except OSError:
+        return None
+
+
+def _walk_matching(root, pred):
+    """用 os.scandir 递归遍历文件，复用 DirEntry.stat()（Windows 上零额外 stat 系统调用）。"""
+    stack = [root]
+    while stack:
+        d = stack.pop()
+        it = _scandir(d)
+        if it is None:
+            continue
+        with it:
+            for e in it:
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(e.path)
+                    elif e.is_file(follow_symlinks=False) and pred(e.name):
+                        st = e.stat(follow_symlinks=False)
+                        yield e.path, st.st_size, st.st_mtime_ns
+                except OSError:
+                    continue
+
+
+def _stat_file(path):
+    try:
+        st = os.stat(path)
+        return st.st_size, st.st_mtime_ns
+    except OSError:
+        return None
+
+
 def gemini_app_dirs():
     """Antigravity 桌面应用本地配置目录（用于读取登录邮箱元数据 app_storage.json）。"""
     home = os.path.expanduser('~')
@@ -94,8 +129,9 @@ class _FileCache:
     def __init__(self):
         self._items = {}
 
-    def get(self, path, loader):
-        stamp = _file_stamp(path)
+    def get(self, path, loader, stamp=None):
+        if stamp is None:
+            stamp = _file_stamp(path)
         if stamp is None:
             return None
         hit = self._items.get(path)
@@ -106,12 +142,13 @@ class _FileCache:
         return val
 
     def prune(self, keep):
-        for p in [p for p in self._items if p not in keep]:
-            del self._items[p]
+        if len(self._items) > len(keep):
+            for p in [p for p in self._items if p not in keep]:
+                del self._items[p]
 
 
 class _StampCache:
-    """按一组文件的状态指纹缓存聚合结果：任何文件没变动时直接返回上次值。"""
+    """按一组文件的状态指纹缓存聚合结果：任何文件没变动时直接返回上次值（保持对象引用不变）。"""
 
     def __init__(self, initial):
         self._stamp = None
@@ -119,6 +156,13 @@ class _StampCache:
 
     def load(self, paths, builder):
         stamp = tuple((p, _file_stamp(p)) for p in paths if p)
+        if self._stamp == stamp:
+            return self._value
+        self._value = builder()
+        self._stamp = stamp
+        return self._value
+
+    def load_stamped(self, stamp, builder):
         if self._stamp == stamp:
             return self._value
         self._value = builder()
@@ -146,11 +190,14 @@ class Sources:
         self.profile = profile or os.path.join(os.environ.get('CLAUDE_CONFIG_DIR') or user, '.claude.json')
         self.home = os.path.abspath(home or os.environ.get('SESSIONTOOL_HOME') or os.path.join(user, '.sessiontool'))
         self._manifests = _FileCache()
+        self._manifests_agg = _StampCache({})
         self._sidecars = _FileCache()
+        self._sidecars_agg = _StampCache(({}, {}))
         self._threads = _StampCache({})
         self._gemini = _StampCache({})
         self._gemini_projects = _StampCache({})
         self._hints = _StampCache(({}, {}))
+        self._plan_usage = _StampCache([])
 
     def gemini_dirs(self):
         """Gemini（Antigravity 应用与 CLI）的数据目录 → [(目录, 来源)]。
@@ -170,65 +217,168 @@ class Sources:
                 dirs.append((d, origin))
         return dirs
 
+    def transcripts_with_stat(self):
+        """[(路径, 来源, size, mtime_ns)]：用 os.scandir 一次性收集各来源记录与文件状态，避免重复 stat。"""
+        out = []
+        # Claude：projects/<项目>/*.jsonl 与 projects/<项目>/<会话>/subagents/*.jsonl
+        it = _scandir(self.root)
+        if it is not None:
+            with it:
+                for proj in it:
+                    try:
+                        if not proj.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    pit = _scandir(proj.path)
+                    if pit is None:
+                        continue
+                    with pit:
+                        for e in pit:
+                            try:
+                                if e.is_file(follow_symlinks=False):
+                                    if e.name.endswith('.jsonl'):
+                                        st = e.stat(follow_symlinks=False)
+                                        out.append((e.path, 'claude', st.st_size, st.st_mtime_ns))
+                                elif e.is_dir(follow_symlinks=False):
+                                    sit = _scandir(os.path.join(e.path, 'subagents'))
+                                    if sit is not None:
+                                        with sit:
+                                            for se in sit:
+                                                if se.name.endswith('.jsonl') and se.is_file(follow_symlinks=False):
+                                                    st = se.stat(follow_symlinks=False)
+                                                    out.append((se.path, 'claude', st.st_size, st.st_mtime_ns))
+                            except OSError:
+                                continue
+        # Codex：sessions/**/rollout-*.jsonl 与 archived_sessions/**/rollout-*.jsonl
+        is_rollout = lambda n: n.startswith('rollout-') and n.endswith('.jsonl')
+        for sub in ('sessions', 'archived_sessions'):
+            for p, sz, mt in _walk_matching(os.path.join(self.codex, sub), is_rollout):
+                out.append((p, 'codex', sz, mt))
+        # Gemini（Antigravity）：<dir>/brain/*/.system_generated/logs/transcript_full.jsonl（回退 transcript.jsonl）
+        for d, _ in self.gemini_dirs():
+            bit = _scandir(os.path.join(d, 'brain'))
+            if bit is None:
+                continue
+            with bit:
+                for conv in bit:
+                    try:
+                        if not conv.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    logs = os.path.join(conv.path, '.system_generated', 'logs')
+                    full = os.path.join(logs, 'transcript_full.jsonl')
+                    info = _stat_file(full)
+                    if info is not None:
+                        out.append((full, 'gemini', info[0], info[1]))
+                    else:
+                        compact = os.path.join(logs, 'transcript.jsonl')
+                        info = _stat_file(compact)
+                        if info is not None:
+                            out.append((compact, 'gemini', info[0], info[1]))
+        out.sort(key=lambda x: x[0])
+        return out
+
     def transcripts(self):
         """[(路径, 来源)]：Claude Code、Codex 和 Gemini（Antigravity）的会话记录。"""
-        claude = (glob.glob(os.path.join(self.root, '*', '*.jsonl'))
-                  + glob.glob(os.path.join(self.root, '*', '*', 'subagents', '*.jsonl')))
-        codex = (glob.glob(os.path.join(self.codex, 'sessions', '**', 'rollout-*.jsonl'), recursive=True)
-                 + glob.glob(os.path.join(self.codex, 'archived_sessions', '**', 'rollout-*.jsonl'), recursive=True))
-        gemini = []
-        for d, _ in self.gemini_dirs():
-            for conv in glob.glob(os.path.join(d, 'brain', '*')):
-                logs = os.path.join(conv, '.system_generated', 'logs')
-                full = os.path.join(logs, 'transcript_full.jsonl')
-                if os.path.isfile(full):
-                    gemini.append(full)
-                else:
-                    compact = os.path.join(logs, 'transcript.jsonl')
-                    if os.path.isfile(compact):
-                        gemini.append(compact)
-        return sorted([(p, 'claude') for p in claude] + [(p, 'codex') for p in codex] + [(p, 'gemini') for p in gemini])
+        return [(p, src) for p, src, _, _ in self.transcripts_with_stat()]
 
     def app_sessions(self):
         """应用的会话清单：{sessionId: 记录}。记录里补上 _account、_org（清单所在的子目录，也就是登录的账号和组织）
         和 _store（multi-claude 的配置名）。一个会话在多处出现时（multi-claude 的配置常从普通应用复制而来）取最近活动的那份。"""
-        out, seen = {}, set()
+        entries = []
+        is_manifest = lambda n: n.startswith('local_') and n.endswith('.json')
         for d, name in self.stores:
-            def parse_manifest(p, base=d, store_name=name):
-                r = read_json(p)
-                if not isinstance(r, dict) or not r.get('sessionId') or not r.get('cliSessionId'):
-                    return None
-                rel = os.path.relpath(os.path.dirname(p), base).split(os.sep)
-                rel = (rel + ['', ''])[:2] if rel != ['.'] else ['', '']
-                return dict({k: r[k] for k in KEEP if k in r}, _account=rel[0], _org=rel[1], _store=store_name)
+            for p, sz, mt in _walk_matching(d, is_manifest):
+                entries.append((p, (mt, sz), d, name))
+        entries.sort(key=lambda x: x[0])
+        stamp = tuple((p, st, name) for p, st, _, name in entries)
 
-            for p in glob.glob(os.path.join(d, '**', 'local_*.json'), recursive=True):
+        def build():
+            out, seen = {}, set()
+            for p, st, base, store_name in entries:
                 seen.add(p)
-                r = self._manifests.get(p, parse_manifest)
+
+                def parse_manifest(path, b=base, sn=store_name):
+                    r = read_json(path)
+                    if not isinstance(r, dict) or not r.get('sessionId') or not r.get('cliSessionId'):
+                        return None
+                    rel = os.path.relpath(os.path.dirname(path), b).split(os.sep)
+                    rel = (rel + ['', ''])[:2] if rel != ['.'] else ['', '']
+                    return dict({k: r[k] for k in KEEP if k in r}, _account=rel[0], _org=rel[1], _store=sn)
+
+                r = self._manifests.get(p, parse_manifest, st)
                 if not r:
                     continue
                 old = out.get(r['sessionId'])
                 if not old or (r.get('lastActivityAt') or 0) >= (old.get('lastActivityAt') or 0):
                     out[r['sessionId']] = r
-        self._manifests.prune(seen)
-        return out
+            self._manifests.prune(seen)
+            return out
+
+        return self._manifests_agg.load_stamped(stamp, build)
 
     def claude_sidecars(self):
         """Claude Code CLI 的旁路状态：(后台任务 {sessionId: {name, state}}, 自定义标题 {sessionId: title})。
         在 claude agents 里按 Ctrl+X（或 claude rm）删除后台会话时，jobs/<jobId>/state.json 会被删掉，但 .jsonl 原样保留。"""
-        jobs, titles, seen = {}, {}, set()
-        for p in glob.glob(os.path.join(self.jobs, '*', 'state.json')):
-            seen.add(p)
-            r = self._sidecars.get(p, read_json)
-            if isinstance(r, dict) and isinstance(r.get('sessionId'), str) and r['sessionId']:
-                jobs[r['sessionId']] = {'name': str(r.get('name') or '').strip(), 'state': str(r.get('state') or '')}
-        for p in glob.glob(os.path.join(self.root, '*', '*', 'custom-title.json')):
-            seen.add(p)
-            r = self._sidecars.get(p, read_json)
-            if isinstance(r, dict) and 'customTitle' in r:
-                titles[os.path.basename(os.path.dirname(p))] = str(r.get('customTitle') or '').strip()
-        self._sidecars.prune(seen)
-        return jobs, titles
+        job_files, title_files = [], []
+        jit = _scandir(self.jobs)
+        if jit is not None:
+            with jit:
+                for e in jit:
+                    try:
+                        if not e.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    sp = os.path.join(e.path, 'state.json')
+                    info = _stat_file(sp)
+                    if info is not None:
+                        job_files.append((sp, (info[1], info[0])))
+        rit = _scandir(self.root)
+        if rit is not None:
+            with rit:
+                for proj in rit:
+                    try:
+                        if not proj.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    pit = _scandir(proj.path)
+                    if pit is None:
+                        continue
+                    with pit:
+                        for e in pit:
+                            try:
+                                if not e.is_dir(follow_symlinks=False):
+                                    continue
+                            except OSError:
+                                continue
+                            tp = os.path.join(e.path, 'custom-title.json')
+                            info = _stat_file(tp)
+                            if info is not None:
+                                title_files.append((tp, (info[1], info[0]), e.name))
+        job_files.sort()
+        title_files.sort()
+        stamp = (tuple(job_files), tuple((p, st) for p, st, _ in title_files))
+
+        def build():
+            jobs, titles, seen = {}, {}, set()
+            for p, st in job_files:
+                seen.add(p)
+                r = self._sidecars.get(p, read_json, st)
+                if isinstance(r, dict) and isinstance(r.get('sessionId'), str) and r['sessionId']:
+                    jobs[r['sessionId']] = {'name': str(r.get('name') or '').strip(), 'state': str(r.get('state') or '')}
+            for p, st, sid in title_files:
+                seen.add(p)
+                r = self._sidecars.get(p, read_json, st)
+                if isinstance(r, dict) and 'customTitle' in r:
+                    titles[sid] = str(r.get('customTitle') or '').strip()
+            self._sidecars.prune(seen)
+            return jobs, titles
+
+        return self._sidecars_agg.load_stamped(stamp, build)
 
     def account_hints(self):
         """能确定的账号 → 邮箱：Claude Code 终端登录账号、Codex 登录账号、Antigravity 登录账号。
@@ -280,15 +430,20 @@ class Sources:
         return self._hints.load(paths, build)
 
     def codex_threads(self):
-        """Codex 的线程表 {线程 ID: 行}（标题、是否归档、模型……），在 state_<版本>.sqlite 里。
+        """Codex 的线程表 {线程 ID: 行}（标题、是否归档、模型、子代理父子关系……），在 state_<版本>.sqlite 里。
         老版本只有 session_index.jsonl，那里只有改过的名字。数据库改过才重读；读不了就当没有。"""
-        def version(p):
-            m = re.search(r'state_(\d+)\.sqlite$', p)
-            return int(m.group(1)) if m else -1
-
-        dbs = sorted(glob.glob(os.path.join(self.codex, 'state_*.sqlite')), key=version)
+        dbs = []
+        it = _scandir(self.codex)
+        if it is not None:
+            with it:
+                for e in it:
+                    m = re.fullmatch(r'state_(\d+)\.sqlite', e.name)
+                    if m:
+                        dbs.append((int(m.group(1)), e.path))
+        dbs.sort()
+        db_path = dbs[-1][1] if dbs else ''
         names = os.path.join(self.codex, 'session_index.jsonl')
-        watch = dbs[-1:] + ([dbs[-1] + '-wal'] if dbs else []) + [names]
+        watch = ([db_path, db_path + '-wal'] if db_path else []) + [names]
 
         def build():
             out = {}
@@ -303,14 +458,55 @@ class Sources:
                             out.setdefault(r['id'], {})['name'] = r['thread_name']
             except OSError:
                 pass
-            if dbs:
+            if db_path:
                 try:
-                    with readonly_sqlite(dbs[-1]) as con:
+                    with readonly_sqlite(db_path) as con:
                         con.row_factory = sqlite3.Row
+                        proj_names = {}
+                        try:
+                            for pr in con.execute('SELECT id, name FROM projects'):
+                                if pr['id'] and pr['name']:
+                                    proj_names[pr['id']] = str(pr['name']).strip()
+                        except sqlite3.Error:
+                            pass
                         for r in con.execute('SELECT * FROM threads'):
                             r = dict(r)
-                            cur = out.setdefault(r['id'], {})
+                            tid = r.get('id')
+                            if not tid:
+                                continue
+                            cur = out.setdefault(tid, {})
                             cur.update({k: v for k, v in r.items() if v is not None and (v != '' or k not in cur)})
+                            pid = r.get('project_id')
+                            if pid and pid in proj_names:
+                                cur['_project_name'] = proj_names[pid]
+                            # 兼容新版 threads.source 里的 JSON 子代理元信息与 attached_thread_parent_id
+                            src_raw = r.get('source')
+                            if isinstance(src_raw, str) and src_raw.startswith('{'):
+                                try:
+                                    sd = json.loads(src_raw)
+                                except ValueError:
+                                    sd = None
+                                ts = ((sd or {}).get('subagent') or {}).get('thread_spawn') if isinstance(sd, dict) else None
+                                if isinstance(ts, dict):
+                                    if ts.get('parent_thread_id'):
+                                        cur.setdefault('_parent', ts['parent_thread_id'])
+                                    lbl = ts.get('agent_nickname') or ts.get('agent_role') or (
+                                        str(ts.get('agent_path') or '').rsplit('/', 1)[-1])
+                                    if lbl:
+                                        cur.setdefault('_agent_name', str(lbl).strip())
+                            if r.get('attached_thread_parent_id'):
+                                cur.setdefault('_parent', r['attached_thread_parent_id'])
+                            if not cur.get('_agent_name'):
+                                lbl = r.get('agent_nickname') or r.get('agent_role') or (
+                                    str(r.get('agent_path') or '').rsplit('/', 1)[-1])
+                                if lbl:
+                                    cur['_agent_name'] = str(lbl).strip()
+                        try:
+                            for parent_id, child_id in con.execute('SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges'):
+                                if parent_id and child_id:
+                                    out.setdefault(child_id, {}).setdefault('_parent', parent_id)
+                        except sqlite3.Error:
+                            pass
                 except sqlite3.Error:
                     pass
             return out
@@ -324,7 +520,7 @@ class Sources:
         dbs = [db for db in dbs if os.path.isfile(db)]
         watch = [p for db in dbs for p in (db, db + '-wal')]
         cols = ('conversation_id', 'title', 'preview', 'workspace_uris', 'project_id', 'status', 'source',
-                'agent_name', 'parent_conversation_id', 'nesting_depth', 'killed')
+                'agent_name', 'parent_conversation_id', 'nesting_depth', 'killed', 'last_modified_time', 'group_id')
 
         def build():
             out = {}
@@ -343,6 +539,12 @@ class Sources:
                                 cur = out.setdefault(cid, {})
                                 cur.update({k: v for k, v in r.items() if v is not None and (v != '' or k not in cur)})
                         try:
+                            for cid, pid in con.execute('SELECT conversation_id, parent_id FROM conversation_parents'):
+                                if cid and pid:
+                                    out.setdefault(cid, {}).setdefault('parent_conversation_id', pid)
+                        except sqlite3.Error:
+                            pass
+                        try:
                             for cid, arch in con.execute('SELECT conversation_id, MAX(archived) FROM conversations_fts GROUP BY conversation_id'):
                                 if cid and arch:
                                     out.setdefault(cid, {})['archived'] = 1
@@ -356,7 +558,15 @@ class Sources:
 
     def gemini_projects(self):
         """Antigravity 项目配置 {project_id: {'name': 名称, 'cwd': 路径}}，位于 ~/.gemini/config/projects/*.json。"""
-        files = sorted(glob.glob(os.path.join(self.gemini, 'config', 'projects', '*.json')))
+        files = []
+        pdir = os.path.join(self.gemini, 'config', 'projects')
+        it = _scandir(pdir)
+        if it is not None:
+            with it:
+                for e in it:
+                    if e.name.endswith('.json') and e.is_file(follow_symlinks=False):
+                        files.append(e.path)
+        files.sort()
 
         def build():
             out = {}
@@ -380,11 +590,16 @@ class Sources:
 
     def plan_usage(self):
         """应用隔一会儿记一次各组织的额度用量：[(组织 ID, 毫秒时间, 5 小时窗口 %, 7 天窗口 %)]，按时间排好。"""
-        out = set()
-        for path, _ in self.apps:
-            d = read_json(os.path.join(path, 'plan-usage-history.json'))
-            for s in d.get('samples') or [] if isinstance(d, dict) else []:
-                u = s.get('u') if isinstance(s, dict) else None
-                if isinstance(u, dict) and s.get('org') and isinstance(s.get('t'), (int, float)):
-                    out.add((s['org'], int(s['t']), u.get('fh'), u.get('sd')))
-        return sorted(out, key=lambda x: x[1])
+        paths = [os.path.join(path, 'plan-usage-history.json') for path, _ in self.apps]
+
+        def build():
+            out = set()
+            for p in paths:
+                d = read_json(p)
+                for s in d.get('samples') or [] if isinstance(d, dict) else []:
+                    u = s.get('u') if isinstance(s, dict) else None
+                    if isinstance(u, dict) and s.get('org') and isinstance(s.get('t'), (int, float)):
+                        out.add((s['org'], int(s['t']), u.get('fh'), u.get('sd')))
+            return sorted(out, key=lambda x: x[1])
+
+        return self._plan_usage.load(paths, build)

@@ -1,7 +1,7 @@
 """总的统计：全部会话的用量、费用（按 API 价格估算）、缓存命中率，按天、模型、推理强度、账号、项目、时段分组；
 各账号的额度用量。结果可以直接转成 JSON，页面脚本画图。"""
 import collections
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from . import pricing
 from .util import parse_iso_local as when
@@ -29,14 +29,13 @@ def compute(cat, src='', account='', days=0):
     now = datetime.now().astimezone()
     today = now.date()
     start = today - timedelta(days=days - 1) if days else None
-    rows = cat.index.usage()
-    # 每行只算一次所属会话与费用分项；颜色按当前来源的全部时间排定（切时间范围/账号不变色，也不被其他来源挤占槽位）
-    sessions_of = [cat.by_cli.get(r['sid']) or cat.owner.get(r['file']) for r in rows]
-    parts_of = [pricing.row_parts(r) for r in rows]
+    snap = cat.usage_snapshot()
+    # 颜色按当前来源的全部时间排定（切时间范围/账号不变色，也不被其他来源挤占槽位）
     order = collections.Counter()
-    for r, s, p in zip(rows, sessions_of, parts_of):
-        if r['model'] and s and (not src or s.src == src):
-            order[r['model']] += sum(p or ()) or r['out'] / 1e6
+    for row in snap:
+        s, model, out, cost = row[0], row[4], row[7], row[13]
+        if model and (not src or s.src == src):
+            order[model] += cost or out / 1e6
     slot = {m: i for i, (m, _) in enumerate(order.most_common(SLOTS))}
 
     def keep(s):
@@ -48,43 +47,39 @@ def compute(cat, src='', account='', days=0):
     day_model = collections.defaultdict(lambda: collections.defaultdict(lambda: [0.0, 0]))
     hours = [[0] * 24 for _ in range(7)]
     active, sess_seen = set(), set()
-    for r, s, p in zip(rows, sessions_of, parts_of):
-        if not keep(s):
+    for s, d, wd, hr, model, effort, inp, out, cr, cw, web, think, p, cost, tok in snap:
+        if (src and s.src != src) or (account and s.account != account) or d is None or (start and d < start):
             continue
-        t = when(r['ts'])
-        if not t or (start and t.date() < start):
-            continue
-        d = t.date()
-        for tally in (total, by_day[d], by_model[r['model']], by_effort[r['effort']], by_acct[s.account],
-                      by_proj[(s.src, s.proj)], by_sess[s.id]):
-            tally.add(r, p)
-        cell = day_model[d][slot.get(r['model'], SLOTS)]
-        cell[0] += sum(p) if p else 0
-        cell[1] += r['inp'] + r['out'] + r['cr'] + r['cw5'] + r['cw1h']
-        hours[t.weekday()][t.hour] += 1
+        total.add_fast(inp, out, cr, cw, web, think, p)
+        by_day[d].add_fast(inp, out, cr, cw, web, think, p)
+        by_model[model].add_fast(inp, out, cr, cw, web, think, p)
+        by_effort[effort].add_fast(inp, out, cr, cw, web, think, p)
+        by_acct[s.account].add_fast(inp, out, cr, cw, web, think, p)
+        by_proj[(s.src, s.proj)].add_fast(inp, out, cr, cw, web, think, p)
+        by_sess[s.id].add_fast(inp, out, cr, cw, web, think, p)
+        cell = day_model[d][slot.get(model, SLOTS)]
+        cell[0] += cost
+        cell[1] += tok
+        hours[wd][hr] += 1
         active.add(d)
         sess_seen.add(s.id)
-    # 提问和工具调用来自整理好的会话条目；复刻的会话只数复刻点之后的，之前的是原会话的
+    # 提问和工具调用直接取自持久化/缓存的会话按日汇总，不必把全部会话条目加载到内存
     prompts, tools, per_day_prompts = 0, 0, collections.Counter()
     by_id = {s.id: s for s in cat.sessions}
-    for s in cat.sessions:
-        if not keep(s):
-            continue
-        items = cat.content(s)['items']
-        fork = next((i for i, it in enumerate(items) if it['kind'] == 'fork'), None) if s.parent else None
-        for it in items[fork + 1:] if fork is not None else items:
-            if it['kind'] not in ('user', 'tools'):
+    kept = [s for s in cat.sessions if keep(s)]
+    sums = cat.summaries(kept)
+    for s in kept:
+        dc = sums[s.id].get('day_counts') or {}
+        for dk, (p_cnt, t_cnt) in dc.items():
+            d = date.fromisoformat(dk)
+            if start and d < start:
                 continue
-            t = when(it['ts'])
-            if not t or (start and t.date() < start):
-                continue
-            if it['kind'] == 'user':
-                prompts += 1
-                per_day_prompts[t.date()] += 1
+            if p_cnt:
+                prompts += p_cnt
+                per_day_prompts[d] += p_cnt
                 sess_seen.add(s.id)
-                active.add(t.date())
-            else:
-                tools += len(it['tools'])
+                active.add(d)
+            tools += t_cnt
     first = start or min(active, default=today)
     span = [first + timedelta(days=i) for i in range((today - first).days + 1)]
     best, cur = streaks(active, today)
@@ -123,34 +118,61 @@ def compute(cat, src='', account='', days=0):
                        for k, t in sorted(by_acct.items(), key=lambda kv: -kv[1].cost)],
         'projects': [dict(t.json(), src=k[0], proj=k[1], sessions=proj_sessions[k])
                      for k, t in sorted(by_proj.items(), key=lambda kv: -kv[1].cost)[:20]],
-        'top': [dict(t.json(), page=by_id[i].page, title=cat.content(by_id[i])['title'], proj=by_id[i].proj, src=by_id[i].src,
-                     account=(cat.account(by_id[i]) or {}).get('name', ''))
+        'top': [dict(t.json(), page=by_id[i].page, title=sums[i]['title'] if i in sums else cat.summary(by_id[i])['title'],
+                     proj=by_id[i].proj, src=by_id[i].src, account=(cat.account(by_id[i]) or {}).get('name', ''))
                 for i, t in sorted(by_sess.items(), key=lambda kv: -kv[1].cost)[:12] if i in by_id],
-        'quota': quota(cat, account) if src in ('', 'claude') else [],
+        'quota': quota(cat, account, src) if src in ('', 'claude', 'codex') else [],
     }
 
 
-def quota(cat, account=''):
-    """各账号最近一次记下的额度用量（5 小时窗口、7 天窗口），和最近 7 天里 7 天窗口用量的走势。"""
-    org_acct = {}
-    for s in cat.sessions:
-        if s.org and s.account:
-            org_acct.setdefault(s.org, s.account)
+def quota(cat, account='', src=''):
+    """各账号最近一次记下的额度用量（5 小时窗口、7 天窗口），和最近 7 天里的走势。
+    同时覆盖 Claude 桌面应用的 plan-usage-history.json 与 Codex 记录里的 rate_limits 快照。"""
     cut = (datetime.now().timestamp() - 7 * 86400) * 1000
-    latest, trend = {}, collections.defaultdict(list)
-    for org, t, fh, sd in cat.sources.plan_usage():
-        latest[org] = (t, fh, sd)
-        if t >= cut and isinstance(sd, (int, float)):
-            trend[org].append((t, sd))
     out = []
-    for org, (t, fh, sd) in latest.items():
-        key = org_acct.get(org, '')
-        if account and key != account:
-            continue
-        a = cat.accounts.get(key) or {}
-        pts = trend[org]
-        step = max(1, len(pts) // 60)          # 走势线最多留六十来个点
-        out.append({'org': org, 'account': a.get('name') or org[:8], 'email': a.get('email', ''), 't': t,
-                    'five_hour': fh, 'seven_day': sd, 'trend': pts[::step]})
+    if src in ('', 'claude'):
+        org_acct = {}
+        for s in cat.sessions:
+            if s.src == 'claude' and s.org and s.account:
+                org_acct.setdefault(s.org, s.account)
+        latest, trend = {}, collections.defaultdict(list)
+        for org, t, fh, sd in cat.sources.plan_usage():
+            latest[org] = (t, fh, sd)
+            if t >= cut and isinstance(sd, (int, float)):
+                trend[org].append((t, sd))
+        for org, (t, fh, sd) in latest.items():
+            key = org_acct.get(org, '')
+            if account and key != account:
+                continue
+            a = cat.accounts.get(key) or {}
+            pts = trend[org]
+            step = max(1, len(pts) // 60)
+            out.append({'org': org, 'src': 'claude', 'account': a.get('name') or org[:8], 'email': a.get('email', ''), 't': t,
+                        'five_hour': fh, 'seven_day': sd, 'trend': pts[::step]})
+    if src in ('', 'codex'):
+        latest_x, trend_x = {}, collections.defaultdict(list)
+        for r in cat.index.quotas('codex'):
+            dt = when(r['ts'])
+            if not dt:
+                continue
+            ms = int(dt.timestamp() * 1000)
+            owner = cat.owner.get(r['file'])
+            key = r['acct'] or (owner.account if owner else '') or 'codex'
+            fh, sd = r['fh'], r['sd']
+            prev = latest_x.get(key)
+            if not prev or ms >= prev[0]:
+                latest_x[key] = (ms, fh if fh is not None else (prev[1] if prev else None),
+                                 sd if sd is not None else (prev[2] if prev else None))
+            val = sd if isinstance(sd, (int, float)) else fh
+            if ms >= cut and isinstance(val, (int, float)):
+                trend_x[key].append((ms, val))
+        for key, (t, fh, sd) in latest_x.items():
+            if account and key != account:
+                continue
+            a = cat.accounts.get(key) or {}
+            pts = trend_x[key]
+            step = max(1, len(pts) // 60)
+            out.append({'org': 'codex:' + key, 'src': 'codex', 'account': a.get('name') or ('Codex' if key == 'codex' else key[:8]),
+                        'email': a.get('email', ''), 't': t, 'five_hour': fh, 'seven_day': sd, 'trend': pts[::step]})
     out.sort(key=lambda q: -q['t'])
     return out

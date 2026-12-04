@@ -4,7 +4,10 @@
 它再只取变了的那部分换上，不用刷新整页。
 """
 import collections
+import gzip
+import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -16,7 +19,7 @@ from . import __version__, providers, render, stats
 from .details import load_image, load_local_image, load_sent_image, load_tool
 from .export import export_html, export_markdown, safe_name
 from .index import Index
-from .sessions import Catalog, Session
+from .sessions import Catalog, Session, _LRU
 
 CSP = ("default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; "
        "connect-src 'self'; base-uri 'none'; form-action 'none'")
@@ -30,10 +33,29 @@ STATIC_TYPES = {
     'stats.js': 'text/javascript; charset=utf-8',
     'icon.svg': 'image/svg+xml',
 }
+COMPRESS_TYPES = ('text/', 'application/json', 'image/svg+xml')
 LOCAL_HOSTS = ('127.0.0.1', 'localhost', '[::1]')
 RANGES = (0, 7, 30, 90, 365)
 SOURCES = providers.PROVIDER_KEYS
 SYNCED_RE = re.compile(r'<time id="synced">[^<]*</time>')
+_ASSET_CACHE = {}
+
+
+def _static_asset(name):
+    """按文件 (mtime_ns, size) 缓存静态资源的原文、gzip 压缩版与 ETag。"""
+    path = os.path.join(render.STATIC, name)
+    st = os.stat(path)
+    stamp = (st.st_mtime_ns, st.st_size)
+    hit = _ASSET_CACHE.get(name)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    with open(path, 'rb') as f:
+        raw = f.read()
+    gz = gzip.compress(raw, compresslevel=6) if len(raw) >= 512 else None
+    etag = '"%s"' % hashlib.sha1(raw).hexdigest()[:16]
+    val = (raw, gz, etag)
+    _ASSET_CACHE[name] = (stamp, val)
+    return val
 
 
 class App:
@@ -41,9 +63,12 @@ class App:
         self.sources = sources
         self.index = Index(sources)
         self.catalog = Catalog(self.index)
-        self.pages, self.figures, self._index_cache = {}, {}, None
+        self.pages, self.figures, self._index_cache = _LRU(24), _LRU(32), None
+        self._cache_lock = threading.Lock()
         self.version = 0                    # 每发现一次变化加一，等着的事件流据此醒来
         self.cond = threading.Condition()
+        self._live_clients = 0
+        self._watch_wake = threading.Event()
 
     def refresh(self, force=False):
         if self.catalog.refresh(force=force):
@@ -52,13 +77,15 @@ class App:
                 self.cond.notify_all()
 
     def watch(self, interval=1.0):
-        """后台线程：隔一会儿和磁盘同步一次。"""
+        """后台线程：有浏览器标签页连着实时流时每秒同步一次；全部闲置时降频到 5 秒，降低空转 I/O。"""
         while True:
             try:
                 self.refresh(force=True)
             except Exception:
                 traceback.print_exc()
-            time.sleep(interval)
+            wait = interval if self._live_clients > 0 else max(interval, 5.0)
+            self._watch_wake.wait(wait)
+            self._watch_wake.clear()
 
     def wait(self, version, timeout):
         """等到有变化（或超时），返回当前的变化序号。"""
@@ -67,9 +94,9 @@ class App:
             return self.version
 
     def entries(self):
-        """[(会话, 内容, 层级, 家族最后活动时间)]：按家族最后活动倒序，复刻的会话紧跟在原会话后面。"""
+        """[(会话, 摘要, 层级, 家族最后活动时间)]：按家族最后活动倒序，复刻的会话紧跟在原会话后面。"""
         cat = self.catalog
-        info = {s.id: cat.content(s) for s in cat.sessions}
+        info = cat.summaries(cat.sessions)
         kids, roots = collections.defaultdict(list), []
         for s in cat.sessions:
             (kids[s.parent.id] if s.parent else roots).append(s)
@@ -107,17 +134,21 @@ class App:
         return html
 
     def view(self, s):
-        """会话页的各部分（标题区、对话的各块、目录、详情），按内容指纹和详情缓存。"""
+        """会话页的各部分（标题区、对话的各块、目录、详情），按内容指纹和详情缓存，并复用未变轮次的渲染缓存。"""
         cat = self.catalog
+        state = cat.state(s)
         info = cat.info(s)
         # 页面里还有标题、复刻关系、账号这些来自应用清单的信息，所以缓存要连它们一起比
-        key = (cat.state(s), json.dumps(info, sort_keys=True, ensure_ascii=False))
-        hit = self.pages.get(s.id)
+        key = (state, json.dumps(info, sort_keys=True, ensure_ascii=False))
+        with self._cache_lock:
+            hit = self.pages.get_lru(s.id)
         if hit and hit[0] == key:
             return hit[1]
-        parent = (s.parent.page, cat.content(s.parent)['title']) if s.parent else None
-        v = render.session_view(s, cat.content(s), render.ServerMode(cat.agents), parent, cat.state(s), info=info)
-        self.pages[s.id] = (key, v)
+        prev_cache = hit[1].get('turn_cache') if hit else None
+        parent = (s.parent.page, cat.summary(s.parent)['title']) if s.parent else None
+        v = render.session_view(s, cat.content(s), render.ServerMode(cat.agents), parent, state, info=info, cache=prev_cache)
+        with self._cache_lock:
+            self.pages.put_lru(s.id, (key, v))
         return v
 
     def session_html(self, s):
@@ -126,11 +157,14 @@ class App:
     def figures_for(self, src, account, days):
         """统计页的数据，按内容指纹和筛选条件缓存。"""
         key = (self.catalog.state(), src, account, days, time.strftime('%Y-%m-%d'))
-        hit = self.figures.get((src, account, days))
+        ck = (src, account, days)
+        with self._cache_lock:
+            hit = self.figures.get_lru(ck)
         if hit and hit[0] == key:
             return hit[1]
         data = stats.compute(self.catalog, src, account, days)
-        self.figures[(src, account, days)] = (key, data)
+        with self._cache_lock:
+            self.figures.put_lru(ck, (key, data))
         return data
 
 
@@ -150,19 +184,33 @@ class Handler(BaseHTTPRequestHandler):
             if app:
                 app.index.close()
 
-    def reply(self, body, ctype='text/html; charset=utf-8', status=200, cache='no-store', extra=None):
+    def _accepts_gzip(self):
+        return 'gzip' in (self.headers.get('Accept-Encoding') or '').lower()
+
+    def reply(self, body, ctype='text/html; charset=utf-8', status=200, cache='no-store', extra=None, pre_gzip=None):
         if isinstance(body, str):
             body = body.encode('utf-8')
+        headers = dict(extra or {})
+        if status == 200 and self._accepts_gzip() and ctype.startswith(COMPRESS_TYPES):
+            if pre_gzip is not None:
+                body = pre_gzip
+                headers['Content-Encoding'] = 'gzip'
+                headers['Vary'] = 'Accept-Encoding'
+            elif len(body) >= 1024:
+                body = gzip.compress(body, compresslevel=5)
+                headers['Content-Encoding'] = 'gzip'
+                headers['Vary'] = 'Accept-Encoding'
         self.send_response(status)
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', cache)
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Content-Security-Policy', CSP)
-        for k, v in (extra or {}).items():
+        for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        if body:
+            self.wfile.write(body)
 
     def reply_json(self, obj, status=200):
         self.reply(json.dumps(obj, ensure_ascii=False), 'application/json; charset=utf-8', status)
@@ -218,7 +266,10 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith('/static/'):
             name = path[8:]
             if name in STATIC_TYPES:
-                return self.reply(render.static_text(name), STATIC_TYPES[name])
+                raw, gz, etag = _static_asset(name)
+                if self.headers.get('If-None-Match') == etag:
+                    return self.reply(b'', STATIC_TYPES[name], status=304, cache='no-cache', extra={'ETag': etag})
+                return self.reply(raw, STATIC_TYPES[name], cache='no-cache', extra={'ETag': etag}, pre_gzip=gz)
             return self.not_found()
         if path == '/api/ping':
             return self.reply_json({'app': 'sessiontool', 'version': __version__})
@@ -232,8 +283,9 @@ class Handler(BaseHTTPRequestHandler):
             if not q:
                 return self.reply_json({'q': q, 'total': 0, 'sessions': []})
             groups = app.catalog.search(q, tools=arg('tools') == '1', src=src)
+            sums = app.catalog.summaries([g['session'] for g in groups])
             return self.reply_json({'q': q, 'total': sum(g['n'] for g in groups), 'sessions': [
-                {'page': g['session'].page, 'src': g['session'].src, 'title': app.catalog.content(g['session'])['title'],
+                {'page': g['session'].page, 'src': g['session'].src, 'title': sums[g['session'].id]['title'],
                  'n': g['n'], 'hits': [dict(h, time=render.fmt(h['ts'], '%m-%d %H:%M')) for h in g['hits']]} for g in groups]})
         if path == '/api/tool':
             d = load_tool(app.index, app.sources, arg('u'), arg('r') or None)
@@ -309,18 +361,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.end_headers()
         self.close_connection = True
+        app._live_clients += 1
+        app._watch_wake.set()
         last, version = None, app.version
-        while True:
-            s = app.catalog.by_page.get(page) if page else None
-            sig = app.catalog.state(s) if s or not page else 'gone'
-            if sig != last:
-                self.wfile.write(('event: %s\ndata: %s\n\n' % ('hello' if last is None else 'change',
-                                                              json.dumps({'sig': sig}))).encode('utf-8'))
-                last = sig
-            else:
-                self.wfile.write(b': ping\n\n')
-            self.wfile.flush()
-            version = app.wait(version, 20)
+        try:
+            while True:
+                s = app.catalog.by_page.get(page) if page else None
+                sig = app.catalog.state(s) if s or not page else 'gone'
+                if sig != last:
+                    self.wfile.write(('event: %s\ndata: %s\n\n' % ('hello' if last is None else 'change',
+                                                                  json.dumps({'sig': sig}))).encode('utf-8'))
+                    last = sig
+                else:
+                    self.wfile.write(b': ping\n\n')
+                self.wfile.flush()
+                version = app.wait(version, 20)
+        finally:
+            app._live_clients = max(0, app._live_clients - 1)
 
     def not_found(self):
         self.reply('没有这个页面。', 'text/plain; charset=utf-8', 404)

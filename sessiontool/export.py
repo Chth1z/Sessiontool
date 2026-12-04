@@ -67,7 +67,7 @@ class StandaloneMode:
 
 def export_html(catalog, s, images=False):
     c = catalog.content(s)
-    parent = (s.parent.page, catalog.content(s.parent)['title']) if s.parent else None
+    parent = (s.parent.page, catalog.summary(s.parent)['title']) if s.parent else None
     return render.session_page(s, c, StandaloneMode(catalog.index, catalog.sources, images), parent, info=catalog.info(s))
 
 
@@ -82,7 +82,7 @@ def safe_name(title, page):
 
 def export_to(catalog, s, folder, fmt='html', images=False):
     os.makedirs(folder, exist_ok=True)
-    path = os.path.join(folder, safe_name(catalog.content(s)['title'], s.page) + '.' + fmt)
+    path = os.path.join(folder, safe_name(catalog.summary(s)['title'], s.page) + '.' + fmt)
     text = export_markdown(catalog, s) if fmt == 'md' else export_html(catalog, s, images)
     with open(path, 'w', encoding='utf-8') as f:
         f.write(text)

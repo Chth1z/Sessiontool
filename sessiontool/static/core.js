@@ -18,12 +18,22 @@
   function $(s, r) { return (r || document).querySelector(s); }
   function $$(s, r) { return [].slice.call((r || document).querySelectorAll(s)); }
   var mainEl = $('main');
-  function mainScroller() { return mainEl && getComputedStyle(mainEl).overflowY === 'auto' ? mainEl : window; }
-  function scrollYOf() { var s = mainScroller(); return s === window ? window.scrollY : s.scrollTop; }
-  function viewHOf() { var s = mainScroller(); return s === window ? window.innerHeight : s.clientHeight; }
-  function scrollHOf() { var s = mainScroller(); return s === window ? root.scrollHeight : s.scrollHeight; }
-  function scrollToY(y) { var s = mainScroller(); if (s === window) window.scrollTo(0, y); else s.scrollTop = y; }
-  function scrollByY(dy) { var s = mainScroller(); if (s === window) window.scrollBy(0, dy); else s.scrollTop += dy; }
+  var mainIsScroller = false;
+  function refreshScroller() { mainIsScroller = !!(mainEl && getComputedStyle(mainEl).overflowY === 'auto'); }
+  refreshScroller();
+  window.addEventListener('resize', refreshScroller, { passive: true });
+  var reduceMQ = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+  var reducedMotionVal = !!(reduceMQ && reduceMQ.matches);
+  if (reduceMQ && reduceMQ.addEventListener) {
+    reduceMQ.addEventListener('change', function (e) { reducedMotionVal = e.matches; });
+  }
+  function reducedMotion() { return reducedMotionVal; }
+  function mainScroller() { return mainIsScroller ? mainEl : window; }
+  function scrollYOf() { return mainIsScroller ? mainEl.scrollTop : window.scrollY; }
+  function viewHOf() { return mainIsScroller ? mainEl.clientHeight : window.innerHeight; }
+  function scrollHOf() { return mainIsScroller ? mainEl.scrollHeight : root.scrollHeight; }
+  function scrollToY(y) { if (mainIsScroller) mainEl.scrollTop = y; else window.scrollTo(0, y); }
+  function scrollByY(dy) { if (mainIsScroller) mainEl.scrollTop += dy; else window.scrollBy(0, dy); }
   function onMainScroll(fn) {
     window.addEventListener('scroll', fn, { passive: true });
     if (mainEl) mainEl.addEventListener('scroll', fn, { passive: true });
@@ -645,7 +655,7 @@
   var ST = window.ST = {
     body: body, root: root, mainEl: mainEl, live: live, SVG: SVG, WEEK: WEEK, SRC: SRC,
     $: $, $$: $$, mainScroller: mainScroller, scrollYOf: scrollYOf, viewHOf: viewHOf, scrollHOf: scrollHOf,
-    scrollToY: scrollToY, scrollByY: scrollByY, onMainScroll: onMainScroll,
+    scrollToY: scrollToY, scrollByY: scrollByY, onMainScroll: onMainScroll, reducedMotion: reducedMotion,
     el: el, svg: svg, icon: icon, ibtn: ibtn, debounce: debounce, store: store, tab: tab, typing: typing, terms: terms,
     pad: pad, clock: clock, stamp: stamp, compact: compact, money: money, cost: cost, unpricedNote: unpricedNote,
     pct: pct, bytes: bytes, span: span, ago: ago, reveal: reveal, bulk: bulk, hue: hue, acctChip: acctChip, parse: parse,

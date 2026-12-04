@@ -18,6 +18,31 @@ import zlib
 
 from . import codex as codex_mod, gemini as gemini_mod, pricing, providers
 from .claude import is_agent_file
+from .util import parse_iso_local as local_time
+
+SUMMARY_KEYS = ('first', 'last', 'n_user', 'n_asst', 'n_tools', 'n_shots', 'n_images', 'n_sent',
+                'n_compact', 'n_branch', 'nfiles', 'first_prompt', 'last_prompt', 'usage', 'day_counts')
+CACHE_LIMIT = 48
+
+
+class _LRU(collections.OrderedDict):
+    """容量受控的轻量 LRU 缓存，避免长时间打开大量超大本地会话导致内存只增不减。"""
+
+    def __init__(self, limit=CACHE_LIMIT):
+        super().__init__()
+        self._limit = limit
+
+    def get_lru(self, key):
+        val = self.get(key)
+        if val is not None:
+            self.move_to_end(key)
+        return val
+
+    def put_lru(self, key, val):
+        self[key] = val
+        self.move_to_end(key)
+        while len(self) > self._limit:
+            self.popitem(last=False)
 
 AUTO_CONTINUE = 'I hit my usage limit while you were working'
 INTERRUPT = re.compile(r'\[Request interrupted by user[^\]]*\]')
@@ -142,9 +167,9 @@ def find_abandoned(recs, links):
     return dead
 
 
-def assemble(recs, links, own_ids, forked):
-    """按时间排好的记录 → 页面条目。"""
-    dead = find_abandoned(recs, links)
+def assemble(recs, links, own_ids, forked, has_branches=True):
+    """按时间排好的记录 → 页面条目。线性来源（Codex / Gemini）没有改写分叉，直接跳过分叉图扫描。"""
+    dead = find_abandoned(recs, links) if has_branches and links else {}
     items, tools = [], {}
     target, branch = items, None
     n_user, marked = 0, not forked
@@ -184,8 +209,9 @@ def assemble(recs, links, own_ids, forked):
                 elif blk[0] == 'res':
                     tu = tools.get(blk[1])
                     if tu:
+                        agents = list(blk[9]) if len(blk) > 9 and isinstance(blk[9], list) else ([blk[8]] if blk[8] else [])
                         tu.update(res='%s.%d' % (ref, blk[2]), preview=blk[3], size=blk[4], error=blk[6], ru=u,
-                                  imgs=['%s.%d.%d' % (ref, blk[2], j) for j in blk[5]], local=blk[7], agent=blk[8])
+                                  imgs=['%s.%d.%d' % (ref, blk[2], j) for j in blk[5]], local=blk[7], agent=blk[8], agents=agents)
                         tu['nimg'] = len(tu['imgs']) + len(tu['local'])
             if d.get('meta'):
                 continue
@@ -196,7 +222,7 @@ def assemble(recs, links, own_ids, forked):
                 target.append({'kind': 'stop', 'ts': ts})
             elif d.get('compact'):
                 target.append({'kind': 'summary', 'ts': ts, 'u': u, 'text': body})
-            elif d.get('origin') == 'task-notification' or body.startswith(NOTE_PREFIX):
+            elif d.get('origin') in ('task-notification', 'peer') or body.startswith(NOTE_PREFIX):
                 target.append({'kind': 'note', 'ts': ts, 'text': body})
             elif body.startswith(AUTO_CONTINUE):
                 target.append({'kind': 'auto', 'ts': ts})
@@ -212,7 +238,7 @@ def assemble(recs, links, own_ids, forked):
                     extra = blk[5] or {}
                     tu = {'name': blk[2], 'hint': blk[3], 'use': '%s.%d' % (ref, blk[4]), 'res': None, 'preview': '',
                           'size': 0, 'nimg': 0, 'error': False, 'u': u, 'ru': '', 'imgs': [], 'local': [], 'agent': None,
-                          'paths': extra.get('paths')}
+                          'agents': [], 'paths': extra.get('paths')}
                     tools[blk[1]] = tu
                     if 'files' in extra:        # 发给你的文件单独成一条，不埋在工具调用里
                         target.append({'kind': 'sent', 'ts': ts, 'u': u, 'caption': extra['caption'],
@@ -237,7 +263,7 @@ def assemble(recs, links, own_ids, forked):
     return items
 
 
-def stats(items):
+def stats(items, forked=False):
     prompts = [it for it in items if it['kind'] == 'user']
     stamps = [it['ts'] for it in items if it.get('ts')]
     changed = collections.OrderedDict()         # 路径 → [次数, 第一次修改的锚点]
@@ -253,6 +279,25 @@ def stats(items):
     sent = [it for it in items if it['kind'] == 'sent']
     if sent:
         names['SendUserFile'] += len(sent)
+    # 统计页按天汇总提问和工具调用次数；复刻会话只计复刻点之后的
+    day_counts = {}
+    fork_i = next((i for i, it in enumerate(items) if it['kind'] == 'fork'), None) if forked else None
+    for it in items[fork_i + 1:] if fork_i is not None else items:
+        k = it['kind']
+        if k not in ('user', 'tools'):
+            continue
+        dt = local_time(it.get('ts'))
+        if not dt:
+            continue
+        dk = dt.date().isoformat()
+        slot = day_counts.get(dk)
+        if slot is None:
+            slot = [0, 0]
+            day_counts[dk] = slot
+        if k == 'user':
+            slot[0] += 1
+        else:
+            slot[1] += len(it['tools'])
     line = lambda it: it['text'][:160].replace('\n', ' ')
     first = next((it for it in prompts if not is_meta_cmd(it['text'])), prompts[0] if prompts else None)
     # 列表里显示“最近在做什么”：取最后一条有内容的提问，跳过斜杠命令和“继续”“Try again”这类
@@ -267,7 +312,8 @@ def stats(items):
             'n_compact': sum(1 for it in items if it['kind'] == 'compact'),
             'n_branch': sum(1 for it in items if it['kind'] == 'branch'),
             'first': min(stamps) if stamps else '', 'last': max(stamps) if stamps else '',
-            'first_prompt': line(first) if first else '', 'last_prompt': line(recent) if recent else ''}
+            'first_prompt': line(first) if first else '', 'last_prompt': line(recent) if recent else '',
+            'day_counts': day_counts}
 
 
 def summary(rows):
@@ -321,8 +367,13 @@ class Catalog:
         self.lock = threading.RLock()
         self.checked = 0
         self.inputs = None
+        self._build_ver = 0
         self.sessions, self.by_page, self.by_cli, self.owner, self.agents, self.agent_labels, self.accounts = [], {}, {}, {}, {}, {}, {}
-        self._merged, self._content = {}, {}
+        self._merged, self._content = _LRU(), _LRU()
+        self._summaries = {}
+        self._disk_cache = None
+        self._usage_snap = None
+        self._state_cache = None
 
     def refresh(self, progress=None, force=False):
         """与磁盘同步，返回有没有变化。两秒内的重复调用直接跳过（force 不跳过）。"""
@@ -330,10 +381,10 @@ class Catalog:
             if not force and time.time() - self.checked < 2:
                 return False
             changed = self.index.sync(progress) > 0
-            # 清单、Codex 的线程表、账号线索、CLI 旁路文件、Gemini 元数据与项目配置都没改过时，比较起来很快
+            # 各来源元数据均按文件状态指纹缓存并保持对象引用，未变化时比较极快
             inputs = (self.sources.app_sessions(), self.sources.codex_threads(), self.sources.account_hints(),
                       self.sources.claude_sidecars(), self.sources.gemini_summaries(), self.sources.gemini_projects())
-            if changed or inputs != self.inputs:
+            if changed or self.inputs is None or any(a is not b and a != b for a, b in zip(inputs, self.inputs)):
                 self.inputs = inputs
                 self._build(*inputs)
                 changed = True
@@ -368,7 +419,7 @@ class Catalog:
 
         sessions = {}
         self._build_claude(sessions, files, apps, jobs, custom_titles, agents_of, nonempty, page)
-        self._build_codex(sessions, codex_files, threads, nonempty, page)
+        self._build_codex(sessions, codex_files, threads, agents_of, nonempty, page)
         self._build_gemini(sessions, gemini_files, gemini_meta, gemini_projs, agents_of, nonempty, page)
         for s in sessions.values():
             p = sessions.get(s.parent_id)
@@ -383,8 +434,11 @@ class Catalog:
             for i in s.cli_ids:
                 self.by_cli.setdefault(i, s)
             for a in s.agent_files:
-                if a['src'] == 'gemini':
+                if a['src'] in ('gemini', 'codex'):
                     self.by_cli.setdefault(a['cli'], s)
+        self._build_ver += 1
+        self._usage_snap = None
+        self._state_cache = None
 
     def _build_claude(self, sessions, files, apps, jobs, custom_titles, agents_of, nonempty, page):
         raw, used = {}, set()
@@ -424,39 +478,76 @@ class Catalog:
                           or fctx.get('summary') or own[-1]['title'] or None)
             cwd = r.get('cwd') or own[-1]['cwd'] or ''
             status = r.get('postTurnSummary') if isinstance(r.get('postTurnSummary'), dict) else {}
+            branches = [b.split('\x00')[-1] for b in r.get('writtenBranches') or [] if isinstance(b, str)]
+            if not branches and fctx.get('branch'):
+                branches = [fctx['branch']]
             sessions[sid] = Session(
                 id=sid, page=page(re.sub(r'^(local_|file_)', '', sid).replace('-', '')), record_title=r.get('title'),
                 file_title=file_title, cwd=cwd, proj=project(cwd), archived=archived,
                 created=r.get('createdAt') or 0, parent_id=r.get('forkedFromSessionId'), cli_ids=ids, files=own,
                 unlisted=unlisted, orphan=orphan, size=sum(f['size'] for f in own),
                 agent_files=[a for i in ids for a in agents_of.get(i, ())],
-                account=r.get('_account') or '', org=r.get('_org') or own[-1]['org'] or '', store=r.get('_store') or '',
+                account=r.get('_account') or fctx.get('account') or '', org=r.get('_org') or own[-1]['org'] or '',
+                store=r.get('_store') or '',
                 # 以下只用于“详情”：应用或 CLI 记下的设置、版本、入口和最近状态
-                model=r.get('model') or '', effort=r.get('effort') or '', permission=r.get('permissionMode') or '',
+                model=r.get('model') or fctx.get('model') or '', effort=r.get('effort') or fctx.get('effort') or '',
+                permission=r.get('permissionMode') or fctx.get('permission') or '',
                 turns=r.get('completedTurns'), version=fctx.get('version') or '', origin=entrypoint,
-                branches=[b.split('\x00')[-1] for b in r.get('writtenBranches') or [] if isinstance(b, str)],
+                branches=branches,
                 status={k: str(status.get(k) or '') for k in ('status_category', 'status_detail', 'needs_action')})
 
-    def _build_codex(self, sessions, codex_files, threads, nonempty, page):
+    def _build_codex(self, sessions, codex_files, threads, agents_of, nonempty, page):
+        parsed = []
+        codex_by_id = {}
+        parent_of = {}
         for f in codex_files:
-            if f['id'] not in nonempty:
-                continue
             ctx = json.loads(f['ctx'] or '{}')
             tid = ctx.get('sid') or f['cli']
             t = threads.get(tid) or {}
+            codex_by_id[tid] = f
+            pid = t.get('_parent') or ctx.get('parent') or ''
+            if pid:
+                parent_of[tid] = pid
+            parsed.append((f, ctx, tid, t))
+        codex_roots = []
+        for f, ctx, tid, t in parsed:
+            cur, anc, seen_p = tid, None, {tid}
+            for _ in range(8):
+                pid = parent_of.get(cur) or ''
+                if not pid or pid in seen_p:
+                    break
+                seen_p.add(pid)
+                if pid in codex_by_id:
+                    anc = pid
+                cur = pid
+            if anc:
+                self.agents[tid] = f
+                agents_of[anc].append(f)
+                lbl = (t.get('_agent_name') or ctx.get('agent_name') or t.get('name') or '').strip()
+                if lbl:
+                    self.agent_labels[tid] = lbl
+            else:
+                codex_roots.append((f, ctx, tid, t))
+        for f, ctx, tid, t in codex_roots:
+            ag_list = agents_of.get(tid, [])
+            if f['id'] not in nonempty and not any(a['id'] in nonempty for a in ag_list):
+                continue
             cwd = re.sub(r'^\\\\\?\\', '', ctx.get('cwd') or t.get('cwd') or f['cwd'] or '')     # 线程表里的带着 \\?\ 前缀
             h = tid.replace('-', '')
             t_name = (t.get('name') or '').strip()
             t_title = (t.get('title') or '').strip()
             clean_t = '' if (codex_mod.injected(t_title) or is_meta_cmd(t_title)) else first_line(t_title)
+            perm = codex_mod.clean_approval(t.get('approval_mode') or ctx.get('approval') or '')
+            proj = project(cwd) if cwd else (t.get('_project_name') or '无文件夹')
             sessions['codex_' + tid] = Session(
                 # 线程 ID 的开头是时间，挨着建的几个线程开头相同；页面编号取末尾随机的那段
                 src='codex', id='codex_' + tid, page=page(h[20:] + h[:20]),
-                record_title=t_name or f['title'] or clean_t or None, file_title=f['title'], cwd=cwd, proj=project(cwd),
+                record_title=t_name or f['title'] or clean_t or None, file_title=f['title'], cwd=cwd, proj=proj,
                 archived=bool(t.get('archived')) or 'archived_sessions' in f['path'], created=t.get('created_at_ms') or 0,
-                cli_ids=[tid], files=[f], size=f['size'], account=t.get('creator_account_id') or ctx.get('acct') or '',
+                cli_ids=[tid], files=[f], size=f['size'], agent_files=ag_list,
+                account=t.get('creator_account_id') or ctx.get('acct') or '',
                 model=t.get('model') or ctx.get('model') or '', effort=t.get('reasoning_effort') or ctx.get('effort') or '',
-                permission=t.get('approval_mode') or '', branches=[b for b in [t.get('git_branch') or ctx.get('branch')] if b],
+                permission=perm, branches=[b for b in [t.get('git_branch') or ctx.get('branch')] if b],
                 version=ctx.get('version') or t.get('cli_version') or '', origin=ctx.get('origin') or t.get('originator') or '')
 
     def _build_gemini(self, sessions, gemini_files, gemini_meta, gemini_projs, agents_of, nonempty, page):
@@ -508,11 +599,13 @@ class Catalog:
                       or '/antigravity-cli/' in f['path'].replace('\\', '/').lower())
             origin = 'antigravity-cli' if is_cli else 'antigravity'
             g_title = (m.get('title') or '').strip() or None
+            g_status = ({'status_category': 'in_progress', 'status_detail': '', 'needs_action': ''}
+                        if m.get('status') == 'CASCADE_RUN_STATUS_RUNNING' else None)
             sessions['gemini_' + cid] = Session(
                 src='gemini', id='gemini_' + cid, page=page(cid.replace('-', '')),
                 record_title=g_title, cwd=cwd, proj=proj, archived=bool(m.get('archived')),
                 cli_ids=[cid], files=[f], size=f['size'], agent_files=ag_list,
-                model=ctx.get('model') or '', effort=ctx.get('effort') or '', origin=origin)
+                model=ctx.get('model') or '', effort=ctx.get('effort') or '', origin=origin, status=g_status)
 
     def _accounts(self, sessions, emails, names):
         """会话属于哪个账号，账号叫什么。
@@ -557,18 +650,157 @@ class Catalog:
         """各份记录读到的位置。默认连子代理的记录也算：子代理在跑时，会话的用量跟着变（对话内容不变）。"""
         return tuple((f['id'], f['off']) for f in self.lineage(s) + (list(s.agent_files) if agents else []))
 
-    def spend(self, s):
+    def spend(self, s, by_file=None):
         """这个会话自己花的用量，按时间排：各份记录和它调用的子代理里、由它自己的记录编号产生的回复。
         复刻会话里从原会话带来的那段（编号是原会话的）不算，那是原会话的花费。"""
-        own = set(s.cli_ids) | {a['cli'] for a in s.agent_files if a['src'] == 'gemini'}
-        return [r for r in self.index.usage([f['id'] for f in list(s.files) + list(s.agent_files)]) if r['sid'] in own]
+        own = set(s.cli_ids) | {a['cli'] for a in s.agent_files if a['src'] in ('gemini', 'codex')}
+        fids = [f['id'] for f in list(s.files) + list(s.agent_files)]
+        if by_file is not None:
+            seen, rows = set(), []
+            for fid in fids:
+                for r in by_file.get(fid, ()):
+                    if r['sid'] in own and r['mid'] not in seen:
+                        seen.add(r['mid'])
+                        rows.append(r)
+            rows.sort(key=lambda r: r['ts'] or '')
+            return rows
+        return [r for r in self.index.usage(fids) if r['sid'] in own]
+
+    def _title_of(self, s, first_prompt):
+        return (s.record_title or s.file_title or first_prompt[:40] or '（无标题）').replace('\n', ' ')
+
+    def _pack_summary(self, c):
+        return {k: c[k] for k in SUMMARY_KEYS}
+
+    def _ensure_disk_cache(self):
+        if self._disk_cache is None:
+            self._disk_cache = self.index.load_sess_cache()
+        return self._disk_cache
+
+    def summary(self, s):
+        """轻量会话摘要（列表、统计、搜索排序、父子标题使用），优先命中内存/SQLite 持久缓存，避免装配全量条目。"""
+        with self.lock:
+            isig, sig, psig = self.signature(s, agents=False), self.signature(s), pricing.signature()
+            key = (isig, sig, psig)
+            hit = self._summaries.get(s.id)
+            if hit and hit[0] == key:
+                out = hit[1]
+                out['title'] = self._title_of(s, out['first_prompt'])
+                return out
+            full = self._content.get(s.id)
+            if full and full['isig'] == isig and full['sig'] == sig and full.get('psig') == psig:
+                out = self._pack_summary(full)
+                out['title'] = self._title_of(s, out['first_prompt'])
+                self._summaries[s.id] = (key, out)
+                return out
+            dc = self._ensure_disk_cache()
+            row = dc.get(s.id)
+            isig_s, sig_s = repr(isig), repr(sig)
+            if row and row[0] == isig_s and row[1] == sig_s and row[2] == psig:
+                try:
+                    out = json.loads(row[3])
+                    out['title'] = self._title_of(s, out['first_prompt'])
+                    self._summaries[s.id] = (key, out)
+                    return out
+                except ValueError:
+                    pass
+            c = self.content(s)
+            out = self._pack_summary(c)
+            out['title'] = c['title']
+            self._summaries[s.id] = (key, out)
+            blob = json.dumps(out, ensure_ascii=False, separators=(',', ':'))
+            dc[s.id] = (isig_s, sig_s, psig, blob)
+            self.index.save_sess_cache([(s.id, isig_s, sig_s, psig, blob)])
+            return out
+
+    def summaries(self, sessions=None):
+        """批量获取会话摘要：全冷启动时一次查完 usage 表并批量写回 SQLite 缓存，大幅降低首次加载耗时。"""
+        with self.lock:
+            sessions = self.sessions if sessions is None else list(sessions)
+            psig = pricing.signature()
+            dc = self._ensure_disk_cache()
+            out, missed = {}, []
+            for s in sessions:
+                isig, sig = self.signature(s, agents=False), self.signature(s)
+                key = (isig, sig, psig)
+                hit = self._summaries.get(s.id)
+                if hit and hit[0] == key:
+                    d = hit[1]
+                    d['title'] = self._title_of(s, d['first_prompt'])
+                    out[s.id] = d
+                    continue
+                isig_s, sig_s = repr(isig), repr(sig)
+                row = dc.get(s.id)
+                if row and row[0] == isig_s and row[1] == sig_s and row[2] == psig:
+                    try:
+                        d = json.loads(row[3])
+                        d['title'] = self._title_of(s, d['first_prompt'])
+                        self._summaries[s.id] = (key, d)
+                        out[s.id] = d
+                        continue
+                    except ValueError:
+                        pass
+                missed.append((s, isig, sig, isig_s, sig_s, key))
+            if missed:
+                # 缺失多项时一次性查完整个 usage 表，避免 N 次 GROUP BY SQLite 查询
+                by_file = None
+                if len(missed) >= 4:
+                    by_file = collections.defaultdict(list)
+                    for r in self.index.usage():
+                        by_file[r['file']].append(r)
+                to_save = []
+                for s, isig, sig, isig_s, sig_s, key in missed:
+                    recs, links = self.merged(s)
+                    items = assemble(recs, links, set(s.cli_ids), bool(s.parent), has_branches=(s.src == 'claude'))
+                    st = stats(items, bool(s.parent))
+                    rows = self.spend(s, by_file)
+                    st['nfiles'] = len(self.lineage(s))
+                    st['usage'] = summary(rows)
+                    d = self._pack_summary(st)
+                    d['title'] = self._title_of(s, d['first_prompt'])
+                    self._summaries[s.id] = (key, d)
+                    out[s.id] = d
+                    blob = json.dumps(d, ensure_ascii=False, separators=(',', ':'))
+                    dc[s.id] = (isig_s, sig_s, psig, blob)
+                    to_save.append((s.id, isig_s, sig_s, psig, blob))
+                keep = {s.id for s in self.sessions} if sessions is self.sessions else None
+                self.index.save_sess_cache(to_save, keep_ids=keep)
+            return out
+
+    def usage_snapshot(self):
+        """统计页专用的用量快照：预解包为纯元组并按当前目录版本与价目表缓存，切时间/来源/账号时零 SQL 与零字段查表。"""
+        with self.lock:
+            key = (self._build_ver, pricing.signature())
+            if self._usage_snap and self._usage_snap[0] == key:
+                return self._usage_snap[1]
+            rows = self.index.usage()
+            by_cli, owner = self.by_cli, self.owner
+            snap = []
+            for r in rows:
+                s = by_cli.get(r['sid']) or owner.get(r['file'])
+                if not s:
+                    continue
+                inp, out, cr = r['inp'], r['out'], r['cr']
+                cw5, cw1h = r['cw5'], r['cw1h']
+                cw = cw5 + cw1h
+                web, think = r['web'], r['think']
+                model, effort = r['model'], r['effort']
+                p = pricing.parts(model, r['speed'], inp, out, cr, cw5, cw1h, web)
+                t = local_time(r['ts'])
+                d = t.date() if t else None
+                cost = (p[0] + p[1] + p[2] + p[3] + p[4]) if p else 0.0
+                tok = inp + out + cr + cw
+                snap.append((s, d, t.weekday() if t else 0, t.hour if t else 0, model, effort,
+                             inp, out, cr, cw, web, think, p, cost, tok))
+            self._usage_snap = (key, snap)
+            return snap
 
     def merged(self, s, depth=0):
         """(记录, 父子关系)：父会话里更早的部分 + 自己的各份记录，去重后按时间排序。
 
         记录文件只会追加：自己的各份记录只是变长了的话，只读新增的那些行，接在上次的结果后面（会话正在进行时每秒都可能变）。"""
         sig = self.signature(s, agents=False)
-        hit = self._merged.get(s.id)
+        hit = self._merged.get_lru(s.id)
         if hit and hit['sig'] == sig:
             return hit['out'], hit['links']
         read = {f['id']: f['off'] for f in s.files}
@@ -598,7 +830,7 @@ class Catalog:
             out.append(r)
         if not grown or any(r['ts'] < tail for r in new):
             out.sort(key=lambda r: r['ts'])
-        self._merged[s.id] = {'sig': sig, 'read': read, 'out': out, 'links': links, 'seen_u': seen_u, 'seen_c': seen_c}
+        self._merged.put_lru(s.id, {'sig': sig, 'read': read, 'out': out, 'links': links, 'seen_u': seen_u, 'seen_c': seen_c})
         return out, links
 
     def _records(self, files, links, since=None):
@@ -617,29 +849,30 @@ class Catalog:
     def content(self, s):
         """一个会话整理好的条目、统计和用量，按文件状态缓存。只有子代理的记录变了时，只重算用量。"""
         with self.lock:
-            isig, sig = self.signature(s, agents=False), self.signature(s)
-            c = self._content.get(s.id)
+            isig, sig, psig = self.signature(s, agents=False), self.signature(s), pricing.signature()
+            c = self._content.get_lru(s.id)
             if not c or c['isig'] != isig:
                 recs, links = self.merged(s)
-                items = assemble(recs, links, set(s.cli_ids), bool(s.parent))
-                c = {'isig': isig, 'sig': None, 'items': items, 'nfiles': len(self.lineage(s))}
-                c.update(stats(items))
-                self._content[s.id] = c
-            if c['sig'] != sig:
+                items = assemble(recs, links, set(s.cli_ids), bool(s.parent), has_branches=(s.src == 'claude'))
+                c = {'isig': isig, 'sig': None, 'psig': None, 'items': items, 'nfiles': len(self.lineage(s))}
+                c.update(stats(items, bool(s.parent)))
+                self._content.put_lru(s.id, c)
+            if c['sig'] != sig or c.get('psig') != psig:
                 rows = self.spend(s)
                 c['usage'] = summary(rows)
                 # 每次回复的 (时间, 费用, 输出 token)，页面上按轮次加总
                 c['spend'] = [(r['ts'], sum(pricing.row_parts(r) or ()), r['out']) for r in rows]
                 c['sig'] = sig
+                c['psig'] = psig
             # 标题可以在应用里随时改，不跟着记录文件变，所以每次现取
-            c['title'] = (s.record_title or s.file_title or c['first_prompt'][:40] or '（无标题）').replace('\n', ' ')
+            c['title'] = self._title_of(s, c['first_prompt'])
             return c
 
     def info(self, s):
         """详情面板用的全部信息，可直接转成 JSON。"""
         c = self.content(s)
         current = s.cli_ids[-1]
-        link = lambda x: {'page': x.page, 'title': self.content(x)['title']}
+        link = lambda x: {'page': x.page, 'title': self.summary(x)['title']}
         prov = providers.get(s.src)
         no_app = s.unlisted or s.orphan or s.src != 'claude'
         subagents = []
@@ -672,25 +905,25 @@ class Catalog:
             return None
         with self.lock:
             sig = (f['id'], f['off'])
-            c = self._content.get('agent:' + agent_id)
+            c = self._content.get_lru('agent:' + agent_id)
             if c and c['sig'] == sig:
                 return c
             recs = [{'file': r['file'], 'off': r['off'], 'uuid': r['uuid'], 'parent': r['parent'], 'ts': r['ts'] or '',
                      'sid': r['sid'], 'kind': r['kind'], 'd': json.loads(r['data'])}
                     for r in self.index.rows(f['id']) if r['kind'] != 'link']
-            items = assemble(recs, {}, set(), False)
+            items = assemble(recs, {}, set(), False, has_branches=(f['src'] == 'claude'))
             c = {'sig': sig, 'items': items, 'nfiles': 1}
             c.update(stats(items))
             c['title'] = '子代理：' + (self.agent_labels.get(agent_id) or c['first_prompt'][:40] or agent_id)
-            self._content['agent:' + agent_id] = c
+            self._content.put_lru('agent:' + agent_id, c)
             return c
 
     def agent_owner(self, agent_id):
-        """子代理属于哪个会话。Claude 放在 <会话>/subagents/ 下；Gemini 按 conversation_summaries 的父会话归属。"""
+        """子代理属于哪个会话。Claude 放在 <会话>/subagents/ 下；Codex / Gemini 按父会话归属。"""
         f = self.agents.get(agent_id)
         if not f:
             return None
-        if f['src'] == 'gemini':
+        if f['src'] in ('gemini', 'codex'):
             return self.by_cli.get(f['cli'])
         cli = os.path.basename(os.path.dirname(os.path.dirname(f['path'])))
         return next((s for s in self.sessions if cli in s.cli_ids), None)
@@ -701,8 +934,9 @@ class Catalog:
         exact = [s for s in self.sessions if s.page == key or s.id.lower() == key]
         if exact:
             return exact
+        sums = self.summaries()
         return [s for s in self.sessions
-                if s.page.startswith(key) or key in self.content(s)['title'].lower()]
+                if s.page.startswith(key) or key in sums[s.id]['title'].lower()]
 
     def state(self, s=None):
         """内容指纹：变了就说明磁盘上有新记录。页面据此实时更新。"""
@@ -711,21 +945,26 @@ class Catalog:
                           (self.account(x) or {}).get('name'))
         if s:
             sig = (self.signature(s), meta(s))
-        else:
-            sig = tuple((x.id, meta(x), tuple((f['id'], f['off']) for f in list(x.files) + list(x.agent_files)))
-                        for x in self.sessions)
-        return '%08x' % (zlib.crc32(repr(sig).encode('utf-8')) & 0xffffffff)
+            return '%08x' % (zlib.crc32(repr(sig).encode('utf-8')) & 0xffffffff)
+        if self._state_cache is not None:
+            return self._state_cache
+        sig = tuple((x.id, meta(x), tuple((f['id'], f['off']) for f in list(x.files) + list(x.agent_files)))
+                    for x in self.sessions)
+        self._state_cache = '%08x' % (zlib.crc32(repr(sig).encode('utf-8')) & 0xffffffff)
+        return self._state_cache
 
     def search(self, query, tools=False, per_session=8, src=None):
-        """全文搜索 → [{session, n, hits}]，按会话最后活动时间倒序。src 只搜一种来源（claude / codex）。
+        """全文搜索 → [{session, n, hits}]，按会话最后活动时间倒序。src 只搜一种来源（claude / codex / gemini）。
 
         空格分开的每个词都要出现在同一条消息里。同一条消息的副本只算一次，记在最早的那个会话名下。
         """
         terms = [t.lower() for t in query.split()]
         if not terms:
             return []
-        rows = [r for r in self.index.search(terms, tools) if r['file'] in self.owner
-                and (not src or self.owner[r['file']].src == src)]
+        allow = [fid for fid, s in self.owner.items() if not src or s.src == src]
+        if not allow:
+            return []
+        rows = self.index.search(terms, tools, files=allow)
         rows.sort(key=lambda r: (self.owner[r['file']].created, r['ts'] or ''))
         seen, groups = set(), collections.OrderedDict()
         flat = lambda x: re.sub(r'\s+', ' ', x)
@@ -755,5 +994,6 @@ class Catalog:
                 g['hits'].append({'ts': r['ts'], 'who': who, 'anchor': anchor, 'pre': flat(body[max(0, i - 40):i]),
                                   'hit': body[i:i + len(term)], 'post': flat(body[i + len(term):i + len(term) + 90])})
         out = list(groups.values())
-        out.sort(key=lambda g: self.content(g['session'])['last'], reverse=True)
+        sums = self.summaries([g['session'] for g in out])
+        out.sort(key=lambda g: sums[g['session'].id]['last'], reverse=True)
         return out

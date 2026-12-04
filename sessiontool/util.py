@@ -1,5 +1,6 @@
 """各解析与统计模块共用的零依赖基础工具。"""
 import contextlib
+import functools
 import sqlite3
 from datetime import datetime
 from urllib.request import pathname2url
@@ -37,9 +38,10 @@ def is_base64_image(block):
     return src.get('type') == 'base64' and isinstance(src.get('data'), str)
 
 
+@functools.lru_cache(maxsize=65536)
 def parse_iso_local(iso):
-    """ISO-8601 时间字符串 → 本地时区 datetime；无效返回 None。"""
-    if not iso:
+    """ISO-8601 时间字符串 → 本地时区 datetime；无效返回 None。带容量受控缓存，避免统计与渲染重复解析。"""
+    if not iso or not isinstance(iso, str):
         return None
     try:
         return datetime.fromisoformat(iso.replace('Z', '+00:00')).astimezone()

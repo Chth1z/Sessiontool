@@ -112,6 +112,22 @@ ALIASES = {
 }
 
 TABLE = dict(CLAUDE, **OPENAI, **GEMINI)
+_SIG = ''
+
+
+def signature():
+    """当前价目表（含用户 prices.json 覆盖）的稳定指纹，供会话汇总缓存失效检测。"""
+    return _SIG
+
+
+def _refresh_sig():
+    global _SIG
+    import hashlib
+    raw = json.dumps(sorted(TABLE.items()), separators=(',', ':')).encode('utf-8')
+    _SIG = hashlib.sha1(raw).hexdigest()[:12]
+
+
+_refresh_sig()
 
 
 def configure(home):
@@ -125,10 +141,12 @@ def configure(home):
         with open(os.path.join(home, 'prices.json'), encoding='utf-8') as f:
             extra = json.load(f)
     except (OSError, ValueError):
+        _refresh_sig()
         return
     for k, v in extra.items() if isinstance(extra, dict) else ():
         if isinstance(v, list) and len(v) in (3, 5) and all(isinstance(x, (int, float)) for x in v):
             TABLE[k.strip().lower()] = tuple(v) if len(v) == 5 else (v[0], v[1], v[2], v[0], v[0])
+    _refresh_sig()
 
 
 def bare(model):
@@ -141,7 +159,7 @@ def bare(model):
             m = m[i:]
             break
     if m.startswith('gemini-'):
-        m = re.sub(r'(?:-tiered)?-(?:minimal|low|medium|high|xhigh|max|thinking)$', '', m)
+        m = re.sub(r'(?:-tiered)?-(?:minimal|low|medium|high|xhigh|max|ultra|thinking)$', '', m)
     for k, v in ALIASES.items():
         if m == k or m.startswith(k + '-') or m.startswith(k + '@'):
             return v + m[len(k):]
@@ -196,8 +214,30 @@ class Tally:
         if p is None:
             self.unpriced += 1 if r['inp'] or r['out'] or r['cr'] or r['cw5'] or r['cw1h'] else 0
         else:
-            for i in range(5):
-                self.parts[i] += p[i]
+            self.parts[0] += p[0]
+            self.parts[1] += p[1]
+            self.parts[2] += p[2]
+            self.parts[3] += p[3]
+            self.parts[4] += p[4]
+
+    def add_fast(self, inp, out, cr, cw, web, think, p):
+        self.n += 1
+        self.inp += inp
+        self.out += out
+        self.cr += cr
+        self.cw += cw
+        self.web += web
+        self.think += think
+        if p is None:
+            if inp or out or cr or cw:
+                self.unpriced += 1
+        else:
+            parts = self.parts
+            parts[0] += p[0]
+            parts[1] += p[1]
+            parts[2] += p[2]
+            parts[3] += p[3]
+            parts[4] += p[4]
 
     @property
     def cost(self):

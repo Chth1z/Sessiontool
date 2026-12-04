@@ -121,9 +121,20 @@ def hue(name):
     return zlib.crc32(name.encode('utf-8')) % 360
 
 
+_STATIC_CACHE = {}
+
+
 def static_text(name):
-    with open(os.path.join(STATIC, name), encoding='utf-8') as f:
-        return f.read()
+    path = os.path.join(STATIC, name)
+    st = os.stat(path)
+    stamp = (st.st_mtime_ns, st.st_size)
+    hit = _STATIC_CACHE.get(name)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    with open(path, encoding='utf-8') as f:
+        text = f.read()
+    _STATIC_CACHE[name] = (stamp, text)
+    return text
 
 
 def head(title, standalone):
@@ -369,9 +380,14 @@ class Renderer:
             badges += '<span class="badge">%d 图</span>' % t['nimg']
         if not t['res']:
             badges += '<span class="badge">无输出记录</span>'
-        sub = self.mode.agent(t['agent']) if t['agent'] else ''
-        if sub:
-            badges += '<a class="badge go" href="%s">查看子代理的过程 →</a>' % sub
+        ag_ids = t.get('agents') or ([t['agent']] if t.get('agent') else [])
+        subs = [(aid, self.mode.agent(aid)) for aid in ag_ids]
+        subs = [(aid, u) for aid, u in subs if u]
+        if len(subs) == 1:
+            badges += '<a class="badge go" href="%s">查看子代理的过程 →</a>' % subs[0][1]
+        elif len(subs) > 1:
+            for k, (_, u) in enumerate(subs, 1):
+                badges += '<a class="badge go" href="%s">子代理 %d →</a>' % (u, k)
         hint = short_path(t['hint'], self.cwd) if looks_like_path(t['hint']) else t['hint']
         attrs = self.anchor('t-', t['u']) + (' data-r="%s"' % t['ru'] if t['ru'] else '') + self.mode.tool_attrs(t)
         return ('<details class="tool"%s><summary><code>%s</code><span class="hint" title="%s">%s</span>%s</summary>%s</details>'
@@ -415,7 +431,10 @@ class Renderer:
             size = '（%s → %s tokens）' % (tokens(it['pre']), tokens(it['post'])) if it.get('pre') else ''
             return self.line('上下文已%s压缩%s' % (how, size), it['ts'])
         if k == 'note':
-            return '<details class="fold sys"><summary>系统通知 · %s</summary><pre>%s</pre></details>' % (fmt(it['ts'], '%H:%M'), esc(it['text'][:5000]))
+            lead = next((ln.strip()[:80] for ln in (it['text'] or '').splitlines() if ln.strip()), '')
+            hint = '<span class="hint">%s</span>' % esc(lead) if lead else ''
+            return '<details class="fold sys"><summary>系统通知 · %s%s</summary><pre>%s</pre></details>' % (
+                fmt(it['ts'], '%H:%M'), hint, esc(it['text'][:5000]))
         if k == 'cmd':
             return ('<details class="fold sys"><summary>本地命令 <code>%s</code> · %s</summary><pre>%s</pre></details>'
                     % (esc((it['cmd'] + ' ' + it['args']).strip()[:120]), fmt(it['ts'], '%H:%M'), esc(it['out'])))
@@ -458,39 +477,84 @@ class Renderer:
         return ('<details class="steps" open><summary title="点击折起或展开这一轮的中间过程"><b>过程</b><span>%s</span></summary>'
                 '<div class="rail">%s%s</div></details>' % (' · '.join(parts), ''.join(self.flow(t['steps'], main)), fold))
 
-    def conversation(self, items, main=True):
-        """→ 顶层块的列表：日期分隔、一轮对话、复刻点、旧分支。主对话里的块带内容指纹（记在 self.keys）。"""
+    def conversation(self, items, main=True, cache=None):
+        """→ 顶层块的列表：日期分隔、一轮对话、复刻点、旧分支。主对话里的块带内容指纹（记在 self.keys）。
+        实时更新时复用未变化前缀轮次的渲染结果，避免对上百轮超大会话从头跑 Markdown 渲染。"""
         out = []
-
-        def emit(block):
-            if block:
-                if main:
-                    block, k = keyed(block)
-                    self.keys.append(k)
-                out.append(block)
-
         turns = split_turns(items)
         # 每一轮从你的提问开始，到下一轮的提问为止；这段时间里的回复用量算这一轮的
         starts = [None if t.get('mark') else (t['prompt'] or (t['steps'] + t['finals'] + t['tail'])[0]).get('ts') for t in turns]
+        costs = [
+            None if (not main or t.get('mark')) else self.cost(starts[i], next((x for x in starts[i + 1:] if x), None))
+            for i, t in enumerate(turns)
+        ]
+        can_reuse = bool(main and cache and cache.get('agents') == len(getattr(self.mode, 'agents', ())))
+        c_turns, c_costs, c_sdays, c_edays, c_blocks, c_keys, c_tocs, c_ids = [], [], [], [], [], [], [], []
+        prev_turns = cache['turns'] if can_reuse else ()
+        reuse_ok = can_reuse
         for i, t in enumerate(turns):
-            mark = t.get('mark')
-            if mark and mark['kind'] == 'fork':
-                emit('<div class="forkline"><span>以上来自原会话 · 从这里开始是复刻后的内容</span></div>')
-                self.toc.append('<div class="d fk">复刻点</div>')
-            elif mark:
-                n = sum(1 for x in mark['items'] if x['kind'] in ('user', 'asst'))
-                emit('<details class="fold branch"><summary>改写前的旧分支（%d 条消息，应用里已不显示）· %s</summary>%s</details>'
-                     % (n, fmt(mark['ts'], '%H:%M'), ''.join(self.conversation(mark['items'], main=False))))
+            cost = costs[i]
+            sday = self.day
+            if reuse_ok and i < len(prev_turns) and cache['sdays'][i] == sday and cache['costs'][i] == cost and prev_turns[i] == t:
+                bks = cache['blocks'][i]
+                ks = cache['keys'][i]
+                tcs = cache['tocs'][i]
+                ids_i = cache['ids'][i]
+                eday = cache['edays'][i]
+                out.extend(bks)
+                self.keys.extend(ks)
+                self.toc.extend(tcs)
+                self.ids.update(ids_i)
+                self.day = eday
             else:
-                cost = self.cost(starts[i], next((x for x in starts[i + 1:] if x), None)) if main else None
-                emit(self.daymark(t['prompt'] or (t['steps'] + t['finals'] + t['tail'])[0], main))
-                parts = [self.user(t['prompt'], main)] if t['prompt'] else []
-                parts += self.flow(t['steps'], main) if t['plain'] else [self.steps(t, main, cost)]
-                for k, f in enumerate(t['finals']):
-                    last = t['plain'] and k == len(t['finals']) - 1     # 没有过程可折的一轮，费用写在答复上
-                    parts += [self.daymark(f, main), self.final(f, cost if last else None)]
-                parts += self.flow(t['tail'], main)
-                emit('<article class="turn">%s</article>' % ''.join(parts))
+                reuse_ok = False
+                toc0, ids0 = len(self.toc), len(self.ids)
+                old_ids = set(self.ids) if main else None
+                bks, ks = [], []
+
+                def emit(block):
+                    if block:
+                        if main:
+                            block, k = keyed(block)
+                            self.keys.append(k)
+                            ks.append(k)
+                        out.append(block)
+                        bks.append(block)
+
+                mark = t.get('mark')
+                if mark and mark['kind'] == 'fork':
+                    emit('<div class="forkline"><span>以上来自原会话 · 从这里开始是复刻后的内容</span></div>')
+                    self.toc.append('<div class="d fk">复刻点</div>')
+                elif mark:
+                    n = sum(1 for x in mark['items'] if x['kind'] in ('user', 'asst'))
+                    emit('<details class="fold branch"><summary>改写前的旧分支（%d 条消息，应用里已不显示）· %s</summary>%s</details>'
+                         % (n, fmt(mark['ts'], '%H:%M'), ''.join(self.conversation(mark['items'], main=False))))
+                else:
+                    emit(self.daymark(t['prompt'] or (t['steps'] + t['finals'] + t['tail'])[0], main))
+                    parts = [self.user(t['prompt'], main)] if t['prompt'] else []
+                    parts += self.flow(t['steps'], main) if t['plain'] else [self.steps(t, main, cost)]
+                    for k, f in enumerate(t['finals']):
+                        last = t['plain'] and k == len(t['finals']) - 1     # 没有过程可折的一轮，费用写在答复上
+                        parts += [self.daymark(f, main), self.final(f, cost if last else None)]
+                    parts += self.flow(t['tail'], main)
+                    emit('<article class="turn">%s</article>' % ''.join(parts))
+                tcs = self.toc[toc0:]
+                ids_i = (self.ids - old_ids) if main and len(self.ids) > ids0 else ()
+                eday = self.day
+            if main:
+                c_turns.append(t)
+                c_costs.append(cost)
+                c_sdays.append(sday)
+                c_edays.append(eday)
+                c_blocks.append(bks)
+                c_keys.append(ks)
+                c_tocs.append(tcs)
+                c_ids.append(ids_i)
+        if main:
+            self.turn_cache = {
+                'agents': len(getattr(self.mode, 'agents', ())), 'turns': c_turns, 'costs': c_costs,
+                'sdays': c_sdays, 'edays': c_edays, 'blocks': c_blocks, 'keys': c_keys, 'tocs': c_tocs, 'ids': c_ids,
+            }
         return out
 
 
@@ -541,14 +605,14 @@ def usage_tip(u):
         u['n'], num(u['tokens']), rate, extra)
 
 
-def session_view(s, c, mode, parent=None, state='', back=None, info=None):
+def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=None):
     """会话页的各部分，整页由 session_html 拼起来。服务把变了的块单独发给已经打开的页面，所以分开存放。
 
     parent: (页面编号, 标题)，仅复刻的会话有。state: 内容指纹，页面据此实时更新。
     back: (地址, 文字)，子代理页用它回到调用它的会话。info: 详情面板的数据。"""
     src = getattr(s, 'src', 'claude') or 'claude'
     r = Renderer(mode, s.cwd, src, None if back else c.get('spend'))
-    blocks = r.conversation(c['items'])
+    blocks = r.conversation(c['items'], cache=cache)
     live = not mode.standalone and not back         # 有本地服务可问、并且是一个真正的会话
     info = info or {}
     ident = info.get('id') or info.get('cli')
@@ -614,7 +678,7 @@ def session_view(s, c, mode, parent=None, state='', back=None, info=None):
     top = ''.join([head(c['title'], mode.standalone), '<body class="session"', attrs, '>', SPRITE,
                    '<div class="progress"></div><div class="layout"><nav>', nav, '</nav><main><div class="page">', bar])
     return {'title': c['title'], 'sig': state, 'top': top, 'head': head_html, 'toc': toc, 'blocks': blocks, 'keys': r.keys,
-            'info': info or None, 'standalone': mode.standalone}
+            'info': info or None, 'standalone': mode.standalone, 'turn_cache': getattr(r, 'turn_cache', None)}
 
 
 def session_html(v):
@@ -666,15 +730,15 @@ def index_row(s, c, depth, now, i, accounts):
             % (esc(ident), icon('copy'), icon('info')))
     u = c.get('usage') or {}
     spent = '<span class="spent" title="%s">%s</span>' % (esc(usage_tip(u)), cost_text(u)) if u.get('n') else ''
-    return ('<div class="row%s" data-page="%s" data-p="%s" data-t="%s" data-a="%s" data-src="%s" data-acct="%s" '
+    return ('<div class="row%s%s" data-page="%s" data-p="%s" data-t="%s" data-a="%s" data-src="%s" data-acct="%s" '
             'style="--d:%d;--i:%d;--c:hsl(%d 55%% 55%%)">'
             '<a class="cover" href="/s/%s" aria-label="%s"></a>'
             '<div class="r1"><span class="title">%s</span>%s%s<time title="%s">%s</time></div>'
             '<div class="r2">%s</div>'
             '<div class="r3"><span class="proj"><i></i>%s</span><span>%d 问</span><span>%d 答</span>%s<span>%s</span>'
             '<span class="acts">%s</span></div></div>'
-            % (' child' if depth else '', s.page, esc(s.proj), esc(c['title'].lower()), '1' if s.archived else '', s.src,
-               esc(s.account), min(depth, 3), min(i, 16), hue(s.proj), s.page, esc(c['title']),
+            % (' child' if depth else '', ' stagger' if i < 16 else '', s.page, esc(s.proj), esc(c['title'].lower()),
+               '1' if s.archived else '', s.src, esc(s.account), min(depth, 3), min(i, 16), hue(s.proj), s.page, esc(c['title']),
                esc(c['title']), acct_chip(accounts.get(s.account)), tags, fmt(c['last']), when(c['last'], now), sub,
                esc(s.proj), c['n_user'], c['n_asst'], spent, size(s.size), acts))
 

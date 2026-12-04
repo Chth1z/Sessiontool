@@ -20,10 +20,38 @@ INJECTED = re.compile(r'\s*<([\w-]+(?:\s+instructions)?)(?:\s[^>]*)?>.*</\1>\s*'
 AGENTS = re.compile(r'\s*# AGENTS\.md instructions for ')
 APPROVED_PREFIX = re.compile(r'\s*Approved command prefix saved:')
 IMAGE_TAG = re.compile(r'\s*</?image\b[^>]*>\s*')
-PATCH_FILE = re.compile(r'\*\*\* (?:Add|Update|Delete) File: ([^\r\n"\'`\\]+)')
-JS_CMD = re.compile(r'\bcmd\s*:\s*"((?:[^"\\\n]|\\.)*)"')
+PATCH_FILE_RAW = re.compile(r'\*\*\* (?:Add|Update|Delete) File: ([^\r\n]+)')
+PATCH_FILE_JS = re.compile(r'\*\*\* (?:Add|Update|Delete) File: ((?:\\(?![nrt"\'`])|[^\r\n"\'`\\])+)')
+JS_CMD = re.compile(r'\bcmd\s*:\s*(?:"((?:[^"\\\n]|\\.)*)"|\'((?:[^\'\\\n]|\\.)*)\'|`([^`\n]*)`)')
 JS_TOOL = re.compile(r'\btools\.(\w+)\s*\(')
+JS_SPAWN = re.compile(r'\b(?:tools\.spawn_agent|spawn)\s*\(')
+UUID_RE = re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b', re.I)
 SHELL_FLAGS = ('-lc', '-c', '-Command', '-command', '/c', '/C')
+
+
+def clean_approval(val):
+    """审批策略归一化：兼容字符串（never/on-request）和新版 JSON 对象（{"granular": ...}）。"""
+    if isinstance(val, dict):
+        if 'granular' in val:
+            return 'granular'
+        return next((str(k) for k in val), '')
+    if not isinstance(val, str):
+        return ''
+    s = val.strip()
+    if s.startswith('{'):
+        try:
+            d = json.loads(s)
+        except ValueError:
+            return s
+        if isinstance(d, dict):
+            return clean_approval(d)
+    return s
+
+
+def _fmt_ms(ms):
+    if not isinstance(ms, (int, float)) or ms <= 0:
+        return ''
+    return ('%.1fs' % (ms / 1000)).replace('.0s', 's') if ms >= 1000 else '%dms' % int(ms)
 
 
 def file_cli(path):
@@ -103,27 +131,59 @@ def shell_line(cmd):
     return str(cmd or '')
 
 
+def _first_meaningful(code):
+    """取 JS/脚本的第一行有效代码（跳过空行与纯注释行）。"""
+    for ln in code.splitlines():
+        s = ln.strip()
+        if s and not s.startswith('//') and not s.startswith('/*') and not s.startswith('*'):
+            return s[:120]
+    return code.strip().split('\n')[0][:120]
+
+
 def describe(name, inp):
     """工具调用 → (显示的名字, 一行提示, 改到的文件)。"""
     code = inp.get('input') if isinstance(inp.get('input'), str) else ''
-    paths = list(dict.fromkeys(p.strip() for p in PATCH_FILE.findall(code)))
-    first = lambda s: s.strip().split('\n')[0][:120]
+    first = lambda s: str(s).replace('\n', ' ').strip()[:120]
     if name == 'apply_patch':
+        paths = list(dict.fromkeys(p.strip() for p in PATCH_FILE_RAW.findall(code)))
         return name, paths[0] if paths else first(code), paths
     if name == 'exec' and code:
+        paths = list(dict.fromkeys(p.strip().replace('\\\\', '\\') for p in PATCH_FILE_JS.findall(code)))
         if paths:
             return 'apply_patch', paths[0], paths
         m = JS_CMD.search(code)
         if m:
-            try:
-                cmd = json.loads('"%s"' % m.group(1))
-            except ValueError:
-                cmd = m.group(1)
+            raw_cmd = m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else m.group(3))
+            if m.group(1) is not None:
+                try:
+                    cmd = json.loads('"%s"' % raw_cmd)
+                except ValueError:
+                    cmd = raw_cmd
+            else:
+                cmd = raw_cmd
             return 'exec_command', first(cmd), []
         tools = JS_TOOL.findall(code)
-        return (tools[0] if tools else name), first(code), []
+        if tools:
+            return tools[0], _first_meaningful(code), []
+        return name, _first_meaningful(code), []
     if name in ('shell', 'shell_command', 'local_shell', 'container.exec'):
         return name, first(shell_line(inp.get('command'))), []
+    if name == 'wait':
+        bits = [b for b in (('cell ' + str(inp['cell_id'])) if inp.get('cell_id') is not None else '',
+                            _fmt_ms(inp.get('yield_time_ms'))) if b]
+        return name, ' · '.join(bits), []
+    if name == 'sleep':
+        return name, _fmt_ms(inp.get('duration_ms')), []
+    if name == 'send_message_to_user_async' and inp.get('message'):
+        return name, first(inp['message']), []
+    if name == 'request_user_input_async' and isinstance(inp.get('questions'), list):
+        qs = [q.get('question') or q.get('header') for q in inp['questions'] if isinstance(q, dict)]
+        pick = next((q for q in qs if isinstance(q, str) and q.strip()), '')
+        return name, first(pick or ('%d 个问题' % len(inp['questions']))), []
+    if name == 'write_stdin':
+        bits = [b for b in (('#' + str(inp['session_id'])) if inp.get('session_id') is not None else '',
+                            first(inp.get('chars')) if inp.get('chars') else '') if b]
+        return name, ' '.join(bits)[:120], []
     if name == 'update_plan' and isinstance(inp.get('plan'), list):
         doing = [s.get('step') for s in inp['plan'] if isinstance(s, dict) and s.get('status') == 'in_progress']
         return name, first(doing[0] if doing else '%d 步' % len(inp['plan'])), []
@@ -162,6 +222,32 @@ def token_usage(p, ctx):
             'think': n(last.get('reasoning_output_tokens'))}
 
 
+def rate_limit(p, ctx, ts):
+    """从 token_count.rate_limits 提取 5 小时 / 7 天窗口用量快照，同一文件每 5 分钟最多记一条。"""
+    rl = p.get('rate_limits')
+    if not isinstance(rl, dict) or not ts:
+        return None
+    fh = sd = None
+    for slot in (rl.get('primary'), rl.get('secondary')):
+        if not isinstance(slot, dict) or not isinstance(slot.get('used_percent'), (int, float)):
+            continue
+        mins = slot.get('window_minutes')
+        val = round(float(slot['used_percent']), 1)
+        if isinstance(mins, (int, float)) and mins <= 360:
+            fh = val
+        else:
+            sd = val
+    if fh is None and sd is None:
+        return None
+    # 按 5 分钟时间桶节流（ISO 前 16 位精确到分钟，按 5 分钟步进）
+    bucket = ts[:15] + str(int(ts[15]) // 5) if len(ts) >= 16 and ts[15].isdigit() else ts[:16]
+    cur_q = [bucket, fh, sd]
+    if ctx.get('_q_b') == cur_q:
+        return None
+    ctx['_q_b'] = cur_q
+    return {'ts': ts, 'acct': ctx.get('acct') or '', 'fh': fh, 'sd': sd}
+
+
 def parse_line(d, ctx, extra=None):
     """一行 → ([(kind, data, text, tool)], 用量或 None)。ctx 是这个文件的上下文（线程 ID、目录、当前的模型……），
     跨行、跨次增量读取都保留着。"""
@@ -175,8 +261,18 @@ def parse_line(d, ctx, extra=None):
         return [], None
     if t == 'session_meta':
         git = p.get('git') if isinstance(p.get('git'), dict) else {}
+        src_val = p.get('source')
+        if isinstance(src_val, dict):
+            ts = (src_val.get('subagent') or {}).get('thread_spawn') if isinstance(src_val.get('subagent'), dict) else None
+            if isinstance(ts, dict):
+                if isinstance(ts.get('parent_thread_id'), str) and ts['parent_thread_id']:
+                    ctx.setdefault('parent', ts['parent_thread_id'])
+                lbl = ts.get('agent_nickname') or ts.get('agent_role') or (str(ts.get('agent_path') or '').rsplit('/', 1)[-1])
+                if isinstance(lbl, str) and lbl.strip():
+                    ctx.setdefault('agent_name', lbl.strip())
+            src_val = 'subagent'
         for k, v in (('sid', p.get('id')), ('cwd', p.get('cwd')), ('version', p.get('cli_version')), ('origin', p.get('originator')),
-                     ('source', p.get('source')), ('acct', p.get('creator_account_id')), ('provider', p.get('model_provider')),
+                     ('source', src_val), ('acct', p.get('creator_account_id')), ('provider', p.get('model_provider')),
                      ('branch', git.get('branch'))):
             if isinstance(v, str) and v:
                 ctx.setdefault(k, v)            # 只认第一份：分叉出来的记录会带上原线程的 session_meta
@@ -188,7 +284,10 @@ def parse_line(d, ctx, extra=None):
         tier = p.get('service_tier') if 'service_tier' in p else mode.get('service_tier')
         if tier is not None:
             ctx['speed'] = 'fast' if tier in ('fast', 'priority') else ''
-        if isinstance(p.get('cwd'), str):
+        ap = clean_approval(p.get('approval_policy'))
+        if ap:
+            ctx['approval'] = ap
+        if isinstance(p.get('cwd'), str) and p['cwd']:
             ctx.setdefault('cwd', p['cwd'])
         return [], None
     if t == 'compacted':
@@ -198,9 +297,28 @@ def parse_line(d, ctx, extra=None):
             recs.append(('user', {'b': [['text', msg]], 'compact': 1}, '', ''))
         return recs, None
     if t == 'event_msg':
-        if p.get('type') == 'token_count':
+        et = p.get('type')
+        if et == 'token_count':
+            q = rate_limit(p, ctx, d.get('timestamp') or '')
+            if q:
+                ctx['_quota'] = q
             return [], token_usage(p, ctx)
-        if p.get('type') == 'turn_aborted':
+        if et == 'thread_settings_applied':
+            ts = p.get('thread_settings')
+            if isinstance(ts, dict):
+                if isinstance(ts.get('model'), str) and ts['model']:
+                    ctx['model'] = ts['model']
+                if isinstance(ts.get('reasoning_effort'), str) and ts['reasoning_effort']:
+                    ctx['effort'] = ts['reasoning_effort']
+                if 'service_tier' in ts and ts['service_tier'] is not None:
+                    ctx['speed'] = 'fast' if ts['service_tier'] in ('fast', 'priority') else ''
+                ap = clean_approval(ts.get('approval_policy'))
+                if ap:
+                    ctx['approval'] = ap
+                if isinstance(ts.get('cwd'), str) and ts['cwd']:
+                    ctx.setdefault('cwd', ts['cwd'])
+            return [], None
+        if et == 'turn_aborted':
             return [('user', {'b': [['text', '[Request interrupted by user]']]}, '', '')], None
         return [], None
     if t != 'response_item':
@@ -228,7 +346,14 @@ def parse_line(d, ctx, extra=None):
     if pt in CALLS:
         name, inp = call(p)
         shown, hint, paths = describe(name, inp)
-        blk = ['use', p.get('call_id') or p.get('id'), shown, hint, 0, {'paths': paths} if paths else None]
+        cid = p.get('call_id') or p.get('id')
+        code = inp.get('input') if isinstance(inp.get('input'), str) else ''
+        if cid and (shown == 'spawn_agent' or (name == 'exec' and JS_SPAWN.search(code))):
+            sp = ctx.setdefault('_spawns', [])
+            sp.append(cid)
+            if len(sp) > 32:
+                del sp[:-32]
+        blk = ['use', cid, shown, hint, 0, {'paths': paths} if paths else None]
         return [('assistant', {'b': [blk], 'model': model}, '',
                  '%s %s %s' % (shown, hint, json.dumps(inp, ensure_ascii=False)[:3000]))], None
     if pt in OUTPUTS:
@@ -238,12 +363,25 @@ def parse_line(d, ctx, extra=None):
             images = [j for j, c in enumerate(body) if c.get('type') == 'image']
         else:
             text, images = body, []
-        return [('user', {'b': [['res', p.get('call_id'), 0, text[:300], len(text), images, error, [], None]]}, '',
-                 text[:6000])], None
+        cid = p.get('call_id')
+        agent, agents = None, None
+        sp = ctx.get('_spawns')
+        if sp and cid in sp:
+            sp.remove(cid)
+            uuids = list(dict.fromkeys(m.lower() for m in UUID_RE.findall(text)))
+            if uuids:
+                agent = uuids[0]
+                if len(uuids) > 1:
+                    agents = uuids
+        res_blk = ['res', cid, 0, text[:300], len(text), images, error, [], agent]
+        if agents:
+            res_blk.append(agents)
+        return [('user', {'b': [res_blk]}, '', text[:6000])], None
     return [], None
 
 
 def finalize_meta(ctx, meta, last_ts):
+    ctx.pop('_quota', None)
     ctx['ts'] = last_ts
     meta['cwd'] = ctx.get('cwd') or meta['cwd']
     meta['title'] = ctx.get('title') or None

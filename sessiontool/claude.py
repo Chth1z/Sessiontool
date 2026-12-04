@@ -41,6 +41,56 @@ def prompt_blocks(prompt):
     return ([['text', text]] if text else []) + blocks, text
 
 
+def describe_tool(name, inp):
+    """为 Claude Code / 桌面应用的常见与新版内置工具提取一行可读提示。"""
+    if not isinstance(inp, dict):
+        return tool_hint(inp)
+    first = lambda s, lim=120: str(s).replace('\n', ' ').strip()[:lim]
+    if name in ('mcp__ccd_turn__update_plan', 'update_plan'):
+        for k in ('start', 'scope'):
+            v = inp.get(k)
+            if isinstance(v, str) and v.strip():
+                return first(v)
+        items = inp.get('items')
+        if isinstance(items, list) and items:
+            doing = [x.get('title') or x.get('step') or x.get('label') for x in items
+                     if isinstance(x, dict) and x.get('status') in ('in_progress', 'active')]
+            pick = next((x for x in doing if isinstance(x, str) and x.strip()), None)
+            if pick:
+                return first(pick)
+            first_item = items[0]
+            if isinstance(first_item, str) and first_item.strip():
+                return first(first_item)
+            if isinstance(first_item, dict):
+                lbl = first_item.get('title') or first_item.get('step') or first_item.get('label')
+                if isinstance(lbl, str) and lbl.strip():
+                    return first(lbl)
+            return '%d 步' % len(items)
+        if inp.get('done'):
+            return first('完成 ' + str(inp['done']))
+        if inp.get('advance'):
+            return first('推进 ' + str(inp['advance']))
+    if name == 'mcp__ccd_turn__wrap_up':
+        for k in ('recap', 'ask', 'blocked'):
+            v = inp.get(k)
+            if isinstance(v, str) and v.strip():
+                return first(v)
+    if name == 'AskUserQuestion' and isinstance(inp.get('questions'), list):
+        qs = [q.get('question') for q in inp['questions'] if isinstance(q, dict) and q.get('question')]
+        if qs:
+            return first(qs[0])
+    if name == 'SendMessage':
+        to = str(inp.get('to') or inp.get('recipient') or '').strip()
+        body = str(inp.get('summary') or inp.get('message') or inp.get('content') or '').strip()
+        if to and body:
+            return first(to + ': ' + body)
+        if body or to:
+            return first(body or to)
+    if name == 'TaskStop' and inp.get('task_id'):
+        return first(inp['task_id'])
+    return tool_hint(inp)
+
+
 def parse_record(d, sidechain=False):
     """一行 JSON → (kind, data, text, tool)。只参与父子关系的行返回 ('link', None, '', '')。
 
@@ -77,7 +127,7 @@ def parse_record(d, sidechain=False):
             elif bt == 'tool_use':
                 inp = b.get('input')
                 name = b.get('name') or '?'
-                hint = tool_hint(inp)
+                hint = describe_tool(name, inp)
                 extra = None
                 if name == 'SendUserFile' and isinstance(inp, dict):
                     # 发给你的文件：记下路径，页面上直接列出来，图片还能显示
@@ -139,8 +189,9 @@ def usage(d):
     n = lambda x: int(x or 0) if isinstance(x, (int, float)) else 0
     cw = n(u.get('cache_creation_input_tokens'))
     cw1h = min(cw, n((u.get('cache_creation') or {}).get('ephemeral_1h_input_tokens')))
+    speed = u.get('speed') or ('fast' if u.get('service_tier') == 'priority' else '')
     return {'mid': msg['id'], 'model': msg.get('model') or '', 'effort': d.get('effort') or d.get('perTurnEffort') or '',
-            'speed': u.get('speed') or '', 'inp': n(u.get('input_tokens')), 'out': n(u.get('output_tokens')),
+            'speed': speed, 'inp': n(u.get('input_tokens')), 'out': n(u.get('output_tokens')),
             'cr': n(u.get('cache_read_input_tokens')), 'cw5': cw - cw1h, 'cw1h': cw1h,
             'web': n((u.get('server_tool_use') or {}).get('web_search_requests')),
             'think': n((u.get('output_tokens_details') or {}).get('thinking_tokens'))}
@@ -152,13 +203,15 @@ def content(d):
 
 
 def update_meta(d, ctx, meta):
-    """收集行上的文件级元信息（入口、版本、标题、目录、邮箱、组织），就地更新 ctx 和 meta。"""
+    """收集行上的文件级元信息（入口、版本、标题、目录、邮箱、组织、账号、权限与模型），就地更新 ctx 和 meta。"""
     t = d.get('type')
     for k in ('entrypoint', 'version'):
         if isinstance(d.get(k), str) and d[k]:
             ctx.setdefault(k, d[k])
     if d.get('sessionKind') in ('bg', 'daemon', 'daemon-worker'):
         ctx.setdefault('kind', d['sessionKind'])
+    if isinstance(d.get('gitBranch'), str) and d['gitBranch']:
+        ctx['branch'] = d['gitBranch']
     if t == 'agent-name' and 'agentName' in d:
         ctx['agent_name'] = str(d.get('agentName') or '').strip()
     elif t == 'custom-title' and 'customTitle' in d:
@@ -169,8 +222,23 @@ def update_meta(d, ctx, meta):
         ctx['summary'] = str(d.get('summary') or '').strip()
     elif t == 'history-suppression':
         ctx['suppressed'] = 1
+    elif t == 'mode' and isinstance(d.get('mode'), str) and d['mode']:
+        ctx['permission'] = d['mode']
+    elif t == 'session-owner':
+        if isinstance(d.get('accountUuid'), str) and d['accountUuid']:
+            ctx['account'] = d['accountUuid']
+        if isinstance(d.get('organizationUuid'), str) and d['organizationUuid']:
+            meta['org'] = d['organizationUuid']
     elif t == 'relocated' and isinstance(d.get('relocatedCwd'), str) and d['relocatedCwd']:
         meta['cwd'] = d['relocatedCwd']
+    elif t == 'assistant':
+        msg = d.get('message') or {}
+        m = msg.get('model')
+        if isinstance(m, str) and m and m != '<synthetic>' and not d.get('isApiErrorMessage'):
+            ctx['model'] = m
+            eff = d.get('effort') or d.get('perTurnEffort')
+            if isinstance(eff, str) and eff:
+                ctx['effort'] = eff
     elif t == 'attachment':
         a = d.get('attachment') or {}
         if a.get('type') == 'session_context':

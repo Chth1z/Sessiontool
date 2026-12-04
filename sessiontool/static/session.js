@@ -8,15 +8,18 @@
 
   /* ================= 会话内搜索 ================= */
 
-  var marks = [], cur = -1, findBar = null, activeQ = '', view = 'full';
+  var marks = [], cur = -1, findBar = null, activeQ = '', view = 'full', marksCapped = false;
+  var MAX_MARKS = 2500;
   function clearMarks() {
-    marks.forEach(function (m) {
-      var p = m.parentNode;
-      if (!p) return;
+    var parents = new Set();
+    for (var i = 0; i < marks.length; i++) {
+      var m = marks[i], p = m.parentNode;
+      if (!p) continue;
       p.replaceChild(document.createTextNode(m.textContent), m);
-      p.normalize();
-    });
-    marks = []; cur = -1;
+      parents.add(p);
+    }
+    parents.forEach(function (p) { p.normalize(); });
+    marks = []; cur = -1; marksCapped = false;
     if (findBar) { findBar.remove(); findBar = null; }
   }
   function go(stepDir, quiet) {
@@ -29,23 +32,33 @@
       ST.reveal(m);
       m.scrollIntoView({ block: 'center' });
     }
-    findBar.firstChild.textContent = (cur + 1) + ' / ' + marks.length;
+    findBar.firstChild.textContent = (cur + 1) + ' / ' + marks.length + (marksCapped ? '+' : '');
   }
-  function markAll(scope, word) {
+  function escRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+  function markRegex(scope, re) {
     var walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT), nodes = [], n;
     while ((n = walker.nextNode())) {
-      if (n.parentNode.tagName !== 'MARK' && n.nodeValue.toLowerCase().indexOf(word) >= 0) nodes.push(n);
-    }
-    nodes.forEach(function (node) {
-      var i;
-      while ((i = node.nodeValue.toLowerCase().indexOf(word)) >= 0) {
-        var hit = node.splitText(i);
-        node = hit.splitText(word.length);
-        var mk = el('mark', null, hit.nodeValue);
-        hit.parentNode.replaceChild(mk, hit);
-        marks.push(mk);
+      if (n.parentNode.tagName !== 'MARK') {
+        re.lastIndex = 0;
+        if (re.test(n.nodeValue)) nodes.push(n);
       }
-    });
+    }
+    for (var ni = 0; ni < nodes.length && !marksCapped; ni++) {
+      var node = nodes[ni], text = node.nodeValue, frag = document.createDocumentFragment(), last = 0, m;
+      re.lastIndex = 0;
+      while ((m = re.exec(text)) && m[0].length) {
+        if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+        var mk = el('mark', null, m[0]);
+        frag.appendChild(mk);
+        marks.push(mk);
+        last = m.index + m[0].length;
+        if (marks.length >= MAX_MARKS) { marksCapped = true; break; }
+      }
+      if (last > 0) {
+        if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+        node.parentNode.replaceChild(frag, node);
+      }
+    }
   }
   function highlight(q, near, quiet) {
     var keep = quiet ? cur : -1;
@@ -53,13 +66,18 @@
     activeQ = q;
     var words = ST.terms(q);
     if (!words.length) return;
-    $$('main .msg .body, main .step > .body, main .sent, main details.fold > .body, main details.tool[open] > .tc').forEach(function (scope) {
+    var uniq = words.slice().sort(function (a, b) { return b.length - a.length; }).filter(function (w, i, arr) { return i === 0 || w !== arr[i - 1]; });
+    var re = new RegExp(uniq.map(escRe).join('|'), 'gi');
+    var scopes = $$('main .msg .body, main .step > .body, main .sent, main details.fold > .body, main details.tool[open] > .tc');
+    for (var si = 0; si < scopes.length && !marksCapped; si++) {
+      var scope = scopes[si];
       if (view !== 'full' && scope.closest(view === 'result'
         ? 'details.steps, .step, details.tools, details.think, details.sys'
-        : 'details.tools, details.think, details.sys')) return;
-      words.forEach(function (w) { markAll(scope, w); });
-    });
-    marks.sort(function (a, b) { return a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1; });
+        : 'details.tools, details.think, details.sys')) continue;
+      re.lastIndex = 0;
+      if (!re.test(scope.textContent)) continue;
+      markRegex(scope, re);
+    }
     findBar = el('div', 'find');
     findBar.appendChild(el('span', null, marks.length ? '' : '对话文字里没有找到（工具调用展开后才会被搜索）'));
     if (marks.length) {
@@ -117,8 +135,7 @@
     var maxY = Math.max(0, ST.scrollHOf() - ST.viewHOf());
     var targetY = Math.max(0, Math.min(maxY, destY));
     var startY = ST.scrollYOf(), diff = targetY - startY, dist = Math.abs(diff);
-    var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (!animate || reduced || dist < 4) {
+    if (!animate || ST.reducedMotion() || dist < 4) {
       ST.scrollToY(targetY);
       syncProgress();
       return;
@@ -447,10 +464,16 @@
     var thinks = $$('details.think', o), nthinks = $$('details.think', n);
     thinks.forEach(function (t, i) { if (nthinks[i]) nthinks[i].open = t.open; });
   }
+  function countTurns(nodes) {
+    var n = 0;
+    for (var i = 0; i < nodes.length; i++) if (nodes[i].classList.contains('turn')) n++;
+    return n;
+  }
   function apply(j, manual) {
     var olds = [].slice.call(flow.children);
     if (j.sig === body.dataset.sig && j.start === olds.length && !j.blocks.length) return { changed: false };
-    var news = ST.parse(j.blocks.join('\n')), end = atEnd(), turnsBefore = $$('#flow > .turn').length;
+    var news = ST.parse(j.blocks.join('\n')), end = atEnd();
+    var removedTurns = countTurns(olds.slice(j.start)), addedTurns = countTurns(news);
     keepPlace(function () {
       var head = $('main .head'), filesOpen = !!$('.files[open]', head), nhead = ST.parse(j.head)[0];
       head.replaceWith(nhead);
@@ -460,8 +483,13 @@
         if (o) keepOpen(o, n); else n.classList.add('new');
       });
       ST.bulk(function () {
-        olds.slice(j.start).forEach(function (o) { o.remove(); });
-        news.forEach(function (n) { flow.appendChild(n); ST.awaitImages(n); });
+        for (var i = j.start; i < olds.length; i++) olds[i].remove();
+        var frag = document.createDocumentFragment();
+        for (var k = 0; k < news.length; k++) {
+          ST.awaitImages(news[k]);
+          frag.appendChild(news[k]);
+        }
+        flow.appendChild(frag);
       });
     });
     if (tocEl && j.toc !== rawToc) {
@@ -479,7 +507,7 @@
     if (end) ST.scrollToY(ST.scrollHOf());
     else if (!manual && news.length) showPill();
     syncProgress();
-    var more = $$('#flow > .turn').length - turnsBefore;
+    var more = addedTurns - removedTurns;
     return { changed: true, text: more > 0 ? '已更新 · 新增 ' + more + ' 轮对话' : '已更新到最新内容',
       action: end ? null : { action: '跳到最新', run: ST.actions.end } };
   }

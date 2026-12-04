@@ -4,10 +4,24 @@
   var ST = window.ST;
   var body = ST.body, $ = ST.$, $$ = ST.$$, el = ST.el;
   var q = $('#q'), ar = $('#ar'), tl = $('#tl'), hits = $('#hits'), cnt = $('#cnt'), list = $('#list');
-  var project = '', account = '', seq = 0;
+  var project = '', account = '', seq = 0, searchCtrl = null;
   var WHO = { user: ['你', 'who-you'], asst: ['Claude', 'who-claude'], tool: ['工具', ''] };
+  var rowList = [], rowByPage = Object.create(null), bucketList = [];
 
-  function rows() { return $$('#list .row'); }
+  function indexRows() {
+    rowList = [];
+    rowByPage = Object.create(null);
+    bucketList = $$('#list .bucket');
+    for (var bi = 0; bi < bucketList.length; bi++) {
+      var rowsIn = $$('.row', bucketList[bi]);
+      for (var ri = 0; ri < rowsIn.length; ri++) {
+        var r = rowsIn[ri], d = r.dataset;
+        var rec = { el: r, page: d.page || '', src: d.src || '', p: d.p || '', acct: d.acct || '', a: !!d.a, t: d.t || '', bi: bi };
+        rowList.push(rec);
+        rowByPage[rec.page] = rec;
+      }
+    }
+  }
   function remember() { ST.tab('idx', { p: project, a: account, ar: ar.checked, tl: tl.checked, q: q.value }); }
 
   // 项目、账号两组标签各自计数：只数当前来源的会话，没有的就不显示
@@ -42,32 +56,42 @@
     ST.syncAcctSummary($('#ac'), account, $('#ac-name'), $('#ac-dot'), $('#ac-cnt'));
   }
 
-  function shown(r) {
+  function shownRec(rec) {
     var src = ST.source();
-    return (src === 'all' || r.dataset.src === src) && (!project || r.dataset.p === project)
-      && (!account || r.dataset.acct === account) && (ar.checked || !r.dataset.a);
+    return (src === 'all' || rec.src === src) && (!project || rec.p === project)
+      && (!account || rec.acct === account) && (ar.checked || !rec.a);
   }
   // 有搜索词时列表只留标题命中的会话：内容命中的已经在上面的结果里
   function filter() {
-    var words = ST.terms(q.value), n = 0;
-    rows().forEach(function (r) {
-      var ok = shown(r);
-      if (ok && words.length) ok = words.every(function (w) { return r.dataset.t.indexOf(w) >= 0; });
-      r.hidden = !ok;
-      if (ok) n++;
-    });
-    $$('#list .bucket').forEach(function (b) { b.hidden = !$('.row:not([hidden])', b); });
+    var words = ST.terms(q.value), n = 0, wlen = words.length;
+    var bCnt = new Array(bucketList.length);
+    for (var bi = 0; bi < bucketList.length; bi++) bCnt[bi] = 0;
+    for (var i = 0; i < rowList.length; i++) {
+      var rec = rowList[i], ok = shownRec(rec);
+      if (ok && wlen) {
+        for (var j = 0; j < wlen; j++) {
+          if (rec.t.indexOf(words[j]) < 0) { ok = false; break; }
+        }
+      }
+      if (rec.el.hidden !== !ok) rec.el.hidden = !ok;
+      if (ok) { n++; bCnt[rec.bi]++; }
+    }
+    for (var k = 0; k < bucketList.length; k++) {
+      var hide = !bCnt[k];
+      if (bucketList[k].hidden !== hide) bucketList[k].hidden = hide;
+    }
     cnt.textContent = n;
+    return n;
   }
   function allowed(pg) {
-    var row = $('#list .row[data-page="' + pg + '"]');
-    return !row || shown(row);
+    var rec = rowByPage[pg];
+    return !rec || shownRec(rec);
   }
   function show(j) {
-    hits.textContent = '';
+    var frag = document.createDocumentFragment();
     var found = j.sessions.filter(function (s) { return allowed(s.page); });
     var total = found.reduce(function (n, s) { return n + s.n; }, 0);
-    hits.appendChild(el('div', 'meta', found.length ? '对话内容：' + total + ' 处，分布在 ' + found.length + ' 个会话'
+    frag.appendChild(el('div', 'meta', found.length ? '对话内容：' + total + ' 处，分布在 ' + found.length + ' 个会话'
       : '对话内容里没有找到“' + j.q + '”。'));
     found.forEach(function (s) {
       var box = el('div', 'hs'), base = '/s/' + s.page + '?q=' + encodeURIComponent(j.q);
@@ -96,19 +120,27 @@
         ul.appendChild(more);
       }
       box.appendChild(ul);
-      hits.appendChild(box);
+      frag.appendChild(box);
     });
-    filter();
-    if ($('#list .row:not([hidden])')) hits.appendChild(el('div', 'meta', '标题匹配的会话：'));
+    var visibleCount = filter();
+    if (visibleCount > 0) frag.appendChild(el('div', 'meta', '标题匹配的会话：'));
+    hits.textContent = '';
+    hits.appendChild(frag);
   }
   function run() {
     var v = q.value.trim(), mine = ++seq;
     remember();
+    if (searchCtrl) { searchCtrl.abort(); searchCtrl = null; }
     if (!v) { hits.textContent = ''; filter(); return; }
-    fetch('/api/search?q=' + encodeURIComponent(v) + '&tools=' + (tl.checked ? 1 : 0) + '&src=' + ST.srcParam())
+    var opt = {};
+    if (window.AbortController) { searchCtrl = new AbortController(); opt.signal = searchCtrl.signal; }
+    fetch('/api/search?q=' + encodeURIComponent(v) + '&tools=' + (tl.checked ? 1 : 0) + '&src=' + ST.srcParam(), opt)
       .then(function (r) { return r.json(); })
       .then(function (j) { if (mine === seq) show(j); })
-      .catch(function () { if (mine === seq) hits.textContent = '搜索失败：本地服务没有响应，请确认 Sessiontool 的窗口还开着。'; });
+      .catch(function (err) {
+        if (err && err.name === 'AbortError') return;
+        if (mine === seq) hits.textContent = '搜索失败：本地服务没有响应，请确认 Sessiontool 的窗口还开着。';
+      });
   }
 
   // 键盘在搜索结果和会话之间移动：用真正的焦点，Enter 就是浏览器自己的“打开链接”
@@ -127,6 +159,18 @@
 
   ST.actions.info = function (b) { ST.openInfo(b.closest('.row').dataset.page); };
 
+  function patchList(nlist) {
+    var oldBuckets = $$('#list > .bucket'), newBuckets = $$('.bucket', nlist);
+    if (!oldBuckets.length || !newBuckets.length || oldBuckets.length !== newBuckets.length) {
+      list.innerHTML = nlist.innerHTML;
+      return;
+    }
+    for (var i = 0; i < newBuckets.length; i++) {
+      if (oldBuckets[i].innerHTML !== newBuckets[i].innerHTML) {
+        oldBuckets[i].innerHTML = newBuckets[i].innerHTML;
+      }
+    }
+  }
   function swap(doc) {
     var nb = doc.body;
     $('#synced').textContent = $('#synced', doc).textContent;
@@ -134,7 +178,8 @@
     var f = focusedRow(), fp = f && f.dataset.page;
     var sideScroll = $('#side-scroll'), sst = sideScroll ? sideScroll.scrollTop : 0, mst = ST.scrollYOf();
     list.classList.add('still');            // 换进来的行不再播放入场动画
-    list.innerHTML = $('#list', doc).innerHTML;
+    patchList($('#list', doc));
+    indexRows();
     var npj = $('#pj', doc);
     if (npj && $('#pj').innerHTML !== npj.innerHTML) $('#pj').innerHTML = npj.innerHTML;
     var ac = $('#ac'), nac = $('#ac', doc);
@@ -161,7 +206,7 @@
     run();
     if (sideScroll) sideScroll.scrollTop = sst;
     ST.scrollToY(mst);
-    var back = fp && $('#list .row[data-page="' + fp + '"] .cover');
+    var back = fp && rowByPage[fp] && $('.cover', rowByPage[fp].el);
     if (back) back.focus({ preventScroll: true });
     return { changed: true, text: '会话列表已更新' };
   }
@@ -218,6 +263,7 @@
   });
 
   // 回到列表时恢复刚才的筛选和搜索；从会话页回来的，连滚动位置和来处的标题一起恢复
+  indexRows();
   var saved = ST.tab('idx') || {};
   if (saved.ar === false) ar.checked = false;
   if (saved.tl) tl.checked = true;
@@ -228,7 +274,8 @@
   paintTabs();
   var from = /\/s\/([0-9a-f]+)/.exec(document.referrer || '');
   if (from) {
-    var back = $('#list .row[data-page="' + from[1] + '"] .title');
+    var backRec = rowByPage[from[1]];
+    var back = backRec && $('.title', backRec.el);
     if (back) back.style.viewTransitionName = 'title';
     list.classList.add('still');
   }

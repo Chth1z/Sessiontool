@@ -22,7 +22,8 @@ MODEL_SET = re.compile(r'changed setting `Model Selection` from .*? to ([^\n]+?)
 SYS_WRAP = re.compile(r'^The following is a <SYSTEM_MESSAGE>\s*(.*?)\s*</SYSTEM_MESSAGE>\s*$', re.S)
 STEP_TS = re.compile(r'^(?:(?:Created|Completed) At: [^\r\n]*\r?\n)+')
 UUID_RE = re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b', re.I)
-EFFORTS = frozenset(('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'thinking'))
+EFFORTS = frozenset(('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'thinking'))
+MAX_NOTE = 8000
 EDIT_ARGS = {
     'edit_file': ('Path',),
     'write_file': ('Path',),
@@ -34,18 +35,26 @@ EDIT_TOOLS = tuple(EDIT_ARGS)
 HINT_BY_TOOL = {
     'read_file': ('Path',),
     'view_file': ('AbsolutePath', 'Path'),
+    'view_file_outline': ('AbsolutePath', 'Path'),
+    'view_code_item': ('NodePaths', 'File'),
     'list_dir': ('DirectoryPath', 'Path'),
     'run_command': ('toolSummary', 'CommandLine'),
+    'command_status': ('CommandId',),
+    'send_command_input': ('CommandId', 'Input'),
+    'read_terminal': ('ProcessID', 'Name'),
     'grep_search': ('Query', 'SearchPath'),
     'find_by_name': ('Pattern', 'SearchDirectory'),
     'search_web': ('query',),
     'read_url_content': ('Url', 'url'),
     'invoke_subagent': ('Role', 'TypeName', 'Prompt'),
+    'define_subagent': ('Name', 'Description'),
+    'run_workflow': ('Description', 'ScriptPath'),
     'update_focus': ('focus',),
+    'post_message': ('text',),
     'webview_browser': ('toolSummary', 'url', 'Url'),
 }
 EXTRA_HINTS = ('toolSummary', 'Description', 'Path', 'TargetFile', 'AbsolutePath', 'DirectoryPath',
-               'CommandLine', 'Query', 'Pattern', 'Prompt', 'Url')
+               'CommandLine', 'Query', 'Pattern', 'Prompt', 'Url', 'Message', 'text')
 
 
 def conv_id(path):
@@ -275,6 +284,46 @@ def describe(name, args):
     if name == 'swarm':
         bits = [str(args.get(k)).strip() for k in ('action', 'name', 'title', 'brief') if args.get(k)]
         return first(' '.join(bits)), []
+    if name == 'read_board':
+        bits = []
+        if args.get('status'):
+            bits.append(str(args['status']))
+        if args.get('since') is not None:
+            bits.append('since %s' % args['since'])
+        if args.get('seqs'):
+            bits.append('seqs %s' % args['seqs'])
+        if args.get('limit'):
+            bits.append('limit %s' % args['limit'])
+        return first(' · '.join(bits)), []
+    if name == 'swarm_wait':
+        bits = []
+        if args.get('since') is not None:
+            bits.append('since %s' % args['since'])
+        if args.get('mentions_only'):
+            bits.append('mentions')
+        return first(' · '.join(bits)), []
+    if name in ('manage_task', 'manage_subagents'):
+        bits = [str(args.get('Action') or '').strip()]
+        if args.get('TaskId'):
+            bits.append(str(args['TaskId']).rsplit('/', 1)[-1])
+        elif isinstance(args.get('ConversationIds'), list) and args['ConversationIds']:
+            bits.append('%d 个' % len(args['ConversationIds']))
+        return first(' '.join(b for b in bits if b)), []
+    if name == 'schedule':
+        prefix = (('%ss' % args['DurationSeconds']) if args.get('DurationSeconds')
+                  else str(args.get('CronExpression') or '').strip())
+        prompt = str(args.get('Prompt') or '').strip()
+        return first(' · '.join(b for b in (prefix, prompt) if b)), []
+    if name == 'send_message':
+        to = str(args.get('Recipient') or '').strip()
+        msg = str(args.get('Message') or '').strip()
+        return first((to[:8] + ': ' + msg) if to and msg else (msg or to)), []
+    if name == 'generate_image':
+        nm = str(args.get('ImageName') or '').strip()
+        pr = str(args.get('Prompt') or '').strip()
+        return first((nm + ': ' + pr) if nm and pr else (pr or nm)), []
+    if name == 'search_marketplace' and isinstance(args.get('queries'), list):
+        return first(' / '.join(str(x) for x in args['queries'] if x)), []
     if name == 'update_steps' and isinstance(args.get('steps'), list):
         doing = [x.get('title') for x in args['steps'] if isinstance(x, dict) and x.get('status') == 'in_progress' and x.get('title')]
         return first(doing[0] if doing else '%d 步' % len(args['steps'])), []
@@ -284,7 +333,10 @@ def describe(name, args):
             return first(qs[0]), []
     for k in HINT_BY_TOOL.get(name, ()):
         if args.get(k):
-            return first(args[k], 400 if k in ('Path', 'AbsolutePath', 'DirectoryPath', 'TargetFile') else 120), []
+            v = args[k]
+            if isinstance(v, list):
+                v = ', '.join(str(x) for x in v[:4])
+            return first(v, 400 if k in ('Path', 'AbsolutePath', 'DirectoryPath', 'TargetFile') else 120), []
     for k in EXTRA_HINTS:
         if args.get(k):
             return first(args[k], 400 if k in ('Path', 'AbsolutePath', 'DirectoryPath', 'TargetFile') else 120), []
@@ -341,13 +393,18 @@ def token_usage(d, ctx, step_key, gm=None):
             'cr': cr, 'cw5': 0, 'cw1h': 0, 'web': 0, 'think': think}
 
 
+def _trim_note(text):
+    return text if len(text) <= MAX_NOTE else text[:MAX_NOTE] + '\n…（已截断）'
+
+
 def parse_line(d, ctx, gen_meta=None):
     """一行 → ([(kind, data, text, tool)], 用量或 None)。ctx 在同一文件的多行与增量读取间保留。"""
     t = d.get('type')
     step = d.get('step_index')
     step_key = step if step is not None else ctx.get('seq', 0)
     ctx['seq'] = ctx.get('seq', 0) + 1
-    gm = gen_meta.get(step) if gen_meta and step is not None else None
+    # 仅在需要用量/模型补齐的步骤才触发 gen_meta 懒加载，避免 USER_INPUT / GENERIC 增量时白打开 conversations/*.db
+    gm = gen_meta.get(step) if (gen_meta and step is not None and t in ('PLANNER_RESPONSE', 'CHECKPOINT')) else None
 
     if t == 'USER_INPUT':
         ctx['pending'] = []
@@ -359,6 +416,12 @@ def parse_line(d, ctx, gen_meta=None):
         blocks = [['text', body]] if body else []
         for i in range(len(media_blocks(d.get('media')))):
             blocks.append(['img', i])
+        if not blocks and isinstance(d.get('media'), list):
+            other = [str(m.get('mime_type') or '') for m in d['media'] if isinstance(m, dict) and m.get('mime_type')]
+            if other:
+                lbl = '音频' if any(x.startswith('audio/') for x in other) else '视频' if any(x.startswith('video/') for x in other) else '媒体'
+                body = '（%s附件）' % lbl
+                blocks.append(['text', body])
         if not blocks:
             return [], None
         return [('user', {'b': blocks}, body, '')], None
@@ -411,16 +474,20 @@ def parse_line(d, ctx, gen_meta=None):
         pending = ctx.get('pending') or []
         if pending:
             cid, tool_name = pending.pop(0)
-            agent = None
+            agent, agents = None, None
             if tool_name in ('invoke_subagent', 'swarm'):
-                m = UUID_RE.search(text)
-                if m:
-                    agent = m.group(0).lower()
+                uuids = list(dict.fromkeys(m.lower() for m in UUID_RE.findall(text)))
+                if uuids:
+                    agent = uuids[0]
+                    if len(uuids) > 1:
+                        agents = uuids
             img_idx = list(range(1, 1 + len(imgs)))
-            return [('user', {'b': [['res', cid, 0, text[:300], len(text), img_idx, is_error, [], agent]]}, '',
-                     text[:6000])], None
+            res_blk = ['res', cid, 0, text[:300], len(text), img_idx, is_error, [], agent]
+            if agents:
+                res_blk.append(agents)
+            return [('user', {'b': [res_blk]}, '', text[:6000])], None
         if text:
-            return [('user', {'b': [['text', text]], 'origin': 'task-notification'}, '', '')], None
+            return [('user', {'b': [['text', _trim_note(text)]], 'origin': 'task-notification'}, '', '')], None
         return [], None
 
     if t == 'SYSTEM_MESSAGE':
@@ -429,7 +496,7 @@ def parse_line(d, ctx, gen_meta=None):
         body = (m.group(1) if m else raw).strip()
         if not body:
             return [], None
-        return [('user', {'b': [['text', body]], 'origin': 'task-notification'}, '', '')], None
+        return [('user', {'b': [['text', _trim_note(body)]], 'origin': 'task-notification'}, '', '')], None
 
     if t == 'CHECKPOINT':
         recs = [('compact', {'trigger': 'auto', 'pre': None, 'post': None}, '', '')]

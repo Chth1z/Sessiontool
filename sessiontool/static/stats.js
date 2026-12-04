@@ -5,9 +5,9 @@
   var body = ST.body, $ = ST.$, $$ = ST.$$, el = ST.el, svg = ST.svg, ibtn = ST.ibtn;
   var st = $('#st'), rangeSeg = $('#range'), spanEl = $('#span'), digestEl = $('#digest');
   var acctMenu = $('#acct'), acctName = $('#acct-name'), acctDot = $('#acct-dot');
-  var range = +(ST.store('st-range') || 30), acct = ST.store('st-acct') || '', data = null, ask = 0;
+  var range = +(ST.store('st-range') || 30), acct = ST.store('st-acct') || '', data = null, ask = 0, loadCtrl = null;
   var metric = ST.store('st-metric') || 'cost', quipStep = 0;
-  var tip = el('div', 'tip');
+  var tip = el('div', 'tip'), tipOwner = null, tipW = 0, tipH = 0;
   tip.setAttribute('role', 'tooltip');
   body.appendChild(tip);
 
@@ -39,8 +39,11 @@
   // quiet：实时更新时悄悄换上新数字；换筛选条件时旧图半透明地留着，等新数据到了再换，不闪白
   function load(fresh, quiet) {
     var mine = ++ask;
+    if (loadCtrl) { loadCtrl.abort(); loadCtrl = null; }
     if (!quiet) st.classList.add('loading');
-    return fetch('/api/stats?days=' + range + '&account=' + encodeURIComponent(acct) + '&src=' + ST.srcParam() + (fresh ? '&fresh=1' : ''))
+    var opt = {};
+    if (window.AbortController) { loadCtrl = new AbortController(); opt.signal = loadCtrl.signal; }
+    return fetch('/api/stats?days=' + range + '&account=' + encodeURIComponent(acct) + '&src=' + ST.srcParam() + (fresh ? '&fresh=1' : ''), opt)
       .then(function (r) {
         if (!r.ok) throw new Error(r.status);
         return r.json();
@@ -49,6 +52,9 @@
         data = j;
         draw();
         return { changed: true, text: '统计已更新' };
+      }).catch(function (err) {
+        if (err && err.name === 'AbortError') return { changed: false };
+        throw err;
       }).finally(function () { if (mine === ask) st.classList.remove('loading'); });
   }
   ST.setPull(function (manual) { return load(manual, !manual); });
@@ -64,38 +70,67 @@
   };
   ST.keys = function () { return [['S', ST.srcHint()]]; };
 
-  // ----- 提示框：数值在前、名字在后；内容一律用 textContent -----
-  function showTip(e, rows, head) {
-    tip.textContent = '';
-    if (head) tip.appendChild(el('div', 'th', head));
-    rows.forEach(function (r) {
-      var line = el('div', 'tr');
-      if (r[2]) line.appendChild(el('i', 'key ' + r[2]));
-      line.appendChild(el('b', null, r[0]));
-      line.appendChild(el('span', null, r[1]));
-      tip.appendChild(line);
-    });
-    tip.classList.add('on');
-    var w = tip.offsetWidth, h = tip.offsetHeight, x = e.clientX + 14, y = e.clientY + 14;
-    if (x + w > window.innerWidth - 8) x = e.clientX - w - 14;
-    if (y + h > window.innerHeight - 8) y = e.clientY - h - 14;
+  // ----- 提示框：数值在前、名字在后；内容一律用 textContent；同一目标移动时复用已测尺寸，零强制回流 -----
+  function moveTip(e) {
+    var x = e.clientX + 14, y = e.clientY + 14;
+    if (x + tipW > window.innerWidth - 8) x = e.clientX - tipW - 14;
+    if (y + tipH > window.innerHeight - 8) y = e.clientY - tipH - 14;
     tip.style.transform = 'translate(' + Math.max(8, x) + 'px,' + Math.max(8, y) + 'px)';
   }
-  function hideTip() { tip.classList.remove('on'); }
-  function hover(node, fn) {
-    node.addEventListener('pointermove', function (e) { fn(e); node.classList.add('hot'); });
-    node.addEventListener('pointerleave', function () { hideTip(); node.classList.remove('hot'); });
+  function showTip(e, rows, head, owner) {
+    if (!owner || owner !== tipOwner) {
+      tipOwner = owner || null;
+      tip.textContent = '';
+      if (head) tip.appendChild(el('div', 'th', head));
+      rows.forEach(function (r) {
+        var line = el('div', 'tr');
+        if (r[2]) line.appendChild(el('i', 'key ' + r[2]));
+        line.appendChild(el('b', null, r[0]));
+        line.appendChild(el('span', null, r[1]));
+        tip.appendChild(line);
+      });
+      tip.classList.add('on');
+      tipW = tip.offsetWidth;
+      tipH = tip.offsetHeight;
+    }
+    moveTip(e);
+  }
+  function hideTip() { tipOwner = null; tip.classList.remove('on'); }
+  function delegateHover(svgEl, selector, describe) {
+    var hot = null;
+    svgEl.addEventListener('pointermove', function (e) {
+      var target = e.target.closest && e.target.closest(selector);
+      if (!target) {
+        if (hot) { hot.classList.remove('hot'); hot = null; hideTip(); }
+        return;
+      }
+      if (target !== hot) {
+        if (hot) hot.classList.remove('hot');
+        hot = target;
+        hot.classList.add('hot');
+        var info = describe(target);
+        if (info) showTip(e, info.rows, info.head, target);
+        else hideTip();
+      } else if (tipOwner === target) {
+        moveTip(e);
+      }
+    });
+    svgEl.addEventListener('pointerleave', function () {
+      if (hot) { hot.classList.remove('hot'); hot = null; }
+      hideTip();
+    });
   }
 
   // ----- 卡片：标题、右上角的切换，以及“表格”视图 -----
-  function card(title, sub, cls) {
+  var paintHost = st;
+  function card(title, sub, cls, host) {
     var c = el('section', 'card' + (cls ? ' ' + cls : '')), h = el('header');
     var t = el('div', 'ct');
     t.appendChild(el('h2', null, title));
     if (sub) t.appendChild(el('small', null, sub));
     h.appendChild(t);
     c.appendChild(h);
-    st.appendChild(c);
+    (host || paintHost).appendChild(c);
     return { box: c, head: h, body: c.appendChild(el('div', 'cb')) };
   }
   function toggle(head, options, value, fn) {
@@ -147,12 +182,12 @@
   function slotName(i) { return i < data.slots.length ? data.slots[i] : '其他'; }
 
   // ----- 每天：按模型堆起来的柱子 -----
-  function drawDaily(host) {
+  function drawDaily(host, width) {
     var days = data.days, idx = metric === 'cost' ? 1 : 2;
     var totals = days.map(function (d) { return d.models.reduce(function (a, m) { return a + m[idx]; }, 0); });
     var tk = ticks(Math.max.apply(null, totals.concat([0])), 4), top = tk[tk.length - 1];
     var maxLbl = Math.max.apply(null, tk.map(function (v) { return fmtMetric(v, metric).length; }));
-    var W = Math.max(300, host.clientWidth), H = 236, L = Math.max(54, maxLbl * 7 + 12), R = 8, T = 10, B = 26;
+    var W = Math.max(300, host.clientWidth || width || 300), H = 236, L = Math.max(54, maxLbl * 7 + 12), R = 8, T = 10, B = 26;
     var pw = W - L - R, ph = H - T - B;
     var band = pw / days.length, bw = Math.max(1.5, Math.min(24, band * 0.7));
     var s = svg('svg', { 'class': 'chart', width: W, height: H, viewBox: '0 0 ' + W + ' ' + H, role: 'img',
@@ -163,9 +198,11 @@
       s.appendChild(svg('text', { x: L - 8, y: y + 4, 'class': 'tick', 'text-anchor': 'end' }, fmtMetric(v, metric)));
     });
     var every = Math.max(1, Math.ceil(days.length / Math.max(2, Math.floor(pw / 56))));
+    var segsList = new Array(days.length);
     days.forEach(function (d, i) {
       var x = L + i * band + (band - bw) / 2, base = T + ph, segs = d.models.filter(function (m) { return m[idx] > 0; });
-      var g = svg('g', { 'class': 'col' });
+      segsList[i] = segs;
+      var g = svg('g', { 'class': 'col', 'data-i': i });
       segs.forEach(function (m, j) {
         var h = m[idx] / top * ph, y = base - h, gap = j ? 2 : 0;
         if (h - gap > 0.5) {
@@ -177,16 +214,18 @@
         base = y;
       });
       g.appendChild(svg('rect', { x: L + i * band, y: T, width: band, height: ph, 'class': 'hit' }));
-      hover(g, function (e) {
-        var rows = segs.slice().reverse().map(function (m) { return [fmtMetric(m[idx], metric), slotName(m[0]), slotClass(m[0])]; });
-        rows.push([metric === 'cost' ? ST.cost(d) : fmtMetric(totals[i], metric), '合计']);
-        if (d.n) rows.push([d.n + ' 次', '回复']);
-        showTip(e, rows, dayName(d.d));
-      });
       s.appendChild(g);
       if (i % every === 0 || i === days.length - 1) {
         s.appendChild(svg('text', { x: L + i * band + band / 2, y: H - 8, 'class': 'tick', 'text-anchor': 'middle' }, shortDate(d.d)));
       }
+    });
+    delegateHover(s, 'g.col', function (g) {
+      var i = +g.getAttribute('data-i'), d = days[i], segs = segsList[i];
+      if (!d) return null;
+      var rows = segs.slice().reverse().map(function (m) { return [fmtMetric(m[idx], metric), slotName(m[0]), slotClass(m[0])]; });
+      rows.push([metric === 'cost' ? ST.cost(d) : fmtMetric(totals[i], metric), '合计']);
+      if (d.n) rows.push([d.n + ' 次', '回复']);
+      return { head: dayName(d.d), rows: rows };
     });
     host.appendChild(s);
     var used = {};
@@ -218,14 +257,14 @@
     var cut = [q(0.25), q(0.5), q(0.75)];
     return function (v) { return !(v > 0) ? 0 : v <= cut[0] ? 1 : v <= cut[1] ? 2 : v <= cut[2] ? 3 : 4; };
   }
-  function drawHeat(host) {
+  function drawHeat(host, width) {
     var by = {};
     data.days.forEach(function (d) { by[d.d] = d; });
     var end = new Date(data.range.to + 'T00:00:00'), from = new Date(data.range.from + 'T00:00:00');
     var start = new Date(Math.min(from, new Date(end.getFullYear(), end.getMonth(), end.getDate() - 181)));
     start.setDate(start.getDate() - (start.getDay() + 6) % 7);
     var weeks = Math.ceil((Math.round((end - start) / 864e5) + 1) / 7);
-    var W = Math.max(300, host.clientWidth), L = 26, T = 18;
+    var W = Math.max(300, host.clientWidth || width || 300), L = 26, T = 18;
     var stepc = Math.max(9, Math.min(17, Math.floor((W - L) / weeks))), cell = stepc - 3;
     var level = levels(data.days.map(function (d) { return d.n; }));
     var s = svg('svg', { 'class': 'chart heat', width: L + weeks * stepc, height: T + 7 * stepc, role: 'img',
@@ -246,19 +285,17 @@
             lastLabel = w;
           }
         }
-        var rect = svg('rect', { x: L + w * stepc, y: T + dw * stepc, width: cell, height: cell, rx: 2.5,
-          'class': 'cell ' + (d ? 'h' + level(d.n) : 'out') });
-        if (d) {
-          (function (d) {
-            hover(rect, function (e) {
-              showTip(e, [[d.n + ' 次', '回复'], [d.prompts + ' 次', '提问'], [ST.cost(d), '费用'], [ST.compact(d.tokens), 'tokens']],
-                dayName(d.d));
-            });
-          })(d);
-        }
-        s.appendChild(rect);
+        var attrs = { x: L + w * stepc, y: T + dw * stepc, width: cell, height: cell, rx: 2.5,
+          'class': 'cell ' + (d ? 'h' + level(d.n) : 'out') };
+        if (d) attrs['data-d'] = iso;
+        s.appendChild(svg('rect', attrs));
       }
     }
+    delegateHover(s, 'rect[data-d]', function (rect) {
+      var d = by[rect.getAttribute('data-d')];
+      if (!d) return null;
+      return { head: dayName(d.d), rows: [[d.n + ' 次', '回复'], [d.prompts + ' 次', '提问'], [ST.cost(d), '费用'], [ST.compact(d.tokens), 'tokens']] };
+    });
     var wrap = el('div', 'heatwrap');
     wrap.appendChild(s);
     host.appendChild(wrap);
@@ -268,23 +305,22 @@
     legend.appendChild(el('span', null, '多'));
     host.appendChild(legend);
   }
-  function drawHours(host) {
+  function drawHours(host, width) {
     var hrs = data.hours, flat = [].concat.apply([], hrs), level = levels(flat);
-    var W = Math.max(300, host.clientWidth), L = 30, T = 4, B = 18;
+    var W = Math.max(300, host.clientWidth || width || 300), L = 30, T = 4, B = 18;
     var stepc = Math.max(10, Math.min(30, Math.floor((W - L) / 24))), cell = stepc - 3;
     var s = svg('svg', { 'class': 'chart', width: L + 24 * stepc, height: T + 7 * stepc + B, role: 'img', 'aria-label': '一周里各个时段的回复次数' });
     for (var d = 0; d < 7; d++) {
       s.appendChild(svg('text', { x: 0, y: T + d * stepc + cell - 1, 'class': 'tick' }, '周' + ST.WEEK[d]));
       for (var h = 0; h < 24; h++) {
-        var rect = svg('rect', { x: L + h * stepc, y: T + d * stepc, width: cell, height: cell, rx: 2.5, 'class': 'cell h' + level(hrs[d][h]) });
-        (function (d, h) {
-          hover(rect, function (e) {
-            showTip(e, [[hrs[d][h] + ' 次', '回复']], '周' + ST.WEEK[d] + ' ' + ST.pad(h) + ':00–' + ST.pad((h + 1) % 24) + ':00');
-          });
-        })(d, h);
-        s.appendChild(rect);
+        s.appendChild(svg('rect', { x: L + h * stepc, y: T + d * stepc, width: cell, height: cell, rx: 2.5,
+          'class': 'cell h' + level(hrs[d][h]), 'data-w': d, 'data-h': h }));
       }
     }
+    delegateHover(s, 'rect[data-h]', function (rect) {
+      var wd = +rect.getAttribute('data-w'), hr = +rect.getAttribute('data-h');
+      return { head: '周' + ST.WEEK[wd] + ' ' + ST.pad(hr) + ':00–' + ST.pad((hr + 1) % 24) + ':00', rows: [[hrs[wd][hr] + ' 次', '回复']] };
+    });
     for (h = 0; h < 24; h += 3) s.appendChild(svg('text', { x: L + h * stepc, y: T + 7 * stepc + 12, 'class': 'tick' }, ST.pad(h)));
     host.appendChild(s);
   }
@@ -504,13 +540,22 @@
     st.style.minHeight = '';
   }
   function paint() {
-    var d = data, t = d.total, src = ST.source();
+    var d = data, t = d.total, src = ST.source(), multi = !!ST.srcSeg();
     hideTip();
     if (fillAccounts(d.accounts)) return;
     paintDigest(d);
     spanEl.textContent = d.range.from + ' → ' + d.range.to;
-    st.textContent = '';
-    if (!t.n && !d.prompts) { st.appendChild(el('p', 'empty', '这段时间里没有用量记录。')); return; }
+    var stW = st.clientWidth || 800;
+    var cardW = Math.max(300, stW - 38);
+    var halfW = window.innerWidth > 1180 ? Math.max(300, Math.floor((stW - 14) / 2) - 38) : cardW;
+    if (!t.n && !d.prompts) {
+      st.textContent = '';
+      st.appendChild(el('p', 'empty', '这段时间里没有用量记录。'));
+      return;
+    }
+
+    var frag = document.createDocumentFragment();
+    paintHost = frag;
 
     var top = el('section', 'st-hero'), big = el('div', 'big');
     big.appendChild(el('b', !t.cost && t.unpriced ? 'na' : null, ST.cost(t)));
@@ -533,7 +578,7 @@
       kpis.appendChild(tile);
     });
     top.appendChild(kpis);
-    st.appendChild(top);
+    frag.appendChild(top);
 
     var c = card('每天', '按模型分开'), redraw = null;
     toggle(c.head, [['cost', '费用'], ['tokens', 'Tokens']], metric, function (v) {
@@ -541,16 +586,14 @@
       ST.store('st-metric', v);
       redraw();
     });
-    redraw = tableToggle(c, 'daily', drawDaily, dailyTable);
+    redraw = tableToggle(c, 'daily', function (h) { drawDaily(h, cardW); }, dailyTable);
 
     var two = el('div', 'two');
-    st.appendChild(two);
-    c = card('日历', '每天回复的次数');
-    two.appendChild(c.box);
-    drawHeat(c.body);
-    c = card('时段', '一周里什么时候在用');
-    two.appendChild(c.box);
-    drawHours(c.body);
+    frag.appendChild(two);
+    c = card('日历', '每天回复的次数', null, two);
+    drawHeat(c.body, halfW);
+    c = card('时段', '一周里什么时候在用', null, two);
+    drawHours(c.body, halfW);
 
     c = card('模型', '颜色和上面每天的图一致');
     c.body.appendChild(ST.grid(['模型', '回复', '未缓存的输入', '输出', '其中思考', '读缓存', '写缓存', '命中率', '费用'], d.models.map(function (m) {
@@ -560,22 +603,25 @@
 
     var hasRealAcct = d.by_account.some(function (a) { return !!a.key; });
     if (hasRealAcct || d.quota.length) {
-      c = card('账号', d.quota.length ? '额度是应用自己记下的最近一次：5 小时窗口和 7 天窗口用了多少' : '');
+      c = card('账号', d.quota.length ? '额度是应用或 CLI 记下的最近一次窗口用量' : '');
       c.body.appendChild(ST.grid(['账号', '会话', '回复', 'Tokens', '命中率', '费用'], d.by_account.map(function (a) {
         return [a.key ? ST.acctChip(a) : '未关联账号', a.sessions, ST.compact(a.n), ST.compact(a.tokens), ST.pct(a.rate, 0), ST.cost(a)];
       }), { share: d.by_account.map(function (a) { return t.cost ? a.cost / t.cost : 0; }) }));
       if (d.quota.length) {
         var qs = el('div', 'quota');
         d.quota.forEach(function (q) {
-          var b = el('div', 'qcard'), h = el('div', 'qh');
-          h.appendChild(ST.acctChip({ key: q.org, name: q.account, email: q.email }));
+          var b = el('div', 'qcard'), h = el('div', 'qh'), left = el('span', 'qh-who');
+          left.appendChild(ST.acctChip({ key: q.org, name: q.account, email: q.email }));
+          var qmeta = q.src && ST.SRC[q.src];
+          if (src === 'all' && multi && qmeta) left.appendChild(el('span', 'badge ' + qmeta.badge, qmeta.name));
+          h.appendChild(left);
           h.appendChild(el('small', null, '记于 ' + ST.ago(q.t)));
           b.appendChild(h);
-          b.appendChild(meter('5 小时', q.five_hour));
-          b.appendChild(meter('7 天', q.seven_day));
+          if (q.five_hour != null || q.seven_day == null) b.appendChild(meter('5 小时', q.five_hour));
+          if (q.seven_day != null || q.five_hour == null) b.appendChild(meter('7 天', q.seven_day));
           var sp = el('div', 'qs');
           sp.appendChild(spark(q.trend));
-          sp.appendChild(el('small', null, '最近 7 天里 7 天窗口的变化'));
+          sp.appendChild(el('small', null, q.seven_day != null ? '最近 7 天里 7 天窗口的变化' : '最近 7 天里额度窗口的变化'));
           b.appendChild(sp);
           qs.appendChild(b);
         });
@@ -584,15 +630,12 @@
     }
 
     two = el('div', 'two');
-    st.appendChild(two);
-    c = card('推理强度', '');
-    two.appendChild(c.box);
+    frag.appendChild(two);
+    c = card('推理强度', '', null, two);
     c.body.appendChild(ST.grid(['推理强度', '回复', '输出', '其中思考', '费用'], d.efforts.map(function (e) {
       return [e.effort || '（未记录）', ST.compact(e.n), ST.compact(e.output), ST.compact(e.thinking), ST.cost(e)];
     }), { share: d.efforts.map(function (e) { return t.cost ? e.cost / t.cost : 0; }) }));
-    var multi = !!ST.srcSeg();
-    c = card('项目', '前 20 个');
-    two.appendChild(c.box);
+    c = card('项目', '前 20 个', null, two);
     c.body.appendChild(ST.grid(['项目', '会话', '回复', 'Tokens', '费用'], d.projects.map(function (p) {
       var meta = ST.SRC[p.src];
       var suffix = src === 'all' && multi && meta ? '（' + meta.name + '）' : '';
@@ -613,6 +656,10 @@
       ol.appendChild(li);
     });
     c.body.appendChild(ol);
+
+    paintHost = st;
+    st.textContent = '';
+    st.appendChild(frag);
   }
 
   window.addEventListener('resize', ST.debounce(function () { if (data) draw(); }, 200));
