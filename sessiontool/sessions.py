@@ -18,7 +18,7 @@ import zlib
 
 from . import codex as codex_mod, gemini as gemini_mod, pricing, providers
 from .claude import is_agent_file
-from .util import parse_iso_local as local_time
+from .util import load_json_dict, parse_iso_local as local_time
 
 SUMMARY_KEYS = ('first', 'last', 'n_user', 'n_asst', 'n_tools', 'n_shots', 'n_images', 'n_sent',
                 'n_compact', 'n_branch', 'nfiles', 'first_prompt', 'last_prompt', 'usage', 'day_counts')
@@ -384,6 +384,20 @@ def project(cwd):
     return '无文件夹' if not cwd or 'scratch-workspaces' in cwd else (os.path.basename(cwd.rstrip('\\/')) or cwd or '无文件夹')
 
 
+def _resolve_ancestor(cid, get_parent, known):
+    """沿父指针向上追最多 8 层，返回已知文件集合里最高层的祖先会话 ID（防成环）。"""
+    cur, anc, seen = cid, None, {cid}
+    for _ in range(8):
+        pid = get_parent(cur) or ''
+        if not pid or pid in seen:
+            break
+        seen.add(pid)
+        if pid in known:
+            anc = pid
+        cur = pid
+    return anc
+
+
 class Catalog:
     def __init__(self, index):
         self.index = index
@@ -394,7 +408,7 @@ class Catalog:
         self.inputs = None
         self._build_ver = 0
         self.sessions, self.by_page, self.by_cli, self.owner, self.agents, self.agent_labels, self.accounts = [], {}, {}, {}, {}, {}, {}
-        self.agent_meta, self.agent_paths, self.agent_file_owner = {}, {}, {}
+        self.agent_meta, self.agent_paths, self.agent_file_owner, self.children_of = {}, {}, {}, {}
         self._merged, self._content = _LRU(), _LRU()
         self._summaries = {}
         self._disk_cache = None
@@ -408,10 +422,11 @@ class Catalog:
         with self.lock:
             if not force and time.time() - self.checked < 2:
                 return False
-            changed = self.index.sync(progress) > 0
-            # 各来源元数据均按文件状态指纹缓存并保持对象引用，未变化时比较极快
-            inputs = (self.sources.app_sessions(), self.sources.codex_threads(), self.sources.account_hints(),
-                      self.sources.claude_sidecars(), self.sources.gemini_summaries(), self.sources.gemini_projects())
+            with self.sources.scan_cycle():
+                changed = self.index.sync(progress) > 0
+                # 各来源元数据均按文件状态指纹缓存并保持对象引用，未变化时比较极快
+                inputs = (self.sources.app_sessions(), self.sources.codex_threads(), self.sources.account_hints(),
+                          self.sources.claude_sidecars(), self.sources.gemini_summaries(), self.sources.gemini_projects())
             if changed or self.inputs is None or any(a is not b and a != b for a, b in zip(inputs, self.inputs)):
                 self.inputs = inputs
                 self._build(*inputs)
@@ -434,7 +449,7 @@ class Catalog:
                 aid = re.sub(r'^agent-', '', f['cli'])
                 self.agents[aid] = f
                 agents_of[os.path.basename(os.path.dirname(os.path.dirname(f['path'])))].append(f)
-                fctx = json.loads(f['ctx'] or '{}')
+                fctx = load_json_dict(f['ctx'])
                 am = agent_metas.get(aid) or {}
                 lbl = (am.get('description') or fctx.get('agent_name') or am.get('agentType') or '').strip()
                 if lbl:
@@ -465,9 +480,13 @@ class Catalog:
         self._build_claude(sessions, files, apps, jobs, custom_titles, agents_of, nonempty, page)
         self._build_codex(sessions, codex_files, threads, agents_of, nonempty, page)
         self._build_gemini(sessions, gemini_files, gemini_meta, gemini_projs, agents_of, nonempty, page)
+        children_of = collections.defaultdict(list)
         for s in sessions.values():
             p = sessions.get(s.parent_id)
             s.parent = p if p is not s else None
+            if s.parent:
+                children_of[s.parent.id].append(s)
+        self.children_of = dict(children_of)
         self._accounts(sessions.values(), *hints)
         self.sessions = list(sessions.values())
         self.by_page = {s.page: s for s in self.sessions}
@@ -509,7 +528,7 @@ class Catalog:
                 continue
             fctx = {}
             for f in own:
-                fctx.update(json.loads(f['ctx'] or '{}'))
+                fctx.update(load_json_dict(f['ctx']))
             entrypoint = fctx.get('entrypoint') or ''
             # 只有桌面应用建的会话（entrypoint 是桌面应用）却不在桌面应用清单里，才提示“不在应用列表中”；CLI 本来就不写那份清单
             orphan = unlisted and entrypoint in DESKTOP_ENTRYPOINTS
@@ -547,7 +566,7 @@ class Catalog:
         codex_by_id = {}
         parent_of = {}
         for f in codex_files:
-            ctx = json.loads(f['ctx'] or '{}')
+            ctx = load_json_dict(f['ctx'])
             tid = ctx.get('sid') or f['cli']
             t = threads.get(tid) or {}
             codex_by_id[tid] = f
@@ -557,15 +576,7 @@ class Catalog:
             parsed.append((f, ctx, tid, t))
         codex_roots = []
         for f, ctx, tid, t in parsed:
-            cur, anc, seen_p = tid, None, {tid}
-            for _ in range(8):
-                pid = parent_of.get(cur) or ''
-                if not pid or pid in seen_p:
-                    break
-                seen_p.add(pid)
-                if pid in codex_by_id:
-                    anc = pid
-                cur = pid
+            anc = _resolve_ancestor(tid, parent_of.get, codex_by_id)
             if anc:
                 self.agents[tid] = f
                 agents_of[anc].append(f)
@@ -616,19 +627,12 @@ class Catalog:
 
     def _build_gemini(self, sessions, gemini_files, gemini_meta, gemini_projs, agents_of, nonempty, page):
         gemini_by_id = {f['cli']: f for f in gemini_files}
-        gemini_ctxs = {f['cli']: json.loads(f['ctx'] or '{}') for f in gemini_files}
+        gemini_ctxs = {f['cli']: load_json_dict(f['ctx']) for f in gemini_files}
         gemini_roots = []
+        get_gparent = lambda cur: (gemini_meta.get(cur) or {}).get('parent_conversation_id') or (gemini_ctxs.get(cur) or {}).get('parent') or ''
         for f in gemini_files:
             cid = f['cli']
-            cur, anc, seen_p = cid, None, {cid}
-            for _ in range(8):
-                pid = (gemini_meta.get(cur) or {}).get('parent_conversation_id') or (gemini_ctxs.get(cur) or {}).get('parent') or ''
-                if not pid or pid in seen_p:
-                    break
-                seen_p.add(pid)
-                if pid in gemini_by_id:
-                    anc = pid
-                cur = pid
+            anc = _resolve_ancestor(cid, get_gparent, gemini_by_id)
             if anc:
                 self.agents[cid] = f
                 agents_of[anc].append(f)
@@ -841,13 +845,8 @@ class Catalog:
                         by_file[r['file']].append(r)
                 to_save = []
                 for s, isig, sig, isig_s, sig_s, key in missed:
-                    recs, links = self.merged(s)
-                    items = assemble(recs, links, set(s.cli_ids), bool(s.parent), has_branches=(s.src == 'claude'),
-                                     resolve_agent=self._agent_resolver(s))
-                    st = stats(items, bool(s.parent))
-                    rows = self.spend(s, by_file)
-                    st['nfiles'] = len(self.lineage(s))
-                    st['usage'] = summary(rows)
+                    st = self._assemble_stats(s)
+                    st['usage'] = summary(self.spend(s, by_file))
                     d = self._pack_summary(st)
                     d['title'] = self._title_of(s, d['first_prompt'])
                     self._summaries[s.id] = (key, d)
@@ -1083,6 +1082,15 @@ class Catalog:
             row['role'] = role
         return row
 
+    def _assemble_stats(self, s):
+        recs, links = self.merged(s)
+        items = assemble(recs, links, set(s.cli_ids), bool(s.parent), has_branches=(s.src == 'claude'),
+                         resolve_agent=self._agent_resolver(s))
+        st = stats(items, bool(s.parent))
+        st['items'] = items
+        st['nfiles'] = len(self.lineage(s))
+        return st
+
     def content(self, s):
         """一个会话整理好的条目、统计和用量，按文件状态缓存。只有子代理的记录变了时，只重算用量。"""
         with self.lock:
@@ -1090,12 +1098,8 @@ class Catalog:
             paths_sig = tuple(sorted(self._path_map(s).items()))
             c = self._content.get_lru(s.id)
             if not c or c['isig'] != isig or c.get('paths_sig') != paths_sig:
-                recs, links = self.merged(s)
-                items = assemble(recs, links, set(s.cli_ids), bool(s.parent), has_branches=(s.src == 'claude'),
-                                 resolve_agent=self._agent_resolver(s))
-                c = {'isig': isig, 'paths_sig': paths_sig, 'sig': None, 'psig': None,
-                     'items': items, 'nfiles': len(self.lineage(s))}
-                c.update(stats(items, bool(s.parent)))
+                c = {'isig': isig, 'paths_sig': paths_sig, 'sig': None, 'psig': None}
+                c.update(self._assemble_stats(s))
                 self._content.put_lru(s.id, c)
             if c['sig'] != sig or c.get('psig') != psig:
                 rows = self.spend(s)
@@ -1137,7 +1141,7 @@ class Catalog:
             'tools': c['tool_counts'][:10], 'usage': c['usage'], 'size': s.size,
             'first_prompt': c['first_prompt'], 'last_prompt': c['last_prompt'],
             'parent': link(s.parent) if s.parent else None,
-            'children': [link(x) for x in self.sessions if x.parent is s],
+            'children': [link(x) for x in self.children_of.get(s.id, ())],
             'link': None if no_app else 'claude://claude.ai/epitaxy/' + s.id,
             'resume': prov.resume_prefix + current}
 
@@ -1176,14 +1180,14 @@ class Catalog:
             self._content.put_lru('agent:' + agent_id, c)
             return c
 
-    def agent_session(self, agent_id):
+    def agent_session(self, agent_id, content=None):
         """构造供子代理详情页渲染用的 Session 对象（补齐模型、推理强度、归属项目与来源）。"""
         f = self.agents.get(agent_id)
         if not f:
             return None
         owner = self.agent_owner(agent_id)
         am = self.agent_meta.get(agent_id) or {}
-        c = self.agent_content(agent_id) or {}
+        c = content if content is not None else (self.agent_content(agent_id) or {})
         u = c.get('usage') or {}
         model = am.get('model') or next((m['model'] for m in u.get('models') or () if m.get('model')), '')
         effort = am.get('effort') or next((e['effort'] for e in u.get('efforts') or () if e.get('effort')), '')
@@ -1194,17 +1198,17 @@ class Catalog:
                        version=am.get('version') or (owner.version if owner else ''),
                        account=owner.account if owner else '', size=f['size'])
 
-    def agent_info(self, agent_id):
+    def agent_info(self, agent_id, content=None):
         """子代理页详情抽屉用的全部信息。"""
         f = self.agents.get(agent_id)
         if not f:
             return None
-        c = self.agent_content(agent_id)
+        c = content if content is not None else self.agent_content(agent_id)
         if not c:
             return None
         owner = self.agent_owner(agent_id)
         am = self.agent_meta.get(agent_id) or {}
-        ps = self.agent_session(agent_id)
+        ps = self.agent_session(agent_id, content=c)
         prov = providers.get(f['src'])
         return {
             'src': f['src'], 'page': '', 'title': c['title'], 'id': None, 'cli': agent_id,
@@ -1229,14 +1233,9 @@ class Catalog:
             'resume': (prov.resume_prefix + agent_id) if f['src'] == 'gemini' else ''}
 
     def agent_owner(self, agent_id):
-        """子代理属于哪个会话。Claude 放在 <会话>/subagents/ 下；Codex / Gemini 按父会话归属。"""
+        """子代理属于哪个会话（O(1) 文件归属表查找，统一覆盖 Claude / Codex / Gemini）。"""
         f = self.agents.get(agent_id)
-        if not f:
-            return None
-        if f['src'] in ('gemini', 'codex'):
-            return self.by_cli.get(f['cli'])
-        cli = os.path.basename(os.path.dirname(os.path.dirname(f['path'])))
-        return next((s for s in self.sessions if cli in s.cli_ids), None)
+        return self.agent_file_owner.get(f['id']) if f else None
 
     def find(self, key):
         """按页面编号前缀或标题片段找会话，返回匹配列表。"""
@@ -1282,8 +1281,6 @@ class Catalog:
             if r['uuid'] in seen:
                 continue
             seen.add(r['uuid'])
-            if '"meta": 1' in (r['data'] or ''):
-                continue
             text = clean_prompt(r['text'] or '') if r['kind'] != 'assistant' else (r['text'] or '')
             tool = (r['tool'] or '') if tools else ''
             low_text, low_tool = text.lower(), tool.lower()

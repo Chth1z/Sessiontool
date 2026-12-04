@@ -14,14 +14,13 @@ import re
 import sqlite3
 from urllib.parse import unquote, urlsplit
 
-from .util import readonly_sqlite, tool_hint
+from .util import UUID_RE, compact_line, readonly_sqlite, tool_hint
 
 USER_REQ = re.compile(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', re.S)
 USER_META = re.compile(r'\s*<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b[^>]*>.*?</\1>\s*', re.S)
 MODEL_SET = re.compile(r'changed setting `Model Selection` from .*? to ([^\n]+?)(?:\.(?:\s|$)|$)')
 SYS_WRAP = re.compile(r'^The following is a <SYSTEM_MESSAGE>\s*(.*?)\s*</SYSTEM_MESSAGE>\s*$', re.S)
 STEP_TS = re.compile(r'^(?:(?:Created|Completed) At: [^\r\n]*\r?\n)+')
-UUID_RE = re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b', re.I)
 EFFORTS = frozenset(('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'thinking'))
 MAX_NOTE = 8000
 EDIT_ARGS = {
@@ -69,6 +68,10 @@ def conv_id(path):
 
 TS_KEY = 'created_at'
 file_cli = conv_id
+
+
+def init_ctx(ctx, cli):
+    ctx.setdefault('sid', cli)
 
 
 def finalize_meta(ctx, meta, last_ts):
@@ -348,7 +351,7 @@ def describe(name, args):
     """工具调用 → (一行提示, 改到的文件列表)。"""
     if not isinstance(args, dict):
         return str(args or '')[:120], []
-    first = lambda s, lim=120: str(s).replace('\n', ' ').strip()[:lim]
+    first = compact_line
     if name in EDIT_ARGS:
         paths = [str(args[k]).strip() for k in EDIT_ARGS[name] if isinstance(args.get(k), str) and args[k].strip()]
         return (first(paths[0], 400) if paths else tool_hint(args)), paths

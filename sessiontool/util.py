@@ -1,11 +1,58 @@
-"""各解析与统计模块共用的零依赖基础工具。"""
+"""各解析、渲染与统计模块共用的零依赖基础工具（单一事实来源）。"""
 import contextlib
 import functools
+import json
+import os
+import re
 import sqlite3
 from datetime import datetime
 from urllib.request import pathname2url
 
 HINT_KEYS = ('description', 'file_path', 'command', 'cmd', 'pattern', 'query', 'url', 'skill', 'prompt', 'path')
+UUID_RE = re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b', re.I)
+
+
+def compact_line(s, lim=120):
+    """压成单行并截断，用于工具调用提示与摘要。"""
+    return ' '.join(str(s).split())[:lim].rstrip()
+
+
+def esc_html(s, quote=True):
+    """快速 HTML 转义：绝大多数不含特殊字符的字符串零分配直接返回。"""
+    if type(s) is not str:
+        s = str(s)
+    if '&' in s:
+        s = s.replace('&', '&amp;')
+    if '<' in s:
+        s = s.replace('<', '&lt;')
+    if '>' in s:
+        s = s.replace('>', '&gt;')
+    if quote:
+        if '"' in s:
+            s = s.replace('"', '&quot;')
+        if "'" in s:
+            s = s.replace("'", '&#x27;')
+    return s
+
+
+def load_json_dict(raw):
+    """把索引里存的 JSON 对象字符串解成 dict，空或损坏时安全回退为空字典。"""
+    if not raw:
+        return {}
+    try:
+        d = json.loads(raw)
+        return d if isinstance(d, dict) else {}
+    except ValueError:
+        return {}
+
+
+def file_stamp(path):
+    """返回文件状态指纹 (mtime_ns, size)，文件不存在或不可访问时返回 None。"""
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
 
 def tool_hint(inp):

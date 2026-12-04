@@ -931,6 +931,46 @@ class SearchAndDetailsTest(Case):
         self.assertEqual(f_chat['total'], 0)
         self.assertEqual(f_res['total'], 1)
 
+    def test_unified_scan_cycle_stats_cache_and_utils(self):
+        from sessiontool import details, util
+        # util 共享工具行为精确
+        self.assertEqual(util.esc_html('<a "b">&'), '&lt;a &quot;b&quot;&gt;&amp;')
+        self.assertEqual(util.esc_html('<a "b">&', quote=False), '&lt;a "b"&gt;&amp;')
+        self.assertEqual(util.compact_line('  a\nb\rc  ', 4), 'a b')
+        self.assertEqual(util.load_json_dict('{"k":1}'), {'k': 1})
+        self.assertEqual(util.load_json_dict('bad json'), {})
+        self.assertEqual(util.load_json_dict('[1,2]'), {})
+
+        # scan_cycle 周期内复用单次目录扫描，周期外绝不泄漏陈旧缓存
+        self.write('aaaa1111', [user('u1', None, '第一句', 1, 'aaaa1111'), asst('a1', 'u1', '回复一', 2, 'aaaa1111')])
+        cat = self.open()
+        src = self.app.sources
+        with src.scan_cycle():
+            t1 = src.transcripts_with_stat()
+            s1 = src.claude_sidecars()
+            self.assertEqual(len(t1), 1)
+            self.assertEqual(s1, ({}, {}, {}))
+        # 退出周期后新增记录应立即被单独调用看到
+        self.write('bbbb2222', [user('u2', None, '第二句', 3, 'bbbb2222'), asst('a2', 'u2', '回复二', 4, 'bbbb2222')])
+        self.assertEqual(len(src.transcripts_with_stat()), 2)
+
+        # /stats 页面与 /api/stats 均走预压缩缓存并在数据变化时自动失效
+        get = self.serve()
+        self.assertIs(self.app.stats_response()[0], self.app.stats_response()[0])
+        st1, b1, _ = get('/api/stats?days=0')
+        self.assertEqual(st1, 200)
+        j1 = json.loads(b1)
+        self.assertEqual(j1['sessions'], 1)
+        self.assertIs(self.app.figures_response('', '', 0)[0], self.app.figures_response('', '', 0)[0])
+        # 强制刷新吸收新会话后，统计缓存失效并更新为 2 个会话
+        st2, b2, _ = get('/api/stats?days=0&fresh=1')
+        self.assertEqual(st2, 200)
+        self.assertEqual(json.loads(b2)['sessions'], 2)
+
+        # load_local_image 对不存在文件安全返回 None
+        missing = os.path.join(self.root, 'does_not_exist.png')
+        self.assertIsNone(details.load_local_image(src, missing))
+
 
 class MarkdownTest(unittest.TestCase):
     def test_html_in_messages_is_escaped(self):

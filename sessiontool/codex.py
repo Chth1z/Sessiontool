@@ -10,8 +10,9 @@ import json
 import os
 import re
 
-from .util import tool_hint
+from .util import UUID_RE, compact_line, tool_hint
 
+TS_KEY = 'timestamp'
 CALLS = ('function_call', 'custom_tool_call', 'local_shell_call', 'web_search_call', 'tool_search_call', 'image_generation_call')
 OUTPUTS = ('function_call_output', 'custom_tool_call_output', 'tool_search_output')
 EDIT_TOOLS = ('apply_patch',)
@@ -25,7 +26,6 @@ PATCH_FILE_JS = re.compile(r'\*\*\* (?:Add|Update|Delete) File: ((?:\\(?![nrt"\'
 JS_CMD = re.compile(r'\bcmd\s*:\s*(?:"((?:[^"\\\n]|\\.)*)"|\'((?:[^\'\\\n]|\\.)*)\'|`([^`\n]*)`)')
 JS_TOOL = re.compile(r'\btools\.(\w+)\s*\(')
 JS_SPAWN = re.compile(r'\b(?:tools\.spawn_agent|spawn)\s*\(')
-UUID_RE = re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b', re.I)
 SHELL_FLAGS = ('-lc', '-c', '-Command', '-command', '/c', '/C')
 
 
@@ -143,7 +143,7 @@ def _first_meaningful(code):
 def describe(name, inp):
     """工具调用 → (显示的名字, 一行提示, 改到的文件)。"""
     code = inp.get('input') if isinstance(inp.get('input'), str) else ''
-    first = lambda s: str(s).replace('\n', ' ').strip()[:120]
+    first = compact_line
     if name == 'apply_patch':
         paths = list(dict.fromkeys(p.strip() for p in PATCH_FILE_RAW.findall(code)))
         return name, paths[0] if paths else first(code), paths

@@ -5,10 +5,8 @@
 """
 import collections
 import gzip
-import hashlib
 import html as html_mod
 import json
-import os
 import re
 import threading
 import time
@@ -20,7 +18,7 @@ from . import __version__, pricing, providers, render, stats
 from .details import load_image, load_local_image, load_sent_image, load_tool
 from .export import export_html, export_markdown, safe_name
 from .index import Index
-from .sessions import Catalog, Session, _LRU
+from .sessions import Catalog, _LRU
 
 CSP = ("default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; "
        "connect-src 'self'; base-uri 'none'; form-action 'none'")
@@ -45,7 +43,6 @@ _TOOLS_RE = re.compile(r'<details class="tools">.*?</details>', re.S)
 _SYS_RE = re.compile(r'<details class="fold sys">.*?</details>', re.S)
 _MSG_RE = re.compile(r'<section class="msg\b.*?</section>', re.S)
 _TAG_RE = re.compile(r'<[^>]+>')
-_ASSET_CACHE = {}
 
 
 def _find_anchor_block(v, anchor):
@@ -91,29 +88,12 @@ def _find_matching_blocks(v, terms, view):
     return [i for i, txt in enumerate(texts) if txt and any(t in txt for t in terms)]
 
 
-def _static_asset(name):
-    """按文件 (mtime_ns, size) 缓存静态资源的原文、gzip 压缩版与 ETag。"""
-    path = os.path.join(render.STATIC, name)
-    st = os.stat(path)
-    stamp = (st.st_mtime_ns, st.st_size)
-    hit = _ASSET_CACHE.get(name)
-    if hit and hit[0] == stamp:
-        return hit[1]
-    with open(path, 'rb') as f:
-        raw = f.read()
-    gz = gzip.compress(raw, compresslevel=6) if len(raw) >= 512 else None
-    etag = '"%s"' % hashlib.sha1(raw).hexdigest()[:16]
-    val = (raw, gz, etag)
-    _ASSET_CACHE[name] = (stamp, val)
-    return val
-
-
 class App:
     def __init__(self, sources):
         self.sources = sources
         self.index = Index(sources)
         self.catalog = Catalog(self.index)
-        self.pages, self.figures, self._index_cache = _LRU(24), _LRU(32), None
+        self.pages, self.figures, self._index_cache, self._stats_cache = _LRU(24), _LRU(32), None, None
         self._cache_lock = threading.Lock()
         self.version = 0                    # 每发现一次变化加一，等着的事件流据此醒来
         self.cond = threading.Condition()
@@ -147,14 +127,13 @@ class App:
         """[(会话, 摘要, 层级, 家族最后活动时间)]：按家族最后活动倒序，复刻的会话紧跟在原会话后面。"""
         cat = self.catalog
         info = cat.summaries(cat.sessions)
-        kids, roots = collections.defaultdict(list), []
-        for s in cat.sessions:
-            (kids[s.parent.id] if s.parent else roots).append(s)
+        kids = cat.children_of
+        roots = [s for s in cat.sessions if not s.parent]
         latest = {}
 
         def family_last(s, seen=()):
             if s.id not in latest:
-                latest[s.id] = max([info[s.id]['last']] + [family_last(k, seen + (s.id,)) for k in kids[s.id] if k.id not in seen])
+                latest[s.id] = max([info[s.id]['last']] + [family_last(k, seen + (s.id,)) for k in kids.get(s.id, ()) if k.id not in seen])
             return latest[s.id]
 
         out, done = [], set()
@@ -164,7 +143,7 @@ class App:
                 return
             done.add(s.id)
             out.append((s, info[s.id], depth, stamp))
-            for k in sorted(kids[s.id], key=family_last, reverse=True):
+            for k in sorted(kids.get(s.id, ()), key=family_last, reverse=True):
                 walk(k, depth + 1, stamp)
 
         for s in sorted(roots, key=family_last, reverse=True):
@@ -204,7 +183,7 @@ class App:
         """会话页的各部分（标题区、对话的各块、目录、详情），先比对轻量结构指纹，命中时跳过 cat.info 与 JSON 序列化。"""
         cat = self.catalog
         state = cat.state(s)
-        rel = ([s.parent] if s.parent else []) + [x for x in cat.sessions if x.parent is s]
+        rel = ([s.parent] if s.parent else []) + list(cat.children_of.get(s.id, ()))
         rel_sig = tuple((x.id, x.record_title, x.file_title, x.files[-1]['off'] if x.files else 0) for x in rel)
         key = (state, cat._build_ver, pricing.signature(), rel_sig)
         with self._cache_lock:
@@ -233,6 +212,18 @@ class App:
         gz = gzip.compress(raw, compresslevel=5) if len(raw) >= 1024 else None
         v['_html_raw'] = raw
         v['_html_gz'] = gz
+        return raw, gz
+
+    def stats_response(self):
+        """统计页骨架的 (UTF-8 原文, 预压缩 gzip 字节)，按目录状态缓存。"""
+        cat = self.catalog
+        sig = cat.state()
+        hit = self._stats_cache
+        if hit and hit[0] == sig:
+            return hit[1], hit[2]
+        raw = render.stats_page(cat.sessions, sig).encode('utf-8')
+        gz = gzip.compress(raw, compresslevel=5) if len(raw) >= 1024 else None
+        self._stats_cache = (sig, raw, gz)
         return raw, gz
 
     def _figures_entry(self, src, account, days):
@@ -307,7 +298,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def reply_json(self, obj, status=200):
-        self.reply(json.dumps(obj, ensure_ascii=False), 'application/json; charset=utf-8', status)
+        self.reply(json.dumps(obj, ensure_ascii=False, separators=(',', ':')), 'application/json; charset=utf-8', status)
 
     def handle_safely(self, route):
         # 只接受发往本机地址的请求，防止别的网站借 DNS 重绑定读取会话内容
@@ -331,6 +322,62 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.handle_safely(self.route_post)
 
+    def _serve_chunk(self, app, arg):
+        s = app.catalog.by_page.get(arg('page'))
+        if not s:
+            return self.not_found()
+        v = app.view(s)
+        bks, ks, total = v['blocks'], v['keys'], len(v['blocks'])
+        anchor = arg('anchor').strip()
+        if anchor:
+            bi = _find_anchor_block(v, anchor)
+            if bi < 0:
+                return self.reply_json({'sig': v['sig'], 'total': total, 'start': 0, 'bi': -1, 'blocks': [], 'keys': []})
+            start, end = max(0, bi - 2), min(total, bi + 5)
+        else:
+            try:
+                start = max(0, min(total, int(arg('start') or 0)))
+                end = max(start, min(total, int(arg('end') or (start + 12))))
+            except ValueError:
+                start, end = 0, min(total, 12)
+            end = min(end, start + 40)
+            bi = start
+        return self.reply_json({'sig': v['sig'], 'total': total, 'start': start, 'bi': bi,
+                                'blocks': bks[start:end], 'keys': ks[start:end]})
+
+    def _serve_find(self, app, arg):
+        s = app.catalog.by_page.get(arg('page'))
+        if not s:
+            return self.not_found()
+        q = arg('q').strip()
+        vw = arg('view') if arg('view') in ('full', 'chat', 'result') else 'full'
+        terms = [t.lower() for t in q.split() if t]
+        if not terms:
+            return self.reply_json({'q': q, 'blocks': [], 'total': 0})
+        hits = _find_matching_blocks(app.view(s), terms, vw)
+        return self.reply_json({'q': q, 'blocks': hits, 'total': len(hits)})
+
+    def _serve_agent(self, app, agent_id, arg, fragment=False):
+        cat = app.catalog
+        c = cat.agent_content(agent_id)
+        if not c:
+            return self.not_found()
+        pseudo = cat.agent_session(agent_id, content=c)
+        info = cat.agent_info(agent_id, content=c)
+        mode = render.ServerMode(cat.agents, cat.agent_labels, from_agent=agent_id)
+        if fragment:
+            return self.reply_json(render.agent_fragment(pseudo, c, mode, info))
+        owner = cat.agent_owner(agent_id)
+        caller = arg('from')
+        if caller and caller != agent_id and caller in cat.agents:
+            clbl = cat.agent_labels.get(caller) or caller[:8]
+            back = ('/agent/' + quote(caller, safe=''), '回到子代理（%s）' % clbl[:18])
+        elif owner:
+            back = ('/s/' + owner.page, '回到会话')
+        else:
+            back = ('/', '全部会话')
+        return self.reply(render.session_page(pseudo, c, mode, back=back, info=info))
+
     def route(self):
         app = self.server.app
         url = urlsplit(self.path)
@@ -350,7 +397,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(raw, pre_gzip=gz)
         if path == '/stats':
             app.refresh(force=fresh)
-            return self.reply(render.stats_page(app.catalog.sessions, app.catalog.state()))
+            raw, gz = app.stats_response()
+            return self.reply(raw, pre_gzip=gz)
         if path == '/api/stats':
             app.refresh(force=fresh)
             days = int(arg('days')) if arg('days').isdigit() and int(arg('days')) in RANGES else 0
@@ -363,42 +411,13 @@ class Handler(BaseHTTPRequestHandler):
             s = app.catalog.by_page.get(arg('page'))
             return self.reply_json(app.catalog.info(s)) if s else self.not_found()
         if path == '/api/chunk':
-            s = app.catalog.by_page.get(arg('page'))
-            if not s:
-                return self.not_found()
-            v = app.view(s)
-            bks, ks, total = v['blocks'], v['keys'], len(v['blocks'])
-            anchor = arg('anchor').strip()
-            if anchor:
-                bi = _find_anchor_block(v, anchor)
-                if bi < 0:
-                    return self.reply_json({'sig': v['sig'], 'total': total, 'start': 0, 'bi': -1, 'blocks': [], 'keys': []})
-                start, end = max(0, bi - 2), min(total, bi + 5)
-            else:
-                try:
-                    start = max(0, min(total, int(arg('start') or 0)))
-                    end = max(start, min(total, int(arg('end') or (start + 12))))
-                except ValueError:
-                    start, end = 0, min(total, 12)
-                end = min(end, start + 40)
-                bi = start
-            return self.reply_json({'sig': v['sig'], 'total': total, 'start': start, 'bi': bi,
-                                    'blocks': bks[start:end], 'keys': ks[start:end]})
+            return self._serve_chunk(app, arg)
         if path == '/api/find':
-            s = app.catalog.by_page.get(arg('page'))
-            if not s:
-                return self.not_found()
-            q = arg('q').strip()
-            vw = arg('view') if arg('view') in ('full', 'chat', 'result') else 'full'
-            terms = [t.lower() for t in q.split() if t]
-            if not terms:
-                return self.reply_json({'q': q, 'blocks': [], 'total': 0})
-            hits = _find_matching_blocks(app.view(s), terms, vw)
-            return self.reply_json({'q': q, 'blocks': hits, 'total': len(hits)})
+            return self._serve_find(app, arg)
         if path.startswith('/static/'):
             name = path[8:]
             if name in STATIC_TYPES:
-                raw, gz, etag = _static_asset(name)
+                raw, gz, etag, _ = render.static_asset(name)
                 if self.headers.get('If-None-Match') == etag:
                     return self.reply(b'', STATIC_TYPES[name], status=304, cache='no-cache', extra={'ETag': etag})
                 return self.reply(raw, STATIC_TYPES[name], cache='no-cache', extra={'ETag': etag}, pre_gzip=gz)
@@ -431,33 +450,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(got[0], got[1], cache='private, max-age=3600') if got else self.not_found()
         if path == '/api/agent':
             app.refresh(force=fresh)
-            agent_id = arg('id')
-            c = app.catalog.agent_content(agent_id)
-            if not c:
-                return self.not_found()
-            pseudo = app.catalog.agent_session(agent_id)
-            info = app.catalog.agent_info(agent_id)
-            mode = render.ServerMode(app.catalog.agents, app.catalog.agent_labels, from_agent=agent_id)
-            return self.reply_json(render.agent_fragment(pseudo, c, mode, info))
+            return self._serve_agent(app, arg('id'), arg, fragment=True)
         if path.startswith('/agent/'):
             app.refresh(force=fresh)
-            agent_id = path[7:]
-            c = app.catalog.agent_content(agent_id)
-            if not c:
-                return self.not_found()
-            owner = app.catalog.agent_owner(agent_id)
-            caller = arg('from')
-            if caller and caller != agent_id and caller in app.catalog.agents:
-                clbl = app.catalog.agent_labels.get(caller) or caller[:8]
-                back = ('/agent/' + quote(caller, safe=''), '回到子代理（%s）' % clbl[:18])
-            elif owner:
-                back = ('/s/' + owner.page, '回到会话')
-            else:
-                back = ('/', '全部会话')
-            pseudo = app.catalog.agent_session(agent_id)
-            info = app.catalog.agent_info(agent_id)
-            mode = render.ServerMode(app.catalog.agents, app.catalog.agent_labels, from_agent=agent_id)
-            return self.reply(render.session_page(pseudo, c, mode, back=back, info=info))
+            return self._serve_agent(app, path[7:], arg, fragment=False)
         if path == '/local':
             got = load_local_image(app.sources, arg('p'))
             return self.reply(got[0], got[1], cache='private, max-age=86400') if got else self.not_found()

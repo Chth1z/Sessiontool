@@ -90,7 +90,7 @@ def cmd_export(args):
         if len(targets) > 1:
             print('匹配到多个会话，请用编号指定：')
             for s in targets:
-                print('  %-10s %s' % (s.page, cat.content(s)['title']))
+                print('  %-10s %s' % (s.page, cat.summary(s)['title']))
             sys.exit(1)
     for s in targets:
         print(export_to(cat, s, args.out, args.format, args.images))

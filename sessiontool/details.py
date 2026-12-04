@@ -140,8 +140,11 @@ def load_sent_image(index, ref):
     media = IMAGE_TYPES.get(os.path.splitext(path)[1].lower())
     if not media or not os.path.isfile(path):
         return None
-    with open(path, 'rb') as f:
-        return f.read(), media
+    try:
+        with open(path, 'rb') as f:
+            return f.read(), media
+    except OSError:
+        return None
 
 
 def load_local_image(sources, path):
@@ -149,5 +152,8 @@ def load_local_image(sources, path):
     media = IMAGE_TYPES.get(os.path.splitext(real or '')[1].lower())
     if not real or not media:
         return None
-    with open(real, 'rb') as f:
-        return f.read(), media
+    try:
+        with open(real, 'rb') as f:
+            return f.read(), media
+    except OSError:
+        return None

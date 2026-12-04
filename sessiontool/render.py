@@ -4,6 +4,8 @@
 """
 import bisect
 import collections
+import gzip
+import hashlib
 import json
 import os
 import re
@@ -14,7 +16,7 @@ from urllib.parse import quote
 from . import providers
 from .markdown import cells, inline, md
 from .pricing import model_name
-from .util import parse_iso_local as local
+from .util import esc_html as esc, file_stamp, parse_iso_local as local
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static')
 WEEK = '一二三四五六日'
@@ -25,22 +27,6 @@ PAGE_SCRIPTS = {
 }
 
 # ---------- 小工具 ----------
-
-
-def esc(s):
-    if type(s) is not str:
-        s = str(s)
-    if '&' in s:
-        s = s.replace('&', '&amp;')
-    if '<' in s:
-        s = s.replace('<', '&lt;')
-    if '>' in s:
-        s = s.replace('>', '&gt;')
-    if '"' in s:
-        s = s.replace('"', '&quot;')
-    if "'" in s:
-        s = s.replace("'", '&#x27;')
-    return s
 
 
 def fmt(iso, f='%Y-%m-%d %H:%M'):
@@ -125,12 +111,16 @@ def looks_like_path(s):
     return False
 
 
+def _shorten_path(path, cwd_prefix, cwd_cut, keep=64):
+    if cwd_prefix and path.replace('/', '\\').rstrip('\\').lower().startswith(cwd_prefix):
+        path = path[cwd_cut:]
+    return path if len(path) <= keep else '…' + path[-keep:]
+
+
 def short_path(path, cwd='', keep=64):
     """长路径只留有辨识度的部分：在项目内的写相对路径，否则留末尾。"""
-    norm = lambda p: p.replace('/', '\\').rstrip('\\').lower()
-    if cwd and norm(path).startswith(norm(cwd) + '\\'):
-        path = path[len(cwd.rstrip('\\/')) + 1:]
-    return path if len(path) <= keep else '…' + path[-keep:]
+    prefix = (cwd.replace('/', '\\').rstrip('\\').lower() + '\\') if cwd else ''
+    return _shorten_path(path, prefix, len(cwd.rstrip('\\/')) + 1 if cwd else 0, keep)
 
 
 def preview(text):
@@ -146,17 +136,27 @@ def hue(name):
 _STATIC_CACHE = {}
 
 
-def static_text(name):
+def static_asset(name):
+    """统一的静态资源缓存：按 (mtime_ns, size) 返回 (raw_bytes, gz_bytes, etag, text_or_None)。"""
     path = os.path.join(STATIC, name)
-    st = os.stat(path)
-    stamp = (st.st_mtime_ns, st.st_size)
+    stamp = file_stamp(path)
     hit = _STATIC_CACHE.get(name)
     if hit and hit[0] == stamp:
         return hit[1]
-    with open(path, encoding='utf-8') as f:
-        text = f.read()
-    _STATIC_CACHE[name] = (stamp, text)
-    return text
+    with open(path, 'rb') as f:
+        raw = f.read()
+    gz = gzip.compress(raw, compresslevel=6) if len(raw) >= 512 else None
+    etag = '"%s"' % hashlib.sha1(raw).hexdigest()[:16]
+    val = [raw, gz, etag, None]
+    _STATIC_CACHE[name] = (stamp, val)
+    return val
+
+
+def static_text(name):
+    val = static_asset(name)
+    if val[3] is None:
+        val[3] = val[0].decode('utf-8')
+    return val[3]
 
 
 def head(title, standalone):
@@ -357,8 +357,6 @@ class Renderer:
         self.cwd = cwd
         self._cwd_prefix = (cwd.replace('/', '\\').rstrip('\\').lower() + '\\') if cwd else ''
         self._cwd_cut = len(cwd.rstrip('\\/')) + 1 if cwd else 0
-        if isinstance(src, bool):
-            src = 'codex' if src else 'claude'
         p = providers.get(src)
         self.who = (p.name, p.initial, ' ' + p.cls if p.cls else '')    # 答复的署名、头像上的字、样式
         self.spend = spend or []            # [(时间, 费用, 输出 token)]，按时间排好
@@ -451,14 +449,7 @@ class Renderer:
                 text = esc(lbl[:20]) if lbl else ('子代理 %d' % k)
                 badges += '<a class="badge go" href="%s" data-agent="%s" title="%s">%s →</a>' % (u, esc(aid), esc(lbl or aid), text)
         raw_hint = t['hint']
-        if looks_like_path(raw_hint):
-            if self._cwd_prefix and raw_hint.replace('/', '\\').rstrip('\\').lower().startswith(self._cwd_prefix):
-                p_hint = raw_hint[self._cwd_cut:]
-            else:
-                p_hint = raw_hint
-            hint = p_hint if len(p_hint) <= 64 else '…' + p_hint[-64:]
-        else:
-            hint = raw_hint
+        hint = _shorten_path(raw_hint, self._cwd_prefix, self._cwd_cut) if looks_like_path(raw_hint) else raw_hint
         attrs = self.anchor('t-', t['u']) + (' data-r="%s"' % t['ru'] if t['ru'] else '') + self.mode.tool_attrs(t)
         return ('<details class="tool"%s><summary><code>%s</code><span class="hint" title="%s">%s</span>%s</summary>%s</details>'
                 % (attrs, esc(t['name']), esc(raw_hint), esc(hint), badges, self.mode.tool_body(t)))

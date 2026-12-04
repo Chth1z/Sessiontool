@@ -105,9 +105,6 @@ details.menu>div{position:absolute;right:0;top:calc(100% + 6px);background:var(-
 details.menu a,details.menu div>button{display:block;width:100%;padding:7px 10px;border:0;border-radius:7px;background:none;color:var(--fg);text-decoration:none;text-align:left;font-size:13px;white-space:normal}
 details.menu a:hover,details.menu div>button:hover{background:var(--bg)}
 details.menu small{display:block;color:var(--faint);font-size:11.5px}
-details.menu [data-act=auto]{display:flex;justify-content:space-between;align-items:center}
-details.menu [data-act=auto]:after{content:"关";color:var(--faint);font-size:11.5px}
-details.menu [data-act=auto].on:after{content:"开";color:var(--ok);font-weight:600}
 
 /* ============ 索引页与统计页：左右分栏独立滚动 ============ */
 .shell{display:grid;grid-template-columns:292px minmax(0,1fr);height:100vh;overflow:hidden}
@@ -633,7 +630,6 @@ ol.toplist b{grid-column:2;grid-row:1/span 2;align-self:center;font-variant-nume
 @keyframes rise{from{opacity:0;transform:translateY(8px)}}
 @keyframes pop{from{opacity:0;transform:translateY(-4px) scale(.98)}}
 @keyframes fade{from{opacity:0}}
-@keyframes grow{to{transform:scaleX(1)}}
 @keyframes shimmer{to{background-position:-200% 0}}
 @keyframes beat{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--ok) 55%,transparent)}70%,100%{box-shadow:0 0 0 6px transparent}}
 .ib.spin .ic{animation:spin .7s linear infinite}
@@ -677,7 +673,7 @@ ol.toplist b{grid-column:2;grid-row:1/span 2;align-self:center;font-variant-nume
 @media print{
   .layout>nav,.shell>aside,.bar,.find,.toasts,.floats,.progress,.copy,.cc,.live,.newpill,.tip,.filters{display:none!important}
   .shell,.layout,.shell>main,.session main{display:block!important;height:auto!important;overflow:visible!important}
-  .row,.turn{content-visibility:visible!important}
+  .row{content-visibility:visible!important}
   .page{max-width:none!important;padding:0!important}
   pre{max-height:none}
 }

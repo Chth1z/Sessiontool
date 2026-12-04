@@ -1,6 +1,8 @@
 """极简 Markdown → HTML 渲染器（无第三方依赖，转义所有原始 HTML，防止 XSS）。"""
 import re
 
+from .util import esc_html
+
 LIST = re.compile(r'^(\s*)([-*+]|\d+[.)])\s+(.*)')
 TABLE_SEP = re.compile(r'\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?')
 CODE_RE = re.compile(r'`([^`\n]+)`')
@@ -23,43 +25,19 @@ def _link_repl(m):
     return '<span class="flink" title="%s">%s</span>' % (url, text)
 
 
-def _esc_text(s):
-    if '&' in s:
-        s = s.replace('&', '&amp;')
-    if '<' in s:
-        s = s.replace('<', '&lt;')
-    if '>' in s:
-        s = s.replace('>', '&gt;')
-    return s
-
-
-def _esc_code(s):
-    if '&' in s:
-        s = s.replace('&', '&amp;')
-    if '<' in s:
-        s = s.replace('<', '&lt;')
-    if '>' in s:
-        s = s.replace('>', '&gt;')
-    if '"' in s:
-        s = s.replace('"', '&quot;')
-    if "'" in s:
-        s = s.replace("'", '&#x27;')
-    return s
-
-
 def inline(s):
     if not s:
         return ''
     # 绝大多数普通行不含行内 Markdown 记号，直接转义可省去全部正则扫描
     if '`' not in s and '[' not in s and '*' not in s:
-        return _esc_text(s)
+        return esc_html(s, False)
     codes = []
     if '`' in s:
         def stash(m):
-            codes.append('<code>' + _esc_code(m.group(1)) + '</code>')
+            codes.append('<code>' + esc_html(m.group(1), True) + '</code>')
             return '\x00%d\x00' % (len(codes) - 1)
         s = CODE_RE.sub(stash, s.replace('\x00', '') if '\x00' in s else s)
-    s = _esc_text(s)
+    s = esc_html(s, False)
     if '[' in s and '](' in s:
         s = LINK_RE.sub(_link_repl, s)
     if '*' in s:
@@ -110,7 +88,7 @@ def md(text):
                 i += 1
             # 外面包一层，页面脚本在这层上放“复制”按钮；data-lang 用来显示语言
             out.append('<div class="code"%s><pre><code>%s</code></pre></div>'
-                       % (' data-lang="%s"' % lang if lang else '', _esc_code('\n'.join(buf))))
+                       % (' data-lang="%s"' % lang if lang else '', esc_html('\n'.join(buf), True)))
             i += 1
             continue
         if c0 == '#':

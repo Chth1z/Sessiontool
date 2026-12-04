@@ -1,13 +1,15 @@
 """数据位置：会话记录（Claude Code、Codex 和 Gemini）、桌面应用的会话清单（含 multi-claude 的各个配置）、本工具自己的索引。"""
 import base64
+import contextlib
 import glob
 import json
 import os
 import re
 import sqlite3
+import threading
 
 from . import gemini as gemini_mod
-from .util import readonly_sqlite
+from .util import file_stamp as _file_stamp, readonly_sqlite
 
 # 清单里只留用得到的字段：完整的记录带着几十 KB 的提示词快照，缓存起来没有意义
 KEEP = ('sessionId', 'cliSessionId', 'priorCliSessionIds', 'title', 'cwd', 'createdAt', 'lastActivityAt', 'isArchived',
@@ -21,6 +23,20 @@ def _scandir(path):
         return os.scandir(path)
     except OSError:
         return None
+
+
+def _iter_dirs(path):
+    """安全列出某目录下的直接子目录 DirEntry，目录不存在或无权限时静默跳过。"""
+    it = _scandir(path)
+    if it is None:
+        return
+    with it:
+        for e in it:
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    yield e
+            except OSError:
+                continue
 
 
 def _walk_matching(root, pred):
@@ -41,14 +57,6 @@ def _walk_matching(root, pred):
                         yield e.path, st.st_size, st.st_mtime_ns
                 except OSError:
                     continue
-
-
-def _stat_file(path):
-    try:
-        st = os.stat(path)
-        return st.st_size, st.st_mtime_ns
-    except OSError:
-        return None
 
 
 def gemini_app_dirs():
@@ -113,14 +121,6 @@ def read_json(path):
         with open(path, encoding='utf-8') as f:
             return json.load(f)
     except (OSError, ValueError):
-        return None
-
-
-def _file_stamp(path):
-    try:
-        st = os.stat(path)
-        return (st.st_mtime_ns, st.st_size)
-    except OSError:
         return None
 
 
@@ -199,6 +199,64 @@ class Sources:
         self._gemini_projects = _StampCache({})
         self._hints = _StampCache(({}, {}))
         self._plan_usage = _StampCache([])
+        self._cycle = threading.local()
+
+    @contextlib.contextmanager
+    def scan_cycle(self):
+        """单次刷新周期内合并对 ~/.claude/projects 的遍历：transcripts 与 sidecars 共享同一次目录扫描。"""
+        depth = getattr(self._cycle, 'depth', 0)
+        self._cycle.depth = depth + 1
+        try:
+            yield
+        finally:
+            depth = getattr(self._cycle, 'depth', 1) - 1
+            self._cycle.depth = depth
+            if depth <= 0:
+                self._cycle.claude = None
+
+    def _scan_claude_root(self):
+        """单遍扫描 Claude projects 目录，同时收集记录文件、custom-title.json 与 subagents/*.meta.json。"""
+        in_cycle = getattr(self._cycle, 'depth', 0) > 0
+        if in_cycle:
+            cached = getattr(self._cycle, 'claude', None)
+            if cached is not None:
+                return cached
+        transcripts, title_files, agent_meta_files = [], [], []
+        for proj in _iter_dirs(self.root):
+            pit = _scandir(proj.path)
+            if pit is None:
+                continue
+            with pit:
+                for e in pit:
+                    try:
+                        if e.is_file(follow_symlinks=False):
+                            if e.name.endswith('.jsonl'):
+                                st = e.stat(follow_symlinks=False)
+                                transcripts.append((e.path, 'claude', st.st_size, st.st_mtime_ns))
+                        elif e.is_dir(follow_symlinks=False):
+                            tp = os.path.join(e.path, 'custom-title.json')
+                            stamp = _file_stamp(tp)
+                            if stamp is not None:
+                                title_files.append((tp, stamp, e.name))
+                            sit = _scandir(os.path.join(e.path, 'subagents'))
+                            if sit is not None:
+                                with sit:
+                                    for se in sit:
+                                        if not se.is_file(follow_symlinks=False):
+                                            continue
+                                        if se.name.endswith('.jsonl'):
+                                            st = se.stat(follow_symlinks=False)
+                                            transcripts.append((se.path, 'claude', st.st_size, st.st_mtime_ns))
+                                        elif se.name.endswith('.meta.json'):
+                                            st = se.stat(follow_symlinks=False)
+                                            aid = re.sub(r'^agent-', '', se.name[:-10])
+                                            agent_meta_files.append((se.path, (st.st_mtime_ns, st.st_size), aid))
+                    except OSError:
+                        continue
+        res = (transcripts, title_files, agent_meta_files)
+        if in_cycle:
+            self._cycle.claude = res
+        return res
 
     def gemini_dirs(self):
         """Gemini（Antigravity 应用与 CLI）的数据目录 → [(目录, 来源)]。
@@ -220,37 +278,8 @@ class Sources:
 
     def transcripts_with_stat(self):
         """[(路径, 来源, size, mtime_ns)]：用 os.scandir 一次性收集各来源记录与文件状态，避免重复 stat。"""
-        out = []
-        # Claude：projects/<项目>/*.jsonl 与 projects/<项目>/<会话>/subagents/*.jsonl
-        it = _scandir(self.root)
-        if it is not None:
-            with it:
-                for proj in it:
-                    try:
-                        if not proj.is_dir(follow_symlinks=False):
-                            continue
-                    except OSError:
-                        continue
-                    pit = _scandir(proj.path)
-                    if pit is None:
-                        continue
-                    with pit:
-                        for e in pit:
-                            try:
-                                if e.is_file(follow_symlinks=False):
-                                    if e.name.endswith('.jsonl'):
-                                        st = e.stat(follow_symlinks=False)
-                                        out.append((e.path, 'claude', st.st_size, st.st_mtime_ns))
-                                elif e.is_dir(follow_symlinks=False):
-                                    sit = _scandir(os.path.join(e.path, 'subagents'))
-                                    if sit is not None:
-                                        with sit:
-                                            for se in sit:
-                                                if se.name.endswith('.jsonl') and se.is_file(follow_symlinks=False):
-                                                    st = se.stat(follow_symlinks=False)
-                                                    out.append((se.path, 'claude', st.st_size, st.st_mtime_ns))
-                            except OSError:
-                                continue
+        claude_rows, _, _ = self._scan_claude_root()
+        out = list(claude_rows)
         # Codex：sessions/**/rollout-*.jsonl 与 archived_sessions/**/rollout-*.jsonl
         is_rollout = lambda n: n.startswith('rollout-') and n.endswith('.jsonl')
         for sub in ('sessions', 'archived_sessions'):
@@ -258,26 +287,17 @@ class Sources:
                 out.append((p, 'codex', sz, mt))
         # Gemini（Antigravity）：<dir>/brain/*/.system_generated/logs/transcript_full.jsonl（回退 transcript.jsonl）
         for d, _ in self.gemini_dirs():
-            bit = _scandir(os.path.join(d, 'brain'))
-            if bit is None:
-                continue
-            with bit:
-                for conv in bit:
-                    try:
-                        if not conv.is_dir(follow_symlinks=False):
-                            continue
-                    except OSError:
-                        continue
-                    logs = os.path.join(conv.path, '.system_generated', 'logs')
-                    full = os.path.join(logs, 'transcript_full.jsonl')
-                    info = _stat_file(full)
-                    if info is not None:
-                        out.append((full, 'gemini', info[0], info[1]))
-                    else:
-                        compact = os.path.join(logs, 'transcript.jsonl')
-                        info = _stat_file(compact)
-                        if info is not None:
-                            out.append((compact, 'gemini', info[0], info[1]))
+            for conv in _iter_dirs(os.path.join(d, 'brain')):
+                logs = os.path.join(conv.path, '.system_generated', 'logs')
+                full = os.path.join(logs, 'transcript_full.jsonl')
+                stamp = _file_stamp(full)
+                if stamp is not None:
+                    out.append((full, 'gemini', stamp[1], stamp[0]))
+                else:
+                    compact = os.path.join(logs, 'transcript.jsonl')
+                    stamp = _file_stamp(compact)
+                    if stamp is not None:
+                        out.append((compact, 'gemini', stamp[1], stamp[0]))
         out.sort(key=lambda x: x[0])
         return out
 
@@ -323,54 +343,15 @@ class Sources:
     def claude_sidecars(self):
         """Claude Code CLI 的旁路状态：(后台任务 {sessionId: {name, state}}, 自定义标题 {sessionId: title}, 子代理元信息 {agentId: dict})。
         在 claude agents 里按 Ctrl+X（或 claude rm）删除后台会话时，jobs/<jobId>/state.json 会被删掉，但 .jsonl 原样保留。"""
-        job_files, title_files, agent_meta_files = [], [], []
-        jit = _scandir(self.jobs)
-        if jit is not None:
-            with jit:
-                for e in jit:
-                    try:
-                        if not e.is_dir(follow_symlinks=False):
-                            continue
-                    except OSError:
-                        continue
-                    sp = os.path.join(e.path, 'state.json')
-                    info = _stat_file(sp)
-                    if info is not None:
-                        job_files.append((sp, (info[1], info[0])))
-        rit = _scandir(self.root)
-        if rit is not None:
-            with rit:
-                for proj in rit:
-                    try:
-                        if not proj.is_dir(follow_symlinks=False):
-                            continue
-                    except OSError:
-                        continue
-                    pit = _scandir(proj.path)
-                    if pit is None:
-                        continue
-                    with pit:
-                        for e in pit:
-                            try:
-                                if not e.is_dir(follow_symlinks=False):
-                                    continue
-                            except OSError:
-                                continue
-                            tp = os.path.join(e.path, 'custom-title.json')
-                            info = _stat_file(tp)
-                            if info is not None:
-                                title_files.append((tp, (info[1], info[0]), e.name))
-                            sit = _scandir(os.path.join(e.path, 'subagents'))
-                            if sit is not None:
-                                with sit:
-                                    for se in sit:
-                                        try:
-                                            if se.name.endswith('.meta.json') and se.is_file(follow_symlinks=False):
-                                                st = se.stat(follow_symlinks=False)
-                                                aid = re.sub(r'^agent-', '', se.name[:-10])
-                                                agent_meta_files.append((se.path, (st.st_mtime_ns, st.st_size), aid))
-                                        except OSError:
-                                            continue
+        job_files = []
+        for e in _iter_dirs(self.jobs):
+            sp = os.path.join(e.path, 'state.json')
+            stamp = _file_stamp(sp)
+            if stamp is not None:
+                job_files.append((sp, stamp))
+        _, title_files, agent_meta_files = self._scan_claude_root()
+        title_files = list(title_files)
+        agent_meta_files = list(agent_meta_files)
         job_files.sort()
         title_files.sort()
         agent_meta_files.sort()

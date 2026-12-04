@@ -11,9 +11,9 @@ import os
 import sqlite3
 import threading
 
-from . import claude, providers
-from .claude import EMAIL, LOCAL_IMAGE, is_agent_file, parse_record, prompt_blocks, usage as claude_usage
-from .util import HINT_KEYS, flatten_result, is_base64_image, tool_hint
+from . import providers
+from .claude import is_agent_file
+from .util import load_json_dict
 
 SCHEMA = 15
 
@@ -107,8 +107,6 @@ class Index:
         else:
             fts_row = con.execute("SELECT v FROM meta WHERE k='fts'").fetchone()
             self.has_fts = bool(fts_row and fts_row[0] == '1')
-            con.execute('CREATE INDEX IF NOT EXISTS usage_mid ON usage(mid)')
-            con.commit()
 
     def con(self):
         con = getattr(self.local, 'con', None)
@@ -181,7 +179,7 @@ class Index:
             if fsize >= known['off'] and self._guard(path, known['off']) == known['guard']:
                 start = known['off']
                 meta = {k: known[k] for k in meta}
-                ctx = json.loads(known['ctx'] or '{}')
+                ctx = load_json_dict(known['ctx'])
             else:
                 did_reset = True
                 for table in ('rec', 'search_text', 'search_tool', 'usage', 'quota'):
@@ -190,12 +188,13 @@ class Index:
             cli = prov.file_cli(path)
             fid = con.execute('INSERT INTO files(path, src, cli, size, mtime, off, guard) VALUES(?,?,?,0,0,0,?)',
                               (path, src, cli, '')).lastrowid
-        if src == 'gemini':
-            ctx.setdefault('sid', cli)
+        init_ctx = getattr(prov.module, 'init_ctx', None)
+        if init_ctx:
+            init_ctx(ctx, cli)
         extra = _LazyExtra(prov, path) if getattr(prov.module, 'load_extra', None) else None
         rows, s_texts, s_tools, uses, quotas, off = [], [], [], [], [], start
         last_ts = ctx.get('ts', '')
-        if src == 'claude' and known and start:
+        if not last_ts and known and start:
             row = con.execute('SELECT ts FROM rec WHERE file=? ORDER BY off DESC LIMIT 1', (fid,)).fetchone()
             last_ts = row[0] if row else ''
         sidechain = is_agent_file(path)
@@ -249,6 +248,7 @@ class Index:
                 quotas.append((fid, q['ts'] or last_ts, src, q.get('acct') or '', q.get('fh'), q.get('sd'), ex))
 
         parse_line = getattr(prov.module, 'parse_line', None)
+        index_line = getattr(prov.module, 'index_line', None)
         ts_key = getattr(prov.module, 'TS_KEY', 'timestamp')
         with open(path, 'rb') as f:
             f.seek(start)
@@ -267,15 +267,14 @@ class Index:
                     if parse_line:
                         last_ts = d.get(ts_key) or last_ts
                         emit_linear(*parse_line(d, ctx, extra))
-                    else:
-                        claude.update_meta(d, ctx, meta)
-                        if d.get('uuid'):
+                    elif index_line:
+                        rec, use = index_line(d, ctx, meta, sidechain)
+                        if rec:
                             last_ts = d.get(ts_key) or last_ts
-                            kind, data, text, tool = parse_record(d, sidechain)
-                            add_row(d['uuid'], d.get('parentUuid'), last_ts, d.get('sessionId'), kind, data, text, tool)
-                            use = claude_usage(d)
+                            uid, parent, sid, kind, data, text, tool = rec
+                            add_row(uid, parent, last_ts, sid, kind, data, text, tool)
                             if use:
-                                used(use, d.get('sessionId'))
+                                used(use, sid)
                 off += len(line)
                 if len(rows) + len(uses) >= 2000:
                     flush()

@@ -220,25 +220,6 @@ class Tally:
             self.parts[3] += p[3]
             self.parts[4] += p[4]
 
-    def add_fast(self, inp, out, cr, cw, web, think, p):
-        self.n += 1
-        self.inp += inp
-        self.out += out
-        self.cr += cr
-        self.cw += cw
-        self.web += web
-        self.think += think
-        if p is None:
-            if inp or out or cr or cw:
-                self.unpriced += 1
-        else:
-            parts = self.parts
-            parts[0] += p[0]
-            parts[1] += p[1]
-            parts[2] += p[2]
-            parts[3] += p[3]
-            parts[4] += p[4]
-
     def add_bucket(self, n, inp, out, cr, cw, web, think, unpriced, p0, p1, p2, p3, p4):
         """按预聚合桶批量累加，供统计页筛选时跳过逐条遍历。"""
         self.n += n

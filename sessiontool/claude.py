@@ -9,8 +9,9 @@ import json
 import os
 import re
 
-from .util import flatten_result, is_base64_image, tool_hint
+from .util import compact_line, flatten_result, is_base64_image, tool_hint
 
+TS_KEY = 'timestamp'
 LOCAL_IMAGE = re.compile(r'\[Image: source: ([^\]\r\n]+\.(?:png|jpe?g|gif|webp))\]', re.I)
 EMAIL = re.compile(r'([\w.+-]+@[\w-]+(?:\.[\w-]+)+)')
 EDIT_TOOLS = ('Edit', 'Write', 'MultiEdit', 'NotebookEdit')
@@ -45,7 +46,7 @@ def describe_tool(name, inp):
     """为 Claude Code / 桌面应用的常见与新版内置工具提取一行可读提示。"""
     if not isinstance(inp, dict):
         return tool_hint(inp)
-    first = lambda s, lim=120: str(s).replace('\n', ' ').strip()[:lim]
+    first = compact_line
     if name in ('mcp__ccd_turn__update_plan', 'update_plan'):
         for k in ('start', 'scope'):
             v = inp.get(k)
@@ -302,5 +303,16 @@ def update_meta(d, ctx, meta):
         meta['cwd'] = d['cwd']
 
 
+def index_line(d, ctx, meta, sidechain):
+    """供索引器调用的统一行解析入口：更新元信息，返回 (rec 元组或 None, 用量或 None)。"""
+    update_meta(d, ctx, meta)
+    uid = d.get('uuid')
+    if not uid:
+        return None, None
+    kind, data, text, tool = parse_record(d, sidechain)
+    return (uid, d.get('parentUuid'), d.get('sessionId'), kind, data, text, tool), usage(d)
+
+
 def finalize_meta(ctx, meta, last_ts):
+    ctx['ts'] = last_ts
     meta['title'] = ctx.get('agent_name') or ctx.get('custom_title') or ctx.get('ai_title') or ctx.get('summary') or None

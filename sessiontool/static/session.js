@@ -1,40 +1,42 @@
 // 会话页交互：视图切换、会话内搜索、窗口化分块加载、目录正倒序与精准跟随、阅读位置记忆、增量块更新
-(function () {
+(() => {
   'use strict';
-  var ST = window.ST;
-  var body = ST.body, $ = ST.$, $$ = ST.$$, el = ST.el, ibtn = ST.ibtn;
-  var flow = $('#flow'), page = body.dataset.page || '', isChunked = body.dataset.chunked === '1';
-  var posKey = 'pos:' + (page || location.pathname);
+  const ST = window.ST;
+  const { body, $, $$, el, ibtn } = ST;
+  const flow = $('#flow'), page = body.dataset.page || '', isChunked = body.dataset.chunked === '1';
+  const posKey = 'pos:' + (page || location.pathname);
 
-  function scrollerTop() {
-    var s = ST.mainScroller();
+  const scrollerTop = () => {
+    const s = ST.mainScroller();
     return s === window ? 0 : s.getBoundingClientRect().top;
-  }
-  function isSlot(n) { return !!(n && n.classList && n.classList.contains('slot')); }
+  };
+  const isSlot = n => !!n?.classList?.contains('slot');
+  const blockIndexOf = n => {
+    const blk = n?.closest('#flow > *');
+    return blk ? Array.prototype.indexOf.call(flow.children, blk) : -1;
+  };
+  const findSlotByAnchor = id => $(`#flow > .slot[data-a="${id.replace(/["\\]/g, '')}"]`);
 
   /* ================= 窗口化分块挂载（超长会话专用） ================= */
 
-  var blockCache = new Map();       // bi -> { html, bytes, k, a, h }
-  var inflight = new Map();         // bi -> Promise
-  var MAX_CACHE = 80, MAX_MOUNTED = 20, MAX_MOUNTED_BYTES = 1500000;
-  var toolsExpanded = false, jumping = false, jumpSeq = 0;
+  const blockCache = new Map();     // bi -> { html, bytes, k, a, h }
+  const inflight = new Map();       // bi -> Promise
+  const MAX_CACHE = 80, MAX_MOUNTED = 20, MAX_MOUNTED_BYTES = 1500000;
+  let toolsExpanded = false, jumping = false, jumpSeq = 0;
 
-  function cachePut(bi, rec) {
+  const cachePut = (bi, rec) => {
     if (blockCache.has(bi)) blockCache.delete(bi);
     blockCache.set(bi, rec);
-    while (blockCache.size > MAX_CACHE) {
-      var oldest = blockCache.keys().next().value;
-      blockCache.delete(oldest);
-    }
-  }
-  function defaultSlotHeight(slot, v) {
+    while (blockCache.size > MAX_CACHE) blockCache.delete(blockCache.keys().next().value);
+  };
+  const defaultSlotHeight = (slot, v) => {
     if (slot.dataset.mv === v && slot.dataset.mh) return +slot.dataset.mh;
     if (v === 'result') return 160;
     if (v === 'chat') return 300;
     return +(slot.dataset.h || 320);
-  }
-  function makeSlot(bi, k, a, estH, measuredH) {
-    var d = el('div', 'slot');
+  };
+  const makeSlot = (bi, k, a, estH, measuredH) => {
+    const d = el('div', 'slot');
     d.dataset.k = k || '';
     d.dataset.bi = String(bi);
     if (a) d.dataset.a = a;
@@ -47,98 +49,99 @@
       d.style.minHeight = defaultSlotHeight(d, view) + 'px';
     }
     return d;
-  }
-  function findAnchorBlockForComp(excludeSet) {
-    var clear = scrollerTop() + barClearance(), ch = flow.children;
-    var at = firstBlockAt(clear);
+  };
+  const findAnchorBlockForComp = excludeSet => {
+    const clear = scrollerTop() + barClearance(), ch = flow.children, at = firstBlockAt(clear);
     if (at < 0) return null;
-    for (var i = at; i < ch.length; i++) {
+    for (let i = at; i < ch.length; i++) {
       if (!excludeSet.has(i)) return { node: ch[i], top: ch[i].getBoundingClientRect().top };
     }
     return null;
-  }
-  function applyMountedBatch(entries, preserveAnchor) {
+  };
+  const finishLayoutMutation = comp => {
+    if (comp?.node.isConnected) {
+      const delta = comp.node.getBoundingClientRect().top - comp.top;
+      if (Math.abs(delta) >= 1) ST.scrollByY(delta);
+    }
+    collectBlocks();
+    syncProgress();
+  };
+  const applyMountedBatch = (entries, preserveAnchor) => {
     if (!entries.length) return false;
-    var ch = flow.children, valid = [], idxSet = new Set();
-    for (var i = 0; i < entries.length; i++) {
-      var e = entries[i], curEl = ch[e.bi];
+    const ch = flow.children, valid = [], idxSet = new Set();
+    for (const e of entries) {
+      const curEl = ch[e.bi];
       if (!curEl || !isSlot(curEl)) continue;
       valid.push(e);
       idxSet.add(e.bi);
     }
     if (!valid.length) return false;
-    var comp = preserveAnchor ? findAnchorBlockForComp(idxSet) : null;
-    ST.bulk(function () {
-      for (var j = 0; j < valid.length; j++) {
-        var item = valid[j], old = flow.children[item.bi];
+    const comp = preserveAnchor ? findAnchorBlockForComp(idxSet) : null;
+    ST.bulk(() => {
+      for (const item of valid) {
+        const old = flow.children[item.bi];
         if (!old || !isSlot(old)) continue;
-        var parsed = ST.parse(item.html)[0];
+        const parsed = ST.parse(item.html)[0];
         if (!parsed) continue;
         parsed.dataset.bi = String(item.bi);
         parsed.dataset.h = old.dataset.h || String(item.h || 320);
         parsed.dataset.bytes = String(item.html.length);
         if (toolsExpanded) {
-          $$('details.tools', parsed).forEach(function (x) {
-            if (ST.hydrate) ST.hydrate(x);
+          for (const x of $$('details.tools', parsed)) {
+            ST.hydrate?.(x);
             x.open = true;
-          });
+          }
         }
         ST.awaitImages(parsed);
         flow.replaceChild(parsed, old);
       }
     });
-    if (comp && comp.node.isConnected) {
-      var delta = comp.node.getBoundingClientRect().top - comp.top;
-      if (Math.abs(delta) >= 1) ST.scrollByY(delta);
-    }
-    collectBlocks();
-    syncProgress();
+    finishLayoutMutation(comp);
     return true;
-  }
-  function fetchChunkRange(start, end, preserveAnchor) {
-    var url = '/api/chunk?page=' + encodeURIComponent(page) + '&start=' + start + '&end=' + end;
-    var p = fetch(url).then(function (r) {
-      if (!r.ok) throw new Error(r.status);
-      return r.json();
-    }).then(function (j) {
-      var entries = [];
-      for (var k = 0; k < (j.blocks || []).length; k++) {
-        var bi = j.start + k, html = j.blocks[k], key = (j.keys && j.keys[k]) || '';
-        var curEl = flow.children[bi];
-        var rec = { html: html, bytes: html.length, k: key, a: (curEl && curEl.dataset.a) || '', h: +((curEl && curEl.dataset.h) || 320) };
-        cachePut(bi, rec);
-        entries.push({ bi: bi, html: html, h: rec.h });
-      }
-      applyMountedBatch(entries, preserveAnchor);
-    }).catch(function () {}).finally(function () {
-      for (var idx = start; idx < end; idx++) if (inflight.get(idx) === p) inflight.delete(idx);
+  };
+  const ingestChunk = (j, preserveAnchor) => {
+    const blocks = j.blocks || [], keys = j.keys || [], entries = [];
+    blocks.forEach((html, k) => {
+      const bi = j.start + k, curEl = flow.children[bi];
+      const rec = { html, bytes: html.length, k: keys[k] || '', a: curEl?.dataset.a || '', h: +(curEl?.dataset.h || 320) };
+      cachePut(bi, rec);
+      entries.push({ bi, html, h: rec.h });
     });
-    for (var idx = start; idx < end; idx++) inflight.set(idx, p);
+    applyMountedBatch(entries, preserveAnchor);
+  };
+  const fetchChunkRange = (start, end, preserveAnchor) => {
+    const url = `/api/chunk?page=${encodeURIComponent(page)}&start=${start}&end=${end}`;
+    const p = ST.fetchJSON(url)
+      .then(j => ingestChunk(j, preserveAnchor))
+      .catch(() => {})
+      .finally(() => {
+        for (let idx = start; idx < end; idx++) if (inflight.get(idx) === p) inflight.delete(idx);
+      });
+    for (let idx = start; idx < end; idx++) inflight.set(idx, p);
     return p;
-  }
-  function mountRange(start, end, opt) {
-    opt = opt || {};
+  };
+  const mountRange = (start, end, opt = {}) => {
     if (!isChunked || !flow.children.length) return Promise.resolve();
-    var ch = flow.children, n = ch.length;
+    const ch = flow.children, n = ch.length;
     start = Math.max(0, Math.min(n, start));
     end = Math.max(start, Math.min(n, end));
-    var cachedEntries = [], waitList = [], miss = [];
-    for (var i = start; i < end; i++) {
+    const cachedEntries = [], waitList = [], miss = [];
+    for (let i = start; i < end; i++) {
       if (!isSlot(ch[i])) continue;
-      var hit = blockCache.get(i);
+      const hit = blockCache.get(i);
       if (hit && hit.k === (ch[i].dataset.k || '')) {
         cachedEntries.push({ bi: i, html: hit.html, h: hit.h });
       } else if (inflight.has(i)) {
-        var pr = inflight.get(i);
-        if (waitList.indexOf(pr) < 0) waitList.push(pr);
+        const pr = inflight.get(i);
+        if (!waitList.includes(pr)) waitList.push(pr);
       } else {
         miss.push(i);
       }
     }
     if (cachedEntries.length) applyMountedBatch(cachedEntries, !!opt.preserveAnchor);
     if (miss.length) {
-      var runStart = miss[0], runPrev = miss[0];
-      for (var m = 1; m <= miss.length; m++) {
+      let runStart = miss[0], runPrev = miss[0];
+      for (let m = 1; m <= miss.length; m++) {
         if (m < miss.length && miss[m] <= runPrev + 2 && miss[m] - runStart < 36) {
           runPrev = miss[m];
         } else {
@@ -148,201 +151,189 @@
       }
     }
     return waitList.length ? Promise.all(waitList) : Promise.resolve();
-  }
-  function fetchAnchorChunk(h) {
-    var url = '/api/chunk?page=' + encodeURIComponent(page) + '&anchor=' + encodeURIComponent(h);
-    return fetch(url).then(function (r) {
-      if (!r.ok) throw new Error(r.status);
-      return r.json();
-    }).then(function (j) {
-      if (j.bi < 0 || !(j.blocks && j.blocks.length)) return -1;
-      var entries = [];
-      for (var k = 0; k < j.blocks.length; k++) {
-        var bi = j.start + k, html = j.blocks[k], key = (j.keys && j.keys[k]) || '';
-        var curEl = flow.children[bi];
-        var rec = { html: html, bytes: html.length, k: key, a: (curEl && curEl.dataset.a) || '', h: +((curEl && curEl.dataset.h) || 320) };
-        cachePut(bi, rec);
-        entries.push({ bi: bi, html: html, h: rec.h });
-      }
-      applyMountedBatch(entries, false);
+  };
+  const fetchAnchorChunk = async h => {
+    try {
+      const j = await ST.fetchJSON(`/api/chunk?page=${encodeURIComponent(page)}&anchor=${encodeURIComponent(h)}`);
+      if (j.bi < 0 || !j.blocks?.length) return -1;
+      ingestChunk(j, false);
       return j.bi;
-    }).catch(function () { return -1; });
-  }
-  function evictFar(v0, v1, protectBi) {
+    } catch { return -1; }
+  };
+  const mountAnchorBlock = async id => {
+    const slot = findSlotByAnchor(id);
+    if (slot) {
+      const sbi = +slot.dataset.bi;
+      await mountRange(Math.max(0, sbi - 2), Math.min(flow.children.length, sbi + 5), { preserveAnchor: false });
+      return sbi;
+    }
+    return fetchAnchorChunk(id);
+  };
+  const evictFar = (v0, v1, protectBi) => {
     if (!isChunked) return;
-    var ch = flow.children, n = ch.length;
-    var mountedCount = 0, mountedBytes = 0, cands = [], center = (v0 + v1) * 0.5;
-    for (var i = 0; i < n; i++) {
-      var node = ch[i];
+    const ch = flow.children, center = (v0 + v1) * 0.5, cands = [];
+    let mountedCount = 0, mountedBytes = 0;
+    for (let i = 0; i < ch.length; i++) {
+      const node = ch[i];
       if (isSlot(node)) continue;
       mountedCount++;
-      var b = +(node.dataset.bytes || 40000);
+      const b = +(node.dataset.bytes || 40000);
       mountedBytes += b;
       if (i >= v0 - 5 && i <= v1 + 7) continue;
       if (protectBi != null && Math.abs(i - protectBi) <= 2) continue;
       if ($('details.tool[open], mark.cur', node)) continue;
-      cands.push({ bi: i, node: node, bytes: b, dist: Math.abs(i - center) });
+      cands.push({ bi: i, node, bytes: b, dist: Math.abs(i - center) });
     }
     if (mountedCount <= MAX_MOUNTED && mountedBytes <= MAX_MOUNTED_BYTES) return;
-    cands.sort(function (a, b) { return b.dist - a.dist; });
-    var drop = [], dropSet = new Set();
-    for (var c = 0; c < cands.length && (mountedCount > MAX_MOUNTED || mountedBytes > MAX_MOUNTED_BYTES); c++) {
-      drop.push(cands[c]);
-      dropSet.add(cands[c].bi);
+    cands.sort((a, b) => b.dist - a.dist);
+    const drop = [], dropSet = new Set();
+    for (const cand of cands) {
+      if (mountedCount <= MAX_MOUNTED && mountedBytes <= MAX_MOUNTED_BYTES) break;
+      drop.push(cand);
+      dropSet.add(cand.bi);
       mountedCount--;
-      mountedBytes -= cands[c].bytes;
+      mountedBytes -= cand.bytes;
     }
     if (!drop.length) return;
-    var comp = findAnchorBlockForComp(dropSet);
-    var measured = drop.map(function (d) { return Math.max(40, Math.round(d.node.getBoundingClientRect().height)); });
-    ST.bulk(function () {
-      for (var k = 0; k < drop.length; k++) {
-        var d = drop[k], node = d.node;
-        if (!node.isConnected || node.parentNode !== flow) continue;
-        var slot = makeSlot(d.bi, node.dataset.k, node.dataset.a, +(node.dataset.h || 320), measured[k]);
-        flow.replaceChild(slot, node);
-      }
+    const comp = findAnchorBlockForComp(dropSet);
+    const measured = drop.map(d => Math.max(40, Math.round(d.node.getBoundingClientRect().height)));
+    ST.bulk(() => {
+      drop.forEach((d, k) => {
+        if (!d.node.isConnected || d.node.parentNode !== flow) return;
+        flow.replaceChild(makeSlot(d.bi, d.node.dataset.k, d.node.dataset.a, +(d.node.dataset.h || 320), measured[k]), d.node);
+      });
     });
-    if (comp && comp.node.isConnected) {
-      var delta = comp.node.getBoundingClientRect().top - comp.top;
-      if (Math.abs(delta) >= 1) ST.scrollByY(delta);
-    }
-    collectBlocks();
-    syncProgress();
-  }
-  function lastBlockAt(bottomEdge) {
-    var ch = flow.children, lo = 0, hi = ch.length - 1, hit = -1;
+    finishLayoutMutation(comp);
+  };
+  const lastBlockAt = bottomEdge => {
+    const ch = flow.children;
+    let lo = 0, hi = ch.length - 1, hit = -1;
     while (lo <= hi) {
-      var mid = (lo + hi) >> 1;
+      const mid = (lo + hi) >> 1;
       if (ch[mid].getBoundingClientRect().top < bottomEdge) { hit = mid; lo = mid + 1; }
       else hi = mid - 1;
     }
     return hit;
-  }
-  function syncWindow(protectBi) {
+  };
+  const syncWindow = protectBi => {
     if (!isChunked || !flow.children.length || jumping) return;
-    var topEdge = scrollerTop(), bottomEdge = topEdge + ST.viewHOf();
-    var v0 = firstBlockAt(topEdge), v1 = lastBlockAt(bottomEdge);
-    if (v0 < 0) v0 = 0;
-    if (v1 < v0) v1 = v0;
-    var m0 = Math.max(0, v0 - 2), m1 = Math.min(flow.children.length, v1 + 4);
-    mountRange(m0, m1, { preserveAnchor: true }).then(function () {
+    const topEdge = scrollerTop(), bottomEdge = topEdge + ST.viewHOf();
+    const v0 = Math.max(0, firstBlockAt(topEdge)), v1 = Math.max(v0, lastBlockAt(bottomEdge));
+    mountRange(Math.max(0, v0 - 2), Math.min(flow.children.length, v1 + 4), { preserveAnchor: true }).then(() => {
       if (jumping) return;
       evictFar(v0, v1, protectBi);
       if (activeQ) highlightMounted(activeQ, null, true);
     });
-  }
-  var syncWindowLater = ST.debounce(function () { syncWindow(); }, 45);
+  };
+  const syncWindowLater = ST.debounce(() => syncWindow(), 45);
 
   /* ================= 会话内搜索 ================= */
 
-  var marks = [], cur = -1, findBar = null, activeQ = '', view = 'full', marksCapped = false;
-  var chunkFindHits = [], chunkFindPos = -1, chunkFindCtrl = null, chunkFindSeq = 0;
-  var MAX_MARKS = 2500;
-  function clearMarks(keepBar) {
-    var parents = new Set();
-    for (var i = 0; i < marks.length; i++) {
-      var m = marks[i], p = m.parentNode;
+  let marks = [], cur = -1, findBar = null, activeQ = '', view = 'full', marksCapped = false;
+  let chunkFindHits = [], chunkFindPos = -1, chunkFindCtrl = null, chunkFindSeq = 0;
+  const MAX_MARKS = 2500;
+
+  const clearMarks = keepBar => {
+    const parents = new Set();
+    for (const m of marks) {
+      const p = m.parentNode;
       if (!p) continue;
       p.replaceChild(document.createTextNode(m.textContent), m);
       parents.add(p);
     }
-    parents.forEach(function (p) { p.normalize(); });
+    for (const p of parents) p.normalize();
     marks = []; cur = -1; marksCapped = false;
     if (!keepBar && findBar) { findBar.remove(); findBar = null; }
-  }
-  function updateFindLabel() {
+  };
+  const updateFindLabel = () => {
     if (!findBar) return;
     if (marks.length) {
-      var suffix = isChunked && chunkFindHits.length > 1 ? ' · 共 ' + chunkFindHits.length + ' 轮命中' : '';
-      findBar.firstChild.textContent = (cur + 1) + ' / ' + marks.length + (marksCapped ? '+' : '') + suffix;
+      const suffix = isChunked && chunkFindHits.length > 1 ? ` · 共 ${chunkFindHits.length} 轮命中` : '';
+      findBar.firstChild.textContent = `${cur + 1} / ${marks.length}${marksCapped ? '+' : ''}${suffix}`;
     } else if (isChunked && chunkFindHits.length) {
-      findBar.firstChild.textContent = '共 ' + chunkFindHits.length + ' 轮命中，按 Enter 跳转';
+      findBar.firstChild.textContent = `共 ${chunkFindHits.length} 轮命中，按 Enter 跳转`;
     } else {
       findBar.firstChild.textContent = '对话文字里没有找到（工具调用展开后才会被搜索）';
     }
-  }
-  function ensureFindBar() {
+  };
+  const ensureFindBar = () => {
     if (findBar) return;
     findBar = el('div', 'find');
-    findBar.appendChild(el('span'));
-    var up = ibtn('up', '上一处（Shift+Enter）', 'sm'), down = ibtn('down', '下一处（Enter）', 'sm');
-    up.onclick = function () { go(-1); };
-    down.onclick = function () { go(1); };
-    findBar.appendChild(up);
-    findBar.appendChild(down);
+    const up = ibtn('up', '上一处（Shift+Enter）', 'sm'), down = ibtn('down', '下一处（Enter）', 'sm');
+    up.onclick = () => go(-1);
+    down.onclick = () => go(1);
+    findBar.append(el('span'), up, down);
     body.appendChild(findBar);
-  }
-  function jumpToChunkHit(pos, pickLast) {
+  };
+  const jumpToChunkHit = async (pos, pickLast) => {
     if (!chunkFindHits.length) return;
     chunkFindPos = (pos + chunkFindHits.length) % chunkFindHits.length;
-    var bi = chunkFindHits[chunkFindPos];
+    const bi = chunkFindHits[chunkFindPos], seq = ++jumpSeq;
     jumping = true;
-    mountRange(Math.max(0, bi - 1), Math.min(flow.children.length, bi + 3), { preserveAnchor: false }).then(function () {
-      jumping = false;
-      var host = flow.children[bi];
-      highlightMounted(activeQ, host, true);
-      if (!marks.length) return;
-      var idx = -1;
-      if (host) {
-        for (var k = 0; k < marks.length; k++) {
-          if (host.contains(marks[k])) {
-            idx = k;
-            if (!pickLast) break;
-          }
+    await mountRange(Math.max(0, bi - 1), Math.min(flow.children.length, bi + 3), { preserveAnchor: false });
+    if (seq !== jumpSeq) return;
+    jumping = false;
+    const host = flow.children[bi];
+    highlightMounted(activeQ, host, true);
+    if (!marks.length) return;
+    let idx = -1;
+    if (host) {
+      for (let k = 0; k < marks.length; k++) {
+        if (host.contains(marks[k])) {
+          idx = k;
+          if (!pickLast) break;
         }
       }
-      if (idx < 0) idx = pickLast ? marks.length - 1 : 0;
-      if (cur >= 0 && marks[cur]) marks[cur].classList.remove('cur');
-      cur = idx;
-      var m = marks[cur];
-      m.classList.add('cur');
-      ST.reveal(m);
-      m.scrollIntoView({ block: 'center' });
-      updateFindLabel();
-      spy(false, true);
-      evictFar(bi, bi, bi);
-    });
-  }
-  function go(stepDir, quiet) {
+    }
+    if (idx < 0) idx = pickLast ? marks.length - 1 : 0;
+    if (cur >= 0 && marks[cur]) marks[cur].classList.remove('cur');
+    cur = idx;
+    const m = marks[cur];
+    m.classList.add('cur');
+    ST.reveal(m);
+    m.scrollIntoView({ block: 'center' });
+    updateFindLabel();
+    spy(false, true);
+    evictFar(bi, bi, bi);
+  };
+  const go = (stepDir, quiet) => {
     if (!marks.length) {
       if (isChunked && chunkFindHits.length) jumpToChunkHit(stepDir > 0 ? 0 : chunkFindHits.length - 1, stepDir < 0);
       return;
     }
-    var next = cur + stepDir;
+    const next = cur + stepDir;
     if (isChunked && chunkFindHits.length > 1 && (next >= marks.length || next < 0)) {
-      var curBlk = cur >= 0 && marks[cur] ? marks[cur].closest('#flow > *') : null;
-      var curBi = curBlk ? [].indexOf.call(flow.children, curBlk) : -1;
-      var p = chunkFindHits.indexOf(curBi);
+      const curBi = cur >= 0 && marks[cur] ? blockIndexOf(marks[cur]) : -1;
+      let p = chunkFindHits.indexOf(curBi);
       if (p < 0) p = chunkFindPos >= 0 ? chunkFindPos : 0;
       jumpToChunkHit(p + (stepDir > 0 ? 1 : -1), stepDir < 0);
       return;
     }
     if (cur >= 0 && marks[cur]) marks[cur].classList.remove('cur');
     cur = (next + marks.length) % marks.length;
-    var m = marks[cur];
+    const m = marks[cur];
     m.classList.add('cur');
-    if (!quiet) {
-      ST.reveal(m);
-      m.scrollIntoView({ block: 'center' });
-    }
+    if (!quiet) { ST.reveal(m); m.scrollIntoView({ block: 'center' }); }
     updateFindLabel();
-  }
-  function escRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
-  function markRegex(scope, re) {
-    var walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT), nodes = [], n;
+  };
+  const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const markRegex = (scope, re) => {
+    const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT), nodes = [];
+    let n;
     while ((n = walker.nextNode())) {
       if (n.parentNode.tagName !== 'MARK') {
         re.lastIndex = 0;
         if (re.test(n.nodeValue)) nodes.push(n);
       }
     }
-    for (var ni = 0; ni < nodes.length && !marksCapped; ni++) {
-      var node = nodes[ni], text = node.nodeValue, frag = document.createDocumentFragment(), last = 0, m;
+    for (const node of nodes) {
+      if (marksCapped) break;
+      const text = node.nodeValue, frag = document.createDocumentFragment();
+      let last = 0, m;
       re.lastIndex = 0;
       while ((m = re.exec(text)) && m[0].length) {
         if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
-        var mk = el('mark', null, m[0]);
+        const mk = el('mark', null, m[0]);
         frag.appendChild(mk);
         marks.push(mk);
         last = m.index + m[0].length;
@@ -353,184 +344,173 @@
         node.parentNode.replaceChild(frag, node);
       }
     }
-  }
-  function highlightMounted(q, near, quiet) {
-    var keep = quiet ? cur : -1;
+  };
+  const highlightMounted = (q, near, quiet) => {
+    const keep = quiet ? cur : -1;
     clearMarks(true);
-    var words = ST.terms(q);
+    const words = ST.terms(q);
     if (!words.length) {
       if (findBar) { findBar.remove(); findBar = null; }
       return;
     }
-    var uniq = words.slice().sort(function (a, b) { return b.length - a.length; }).filter(function (w, i, arr) { return i === 0 || w !== arr[i - 1]; });
-    var re = new RegExp(uniq.map(escRe).join('|'), 'gi');
-    var scopes = $$('main .msg .body, main .step > .body, main .sent, main details.fold > .body, main details.tool[open] > .tc');
-    for (var si = 0; si < scopes.length && !marksCapped; si++) {
-      var scope = scopes[si];
-      if (view !== 'full' && scope.closest(view === 'result'
-        ? 'details.steps, .step, details.tools, details.think, details.sys'
-        : 'details.tools, details.think, details.sys')) continue;
+    const uniq = Array.from(new Set(words)).sort((a, b) => b.length - a.length);
+    const re = new RegExp(uniq.map(escRe).join('|'), 'gi');
+    const skipSel = view === 'result'
+      ? 'details.steps, .step, details.tools, details.think, details.sys'
+      : 'details.tools, details.think, details.sys';
+    for (const scope of $$('main .msg .body, main .step > .body, main .sent, main details.fold > .body, main details.tool[open] > .tc')) {
+      if (marksCapped) break;
+      if (view !== 'full' && scope.closest(skipSel)) continue;
       re.lastIndex = 0;
-      if (!re.test(scope.textContent)) continue;
-      markRegex(scope, re);
+      if (re.test(scope.textContent)) markRegex(scope, re);
     }
     ensureFindBar();
-    var navBtns = $$('button', findBar);
-    var hasAny = marks.length > 0 || (isChunked && chunkFindHits.length > 0);
-    navBtns.forEach(function (b) { b.hidden = !hasAny; });
-    if (!marks.length) {
-      updateFindLabel();
-      return;
-    }
-    var start = 0;
+    const hasAny = marks.length > 0 || (isChunked && chunkFindHits.length > 0);
+    for (const b of $$('button', findBar)) b.hidden = !hasAny;
+    if (!marks.length) { updateFindLabel(); return; }
+    let start = 0;
     if (keep >= 0) start = Math.min(keep, marks.length - 1);
-    else if (near) for (var k = 0; k < marks.length; k++) if (near.contains(marks[k])) { start = k; break; }
+    else if (near) {
+      const hitIdx = marks.findIndex(m => near.contains(m));
+      if (hitIdx >= 0) start = hitIdx;
+    }
     cur = start - 1;
     go(1, quiet);
-  }
-  function highlight(q, near, quiet) {
+  };
+  const highlight = (q, near, quiet) => {
     activeQ = q;
     chunkFindHits = [];
     chunkFindPos = -1;
-    if (chunkFindCtrl) { chunkFindCtrl.abort(); chunkFindCtrl = null; }
-    var words = ST.terms(q);
-    if (!words.length) { clearMarks(false); return; }
+    chunkFindCtrl?.abort();
+    chunkFindCtrl = null;
+    if (!ST.terms(q).length) { clearMarks(false); return; }
     highlightMounted(q, near, quiet);
     if (!isChunked) return;
-    var seq = ++chunkFindSeq;
-    var opt = {};
-    if (window.AbortController) { chunkFindCtrl = new AbortController(); opt.signal = chunkFindCtrl.signal; }
-    fetch('/api/find?page=' + encodeURIComponent(page) + '&q=' + encodeURIComponent(q) + '&view=' + encodeURIComponent(view), opt)
-      .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (j) {
+    const seq = ++chunkFindSeq;
+    chunkFindCtrl = new AbortController();
+    ST.fetchJSON(`/api/find?page=${encodeURIComponent(page)}&q=${encodeURIComponent(q)}&view=${encodeURIComponent(view)}`, { signal: chunkFindCtrl.signal })
+      .then(j => {
         if (!j || seq !== chunkFindSeq || activeQ !== q) return;
         chunkFindHits = j.blocks || [];
-        var navBtns = findBar ? $$('button', findBar) : [];
-        var hasAny = marks.length > 0 || chunkFindHits.length > 0;
-        navBtns.forEach(function (b) { b.hidden = !hasAny; });
+        const hasAny = marks.length > 0 || chunkFindHits.length > 0;
+        if (findBar) for (const b of $$('button', findBar)) b.hidden = !hasAny;
         updateFindLabel();
         if (!marks.length && chunkFindHits.length && !quiet && !jumping) {
-          var v0 = Math.max(0, firstBlockAt(scrollerTop()));
-          var pick = 0;
-          for (var i = 0; i < chunkFindHits.length; i++) if (chunkFindHits[i] >= v0) { pick = i; break; }
-          jumpToChunkHit(pick, false);
+          const v0 = Math.max(0, firstBlockAt(scrollerTop()));
+          const pick = chunkFindHits.findIndex(bi => bi >= v0);
+          jumpToChunkHit(pick < 0 ? 0 : pick, false);
         }
-      }).catch(function () {});
-  }
-  ST.onToolLoaded = function (d) { if (activeQ) highlightMounted(activeQ, d, false); };
+      }).catch(() => {});
+  };
+  ST.onToolLoaded = d => { if (activeQ) highlightMounted(activeQ, d, false); };
 
   /* ================= 视图与滚动 ================= */
 
-  var VIEWS = ['full', 'chat', 'result'];
-  var views = $$('#view button');
-  function setView(v, keep) {
-    if (VIEWS.indexOf(v) < 0) v = 'full';
+  const VIEWS = ['full', 'chat', 'result'];
+  const views = $$('#view button');
+  const setView = (v, keep) => {
+    if (!VIEWS.includes(v)) v = 'full';
     view = v;
-    views.forEach(function (b) { b.classList.toggle('on', b.dataset.v === v); });
+    for (const b of views) b.classList.toggle('on', b.dataset.v === v);
     body.classList.toggle('chat', v === 'chat');
     body.classList.toggle('result', v === 'result');
     if (isChunked) {
-      $$('#flow > .slot').forEach(function (slot) {
-        slot.style.minHeight = defaultSlotHeight(slot, v) + 'px';
-      });
+      for (const slot of $$('#flow > .slot')) slot.style.minHeight = defaultSlotHeight(slot, v) + 'px';
     }
     if (keep) {
       ST.store('view', v);
       if (activeQ) highlight(activeQ, null, true);
     }
-  }
-  function switchView(v) {
-    if (VIEWS.indexOf(v) < 0) v = 'full';
+  };
+  const switchView = v => {
+    if (!VIEWS.includes(v)) v = 'full';
     if (v === view) return;
-    keepPlace(function () { setView(v, true); });
+    keepPlace(() => setView(v, true));
     if (isChunked) syncWindow();
-  }
-  views.forEach(function (b) { b.onclick = function () { switchView(b.dataset.v); }; });
+  };
+  for (const b of views) b.onclick = () => switchView(b.dataset.v);
 
-  var progEl = $('.progress'), floats = el('div', 'floats');
-  var totop = ibtn('up', '回到开头'), toend = ibtn('down', '滑到底部');
+  const progEl = $('.progress'), floats = el('div', 'floats');
+  const totop = ibtn('up', '回到开头'), toend = ibtn('down', '滑到底部');
   totop.dataset.act = 'top';
   toend.dataset.act = 'end';
-  floats.appendChild(totop);
-  floats.appendChild(toend);
+  floats.append(totop, toend);
   body.appendChild(floats);
 
-  var scrollAnim = 0;
-  function stopSmoothScroll() { if (scrollAnim) { cancelAnimationFrame(scrollAnim); scrollAnim = 0; } }
-  function barClearance() { var b = $('.bar'); return (b ? b.offsetHeight : 56) + 20; }
-  function smoothScrollTo(destY, animate, onDone) {
+  let scrollAnim = 0, progRaf = 0;
+  const stopSmoothScroll = () => { if (scrollAnim) { cancelAnimationFrame(scrollAnim); scrollAnim = 0; } };
+  const barClearance = () => ($('.bar')?.offsetHeight || 56) + 20;
+  const smoothScrollTo = (destY, animate, onDone) => {
     stopSmoothScroll();
-    var maxY = Math.max(0, ST.scrollHOf() - ST.viewHOf());
-    var targetY = Math.max(0, Math.min(maxY, destY));
-    var startY = ST.scrollYOf(), diff = targetY - startY, dist = Math.abs(diff);
+    const maxY = Math.max(0, ST.scrollHOf() - ST.viewHOf());
+    const targetY = Math.max(0, Math.min(maxY, destY));
+    const startY = ST.scrollYOf(), diff = targetY - startY, dist = Math.abs(diff);
     if (!animate || ST.reducedMotion() || dist < 4) {
       ST.scrollToY(targetY);
       syncProgress();
-      if (onDone) onDone();
+      onDone?.();
       return;
     }
-    var dur = Math.min(380, Math.max(200, 160 + Math.sqrt(dist) * 2.0)), t0 = performance.now();
-    function frame(now) {
-      var p = Math.min(1, (now - t0) / dur);
-      ST.scrollToY(startY + diff * (1 - Math.pow(1 - p, 3)));
+    const dur = Math.min(380, Math.max(200, 160 + Math.sqrt(dist) * 2.0)), t0 = performance.now();
+    const frame = now => {
+      const p = Math.min(1, (now - t0) / dur);
+      ST.scrollToY(startY + diff * (1 - (1 - p) ** 3));
       syncProgress();
       if (p < 1) scrollAnim = requestAnimationFrame(frame);
-      else { scrollAnim = 0; if (onDone) onDone(); }
-    }
+      else { scrollAnim = 0; onDone?.(); }
+    };
     scrollAnim = requestAnimationFrame(frame);
-  }
-  function alignNode(node, animate, onDone) {
-    var clear = barClearance(), baseTop = scrollerTop();
-    var diff = (node.getBoundingClientRect().top - baseTop) - clear;
-    var destY = ST.scrollYOf() + diff;
-    var doAnim = !!animate && Math.abs(diff) <= ST.viewHOf() * 2.2;
-    smoothScrollTo(destY, doAnim, function () {
-      requestAnimationFrame(function () {
+  };
+  const alignNode = (node, animate, onDone) => {
+    const clear = barClearance(), diff = (node.getBoundingClientRect().top - scrollerTop()) - clear;
+    const doAnim = !!animate && Math.abs(diff) <= ST.viewHOf() * 2.2;
+    smoothScrollTo(ST.scrollYOf() + diff, doAnim, () => {
+      requestAnimationFrame(() => {
         if (!node.isConnected) return;
-        var err = (node.getBoundingClientRect().top - scrollerTop()) - barClearance();
+        const err = (node.getBoundingClientRect().top - scrollerTop()) - barClearance();
         if (Math.abs(err) > 2) ST.scrollByY(err);
         syncProgress();
-        if (onDone) onDone();
+        onDone?.();
       });
     });
-  }
+  };
   if (ST.mainEl) {
     ST.mainEl.addEventListener('wheel', stopSmoothScroll, { passive: true });
     ST.mainEl.addEventListener('touchstart', stopSmoothScroll, { passive: true });
-    ST.mainEl.addEventListener('pointerdown', function (e) { if (e.target === ST.mainEl) stopSmoothScroll(); });
+    ST.mainEl.addEventListener('pointerdown', e => { if (e.target === ST.mainEl) stopSmoothScroll(); });
   }
   window.addEventListener('wheel', stopSmoothScroll, { passive: true });
   window.addEventListener('touchstart', stopSmoothScroll, { passive: true });
 
-  var progRaf = 0;
-  function syncProgress() {
-    var y = ST.scrollYOf(), vh = ST.viewHOf(), sh = ST.scrollHOf(), max = Math.max(0, sh - vh);
-    if (progEl) progEl.style.transform = 'scaleX(' + (max > 0 ? Math.min(1, Math.max(0, y / max)) : 0) + ')';
+  const syncProgress = () => {
+    const y = ST.scrollYOf(), vh = ST.viewHOf(), sh = ST.scrollHOf(), max = Math.max(0, sh - vh);
+    if (progEl) progEl.style.transform = `scaleX(${max > 0 ? Math.min(1, Math.max(0, y / max)) : 0})`;
     totop.classList.toggle('on', y > 120);
     toend.classList.toggle('on', sh - (y + vh) > 120);
-  }
-  function syncProgressSoon() {
+  };
+  const syncProgressSoon = () => {
     if (progRaf) return;
-    progRaf = requestAnimationFrame(function () { progRaf = 0; syncProgress(); });
-  }
+    progRaf = requestAnimationFrame(() => { progRaf = 0; syncProgress(); });
+  };
 
-  function firstBlockAt(clear) {
-    var ch = flow.children, lo = 0, hi = ch.length - 1, hit = -1;
+  const firstBlockAt = clear => {
+    const ch = flow.children;
+    let lo = 0, hi = ch.length - 1, hit = -1;
     while (lo <= hi) {
-      var mid = (lo + hi) >> 1;
+      const mid = (lo + hi) >> 1;
       if (ch[mid].getBoundingClientRect().bottom > clear) { hit = mid; hi = mid - 1; }
       else lo = mid + 1;
     }
     return hit;
-  }
-  function keepPlace(fn) {
+  };
+  const keepPlace = fn => {
     stopSmoothScroll();
-    var clear = scrollerTop() + barClearance(), at = firstBlockAt(clear);
-    var blk = at >= 0 ? flow.children[at] : null, ref = blk, childIdx = -1, top = 0;
+    const clear = scrollerTop() + barClearance(), at = firstBlockAt(clear);
+    let blk = at >= 0 ? flow.children[at] : null, ref = blk, childIdx = -1, top = 0;
     if (blk) {
       if (blk.classList.contains('turn')) {
-        for (var i = 0; i < blk.children.length; i++) {
-          var cr = blk.children[i].getBoundingClientRect();
+        for (let i = 0; i < blk.children.length; i++) {
+          const cr = blk.children[i].getBoundingClientRect();
           if (cr.height > 0 && cr.bottom > clear) { ref = blk.children[i]; childIdx = i; top = cr.top; break; }
         }
       }
@@ -540,19 +520,19 @@
     if (!blk) { syncProgress(); return; }
     if (!blk.isConnected) {
       blk = flow.children[at];
-      ref = blk && childIdx >= 0 && blk.children[childIdx] ? blk.children[childIdx] : blk;
+      ref = (blk && childIdx >= 0 && blk.children[childIdx]) || blk;
     }
     if (ref) {
-      var nr = ref.getBoundingClientRect();
+      const nr = ref.getBoundingClientRect();
       if (nr.height > 0 || nr.width > 0) {
         ST.scrollByY(nr.top - top);
       } else if (blk) {
-        var fb = null;
-        for (var j = Math.max(0, childIdx); j < blk.children.length; j++) {
+        let fb = null;
+        for (let j = Math.max(0, childIdx); j < blk.children.length; j++) {
           if (blk.children[j].getBoundingClientRect().height > 0) { fb = blk.children[j]; break; }
         }
         if (!fb) {
-          for (var k = childIdx - 1; k >= 0; k--) {
+          for (let k = childIdx - 1; k >= 0; k--) {
             if (blk.children[k].getBoundingClientRect().height > 0) { fb = blk.children[k]; break; }
           }
         }
@@ -560,16 +540,17 @@
       }
     }
     syncProgress();
-  }
+  };
 
   /* ================= 左侧提问目录与阅读位置记忆 ================= */
 
-  var navEl = $('.layout > nav'), tocEl = $('nav .toc'), sortBtn = $('.toc-sort');
-  var rawToc = tocEl ? tocEl.innerHTML : '', tocSort = ST.store('toc-sort') === 'desc' ? 'desc' : 'asc';
+  const navEl = $('.layout > nav'), tocEl = $('nav .toc'), sortBtn = $('.toc-sort');
+  let rawToc = tocEl ? tocEl.innerHTML : '', tocSort = ST.store('toc-sort') === 'desc' ? 'desc' : 'asc';
 
-  function buildDescToc(html) {
-    var nodes = ST.parse(html), groups = [], curDay = null, curGroup = null;
-    nodes.forEach(function (n) {
+  const buildDescToc = html => {
+    const groups = [];
+    let curDay = null, curGroup = null;
+    for (const n of ST.parse(html)) {
       if (n.classList.contains('fk')) {
         groups.push({ fk: n });
         curGroup = null;
@@ -584,19 +565,19 @@
         }
         curGroup.items.push(n);
       }
-    });
-    var frag = document.createDocumentFragment();
-    groups.reverse().forEach(function (g) {
+    }
+    const frag = document.createDocumentFragment();
+    for (const g of groups.reverse()) {
       if (g.fk) {
         frag.appendChild(g.fk);
       } else if (g.items.length) {
         if (g.day) frag.appendChild(g.day);
-        g.items.reverse().forEach(function (a) { frag.appendChild(a); });
+        for (const a of g.items.reverse()) frag.appendChild(a);
       }
-    });
+    }
     return frag;
-  }
-  function renderToc() {
+  };
+  const renderToc = () => {
     if (!tocEl) return;
     if (tocSort === 'desc') {
       tocEl.textContent = '';
@@ -605,53 +586,47 @@
       tocEl.innerHTML = rawToc;
     }
     if (sortBtn) {
-      var lbl = $('span', sortBtn);
+      const lbl = $('span', sortBtn);
       if (lbl) lbl.textContent = tocSort === 'desc' ? '倒序' : '正序';
       sortBtn.classList.toggle('desc', tocSort === 'desc');
       sortBtn.title = tocSort === 'desc' ? '当前倒序（最新提问在上），点击切为正序' : '当前正序（最早提问在上），点击切为倒序';
     }
-  }
-  function scrollTocTo(a) {
+  };
+  const scrollTocTo = a => {
     if (!tocEl || !a) return;
-    var tr = tocEl.getBoundingClientRect(), ar = a.getBoundingClientRect();
+    const tr = tocEl.getBoundingClientRect(), ar = a.getBoundingClientRect();
     if (ar.top < tr.top + 28) tocEl.scrollTop += ar.top - (tr.top + 28);
     else if (ar.bottom > tr.bottom - 28) tocEl.scrollTop += ar.bottom - (tr.bottom - 28);
-  }
-
-  ST.actions.info = function () { ST.openInfo(page); };
-  ST.actions.top = function () {
-    if (isChunked) {
-      var seq = ++jumpSeq;
-      jumping = true;
-      mountRange(0, Math.min(flow.children.length, 6), { preserveAnchor: false }).then(function () {
-        if (seq !== jumpSeq) return;
-        jumping = false;
-        smoothScrollTo(0, false, function () { spy(false, true); evictFar(0, 5); });
-      });
-      return;
-    }
-    smoothScrollTo(0, true);
   };
-  ST.actions.end = function () {
-    if (isChunked) {
-      var seq = ++jumpSeq, n = flow.children.length;
-      jumping = true;
-      mountRange(Math.max(0, n - 6), n, { preserveAnchor: false }).then(function () {
-        if (seq !== jumpSeq) return;
-        jumping = false;
-        smoothScrollTo(ST.scrollHOf(), false, function () {
-          requestAnimationFrame(function () {
-            ST.scrollToY(ST.scrollHOf());
-            spy(false, true);
-            evictFar(Math.max(0, n - 6), n - 1);
-          });
+
+  ST.actions.info = () => ST.openInfo(page);
+  ST.actions.top = () => {
+    if (!isChunked) { smoothScrollTo(0, true); return; }
+    const seq = ++jumpSeq;
+    jumping = true;
+    mountRange(0, Math.min(flow.children.length, 6), { preserveAnchor: false }).then(() => {
+      if (seq !== jumpSeq) return;
+      jumping = false;
+      smoothScrollTo(0, false, () => { spy(false, true); evictFar(0, 5); });
+    });
+  };
+  ST.actions.end = () => {
+    if (!isChunked) { smoothScrollTo(ST.scrollHOf(), true); return; }
+    const seq = ++jumpSeq, n = flow.children.length;
+    jumping = true;
+    mountRange(Math.max(0, n - 6), n, { preserveAnchor: false }).then(() => {
+      if (seq !== jumpSeq) return;
+      jumping = false;
+      smoothScrollTo(ST.scrollHOf(), false, () => {
+        requestAnimationFrame(() => {
+          ST.scrollToY(ST.scrollHOf());
+          spy(false, true);
+          evictFar(Math.max(0, n - 6), n - 1);
         });
       });
-      return;
-    }
-    smoothScrollTo(ST.scrollHOf(), true);
+    });
   };
-  ST.actions.tocsort = function () {
+  ST.actions.tocsort = () => {
     tocSort = tocSort === 'desc' ? 'asc' : 'desc';
     ST.store('toc-sort', tocSort);
     renderToc();
@@ -659,74 +634,74 @@
     spy(false, false);
     if (tocEl) tocEl.scrollTop = 0;
   };
-  ST.actions.tools = function (b) {
-    var all = $$('details.tools'), open = isChunked ? !toolsExpanded : !all.some(function (x) { return x.open; });
+  ST.actions.tools = b => {
+    const all = $$('details.tools'), open = isChunked ? !toolsExpanded : !all.some(x => x.open);
     toolsExpanded = open;
     if (open && view !== 'full') setView('full', true);
-    ST.bulk(function () {
-      if (open) $$('details.steps').forEach(function (d) { d.open = true; });
-      all.forEach(function (x) {
-        if (open && ST.hydrate) ST.hydrate(x);
+    ST.bulk(() => {
+      if (open) for (const d of $$('details.steps')) d.open = true;
+      for (const x of all) {
+        if (open) ST.hydrate?.(x);
         x.open = open;
-      });
+      }
     });
     b.firstChild.textContent = open ? '收起全部工具调用' : '展开全部工具调用';
     b.closest('details').open = false;
     syncProgress();
   };
-  ST.actions.fold = function (b) {
-    var d = b.closest('details.steps');
-    ST.bulk(function () { d.open = false; });
+  ST.actions.fold = b => {
+    const d = b.closest('details.steps');
+    ST.bulk(() => { d.open = false; });
     d.scrollIntoView({ block: 'center' });
     syncProgress();
   };
 
-  var promptBlocks = [], links = {}, active = null, pinnedId = '', pinnedUntil = 0;
-  function setActiveLink(a, syncToc) {
+  let promptBlocks = [], links = Object.create(null), active = null, pinnedId = '', pinnedUntil = 0;
+  const setActiveLink = (a, syncToc) => {
     if (a === active) return;
-    if (active) active.classList.remove('on');
+    active?.classList.remove('on');
     active = a || null;
     if (a) {
       a.classList.add('on');
-      if (syncToc && (!navEl || !navEl.matches(':hover'))) scrollTocTo(a);
+      if (syncToc && !navEl?.matches(':hover')) scrollTocTo(a);
     }
-  }
-  function pinTarget(id) {
+  };
+  const pinTarget = id => {
     pinnedId = id || '';
     pinnedUntil = Date.now() + 500;
     if (id && links[id]) setActiveLink(links[id], true);
-  }
-  function collectBlocks() {
+  };
+  const collectBlocks = () => {
     // 始终只取 #flow 顶层带 data-a 的块（兼容已挂载的 .turn 与未挂载的 .slot），保证坐标严格单调递增
     promptBlocks = $$('#flow > [data-a]');
     if (!promptBlocks.length) promptBlocks = $$('#flow > .turn > .msg.user[id]');
-  }
-  function collect() {
+  };
+  const collect = () => {
     collectBlocks();
-    links = {};
-    $$('nav .toc a').forEach(function (a) { links[a.getAttribute('href').slice(1)] = a; });
-    if (active && active.isConnected) active.classList.remove('on');
+    links = Object.create(null);
+    for (const a of $$('nav .toc a')) links[a.getAttribute('href').slice(1)] = a;
+    if (active?.isConnected) active.classList.remove('on');
     active = $('nav .toc a.on') || null;
-  }
-  function promptIdOf(node) { return node ? (node.dataset.a || node.id || '') : ''; }
-  function current() {
+  };
+  const promptIdOf = node => node?.dataset.a || node?.id || '';
+  const current = () => {
     if (!promptBlocks.length) return null;
-    var baseTop = scrollerTop(), vh = ST.viewHOf(), lastBlk = promptBlocks[promptBlocks.length - 1];
+    const baseTop = scrollerTop(), vh = ST.viewHOf(), lastBlk = promptBlocks[promptBlocks.length - 1];
     if (ST.scrollYOf() > 40 && ST.scrollYOf() + vh >= ST.scrollHOf() - 16 && lastBlk.getBoundingClientRect().top < baseTop + vh) {
       return lastBlk;
     }
-    var line = baseTop + barClearance() + 40;
-    var lo = 0, hi = promptBlocks.length - 1, best = null;
+    const line = baseTop + barClearance() + 40;
+    let lo = 0, hi = promptBlocks.length - 1, best = null;
     while (lo <= hi) {
-      var mid = (lo + hi) >> 1;
+      const mid = (lo + hi) >> 1;
       if (promptBlocks[mid].getBoundingClientRect().top <= line) { best = promptBlocks[mid]; lo = mid + 1; }
       else hi = mid - 1;
     }
     return best || promptBlocks[0];
-  }
-  function atEnd() { return ST.viewHOf() + ST.scrollYOf() >= ST.scrollHOf() - 200; }
+  };
+  const atEnd = () => ST.viewHOf() + ST.scrollYOf() >= ST.scrollHOf() - 200;
 
-  function spy(moved, syncToc) {
+  const spy = (moved, syncToc) => {
     syncProgress();
     if (pill && atEnd()) pill.classList.remove('on');
     if (pinnedId && Date.now() < pinnedUntil && links[pinnedId]) {
@@ -734,39 +709,42 @@
       return;
     }
     pinnedId = '';
-    var best = current(), a = best && links[promptIdOf(best)];
-    setActiveLink(a, moved || syncToc);
-  }
-  function savePos() {
-    var sy = Math.round(ST.scrollYOf());
+    const best = current();
+    setActiveLink(best && links[promptIdOf(best)], moved || syncToc);
+  };
+  const savePos = () => {
+    const sy = Math.round(ST.scrollYOf());
     if (sy < 80) { ST.store(posKey, null); return; }
-    var clear = scrollerTop() + barClearance(), at = firstBlockAt(clear), anchor = null, anchorTop = 0, anchorId = '';
-    for (var idx = at; idx >= 0 && idx < flow.children.length && !anchorId; idx++) {
-      var blk = flow.children[idx];
+    const clear = scrollerTop() + barClearance(), at = firstBlockAt(clear);
+    let anchorTop = 0, anchorId = '';
+    for (let idx = at; idx >= 0 && idx < flow.children.length && !anchorId; idx++) {
+      const blk = flow.children[idx];
       if (isSlot(blk)) {
         if (blk.dataset.a) { anchorId = blk.dataset.a; anchorTop = blk.getBoundingClientRect().top; break; }
         continue;
       }
-      var candidates = blk.id ? [blk] : [];
-      candidates = candidates.concat($$('.msg[id], .step[id], .sent[id], details.fold[id], .line[id], details.tools[open] details.tool[id]', blk));
-      for (var i = 0; i < candidates.length; i++) {
-        var r = candidates[i].getBoundingClientRect();
-        if (r.height > 0 && r.bottom > clear) { anchor = candidates[i]; anchorId = anchor.id; anchorTop = r.top; break; }
+      const candidates = [
+        ...(blk.id ? [blk] : []),
+        ...$$('.msg[id], .step[id], .sent[id], details.fold[id], .line[id], details.tools[open] details.tool[id]', blk),
+      ];
+      for (const cand of candidates) {
+        const r = cand.getBoundingClientRect();
+        if (r.height > 0 && r.bottom > clear) { anchorId = cand.id; anchorTop = r.top; break; }
       }
       if (!anchorId && blk.dataset.a) { anchorId = blk.dataset.a; anchorTop = blk.getBoundingClientRect().top; }
     }
-    ST.store(posKey, JSON.stringify(anchorId ? { id: anchorId, y: Math.round(anchorTop), sy: sy } : { id: '', y: 0, sy: sy }));
-  }
-  function applyRestoredAnchor(anchor, rec) {
-    if (!anchor.offsetHeight) ST.bulk(function () { ST.reveal(anchor); });
+    ST.store(posKey, JSON.stringify(anchorId ? { id: anchorId, y: Math.round(anchorTop), sy } : { id: '', y: 0, sy }));
+  };
+  const applyRestoredAnchor = (anchor, rec) => {
+    if (!anchor.offsetHeight) ST.bulk(() => ST.reveal(anchor));
     if (!anchor.offsetHeight) {
-      var host = anchor.closest('.turn');
+      const host = anchor.closest('.turn');
       anchor = (host && ($('.msg.asst', host) || $('.msg.user', host))) || null;
       rec.y = scrollerTop() + barClearance();
     }
-    if (anchor && anchor.offsetHeight) {
+    if (anchor?.offsetHeight) {
       ST.scrollByY(anchor.getBoundingClientRect().top - rec.y);
-      requestAnimationFrame(function () {
+      requestAnimationFrame(() => {
         if (!userMoved && anchor.isConnected && anchor.offsetHeight) {
           ST.scrollByY(anchor.getBoundingClientRect().top - rec.y);
           spy(false, true);
@@ -775,34 +753,29 @@
       return true;
     }
     return false;
-  }
-  function restorePos() {
-    var raw = ST.store(posKey);
+  };
+  const restorePos = () => {
+    const raw = ST.store(posKey);
     if (!raw) return false;
-    var rec = null;
-    if (raw.charAt(0) === '{') {
-      try { rec = JSON.parse(raw); } catch (e) { return false; }
+    let rec = null;
+    if (raw.startsWith('{')) {
+      try { rec = JSON.parse(raw); } catch { return false; }
     } else {
       rec = { id: raw, y: 76, sy: 0 };
     }
     if (!rec) return false;
-    var anchor = rec.id ? findAnchorTarget(rec.id) : null;
+    const anchor = rec.id ? findAnchorTarget(rec.id) : null;
     if (anchor && applyRestoredAnchor(anchor, rec)) return true;
     if (isChunked && rec.id) {
-      var slot = $('#flow > .slot[data-a="' + rec.id.replace(/["\\]/g, '') + '"]');
-      var seq = ++jumpSeq;
+      const seq = ++jumpSeq;
       jumping = true;
-      var req = slot
-        ? mountRange(Math.max(0, +slot.dataset.bi - 2), Math.min(flow.children.length, +slot.dataset.bi + 5), { preserveAnchor: false })
-        : fetchAnchorChunk(rec.id);
-      req.then(function () {
+      mountAnchorBlock(rec.id).then(() => {
         if (seq !== jumpSeq) return;
         jumping = false;
-        var t = findAnchorTarget(rec.id);
+        const t = findAnchorTarget(rec.id);
         if (t) {
           applyRestoredAnchor(t, rec);
-          var blk = t.closest('#flow > *');
-          var bi = blk ? [].indexOf.call(flow.children, blk) : -1;
+          const bi = blockIndexOf(t);
           if (bi >= 0) evictFar(bi, bi, bi);
         } else if (rec.sy > 0) {
           ST.scrollToY(rec.sy);
@@ -813,113 +786,93 @@
     }
     if (rec.sy > 0) { ST.scrollToY(rec.sy); if (isChunked) syncWindow(); return true; }
     return false;
-  }
+  };
 
-  function step(dir) {
+  const step = dir => {
     if (!promptBlocks.length) return;
-    var clear = scrollerTop() + barClearance() + 10, idx = -1, lo = 0, hi = promptBlocks.length - 1;
+    const clear = scrollerTop() + barClearance() + 10;
+    let idx = -1, lo = 0, hi = promptBlocks.length - 1;
     while (lo <= hi) {
-      var mid = (lo + hi) >> 1;
+      const mid = (lo + hi) >> 1;
       if (promptBlocks[mid].getBoundingClientRect().top <= clear) { idx = mid; lo = mid + 1; }
       else hi = mid - 1;
     }
-    var nextIdx = dir > 0 ? idx + 1 : (idx >= 0 && promptBlocks[idx].getBoundingClientRect().top < clear - 28 ? idx : idx - 1);
-    var next = promptBlocks[Math.max(0, Math.min(promptBlocks.length - 1, nextIdx))];
+    const nextIdx = dir > 0 ? idx + 1 : (idx >= 0 && promptBlocks[idx].getBoundingClientRect().top < clear - 28 ? idx : idx - 1);
+    const next = promptBlocks[Math.max(0, Math.min(promptBlocks.length - 1, nextIdx))];
     if (!next) return;
-    var aid = promptIdOf(next);
+    const aid = promptIdOf(next);
     if (aid && isSlot(next)) {
       if (location.hash !== '#' + aid) history.replaceState(null, '', '#' + aid);
       jump(true);
     } else {
       if (aid) pinTarget(aid);
-      alignNode(next, true, function () { if (isChunked) syncWindow(); });
+      alignNode(next, true, () => { if (isChunked) syncWindow(); });
     }
-  }
-  function turnInView() {
-    var y = scrollerTop() + barClearance() + 40, at = firstBlockAt(y);
+  };
+  const turnInView = () => {
+    const y = scrollerTop() + barClearance() + 40, at = firstBlockAt(y);
     if (at < 0) return null;
-    var blk = flow.children[at];
+    const blk = flow.children[at];
     return blk.classList.contains('turn') && blk.getBoundingClientRect().top <= y ? blk : null;
-  }
-  function findAnchorTarget(h) {
+  };
+  const findAnchorTarget = h => {
     if (!h) return null;
-    var t = document.getElementById(h);
-    var isR = h.slice(0, 2) === 'r-', ru = isR ? h.slice(2).replace(/[^\w]/g, '') : '';
-    if (!t && isR && ru) t = $('[data-r="' + ru + '"]');
+    const isR = h.startsWith('r-'), ru = isR ? h.slice(2).replace(/[^\w]/g, '') : '';
+    let t = document.getElementById(h) || (isR && ru ? $(`[data-r="${ru}"]`) : null);
     if (t) return t;
     // 目标可能在折叠工具组/压缩摘要/系统通知的惰性 <template class="lazy-b"> 内：精准定位并仅水合该块
-    var tpls = $$('template.lazy-b', flow);
-    var sel = isR && ru ? '[data-r="' + ru + '"]' : '[id="' + h.replace(/["\\]/g, '') + '"]';
-    for (var i = 0; i < tpls.length; i++) {
-      var c = tpls[i].content;
-      var found = (!isR && c.getElementById) ? c.getElementById(h) : c.querySelector(sel);
-      if (found) {
-        if (ST.hydrate) ST.hydrate(tpls[i].parentNode);
-        return document.getElementById(h) || (isR && ru ? $('[data-r="' + ru + '"]') : null);
+    const sel = isR && ru ? `[data-r="${ru}"]` : `[id="${h.replace(/["\\]/g, '')}"]`;
+    for (const tpl of $$('template.lazy-b', flow)) {
+      const c = tpl.content;
+      if ((!isR && c.getElementById) ? c.getElementById(h) : c.querySelector(sel)) {
+        ST.hydrate?.(tpl.parentNode);
+        return document.getElementById(h) || (isR && ru ? $(`[data-r="${ru}"]`) : null);
       }
     }
     return null;
-  }
-  function finishJump(t, h, animate, protectBi) {
-    ST.bulk(function () {
-      if (ST.hydrate) ST.hydrate(t);
-      ST.reveal(t);
-    });
+  };
+  const finishJump = (t, h, animate, protectBi) => {
+    ST.bulk(() => { ST.hydrate?.(t); ST.reveal(t); });
     if (!t.offsetHeight && view !== 'full') {
-      if (view === 'result' && t.closest('.step')) setView('chat', false);
-      else setView('full', false);
+      setView(view === 'result' && t.closest('.step') ? 'chat' : 'full', false);
     }
-    var host = t.closest('#flow > [data-a]');
-    var pid = (host && host.dataset.a) || (links[h] ? h : '');
+    const pid = t.closest('#flow > [data-a]')?.dataset.a || (links[h] ? h : '');
     if (pid) pinTarget(pid);
     if (activeQ) highlightMounted(activeQ, t, true);
-    alignNode(t, animate, function () {
+    alignNode(t, animate, () => {
       if (isChunked && protectBi != null && protectBi >= 0) evictFar(protectBi, protectBi, protectBi);
       else if (isChunked) syncWindow();
     });
-    $$('.flash').forEach(function (x) { x.classList.remove('flash'); });
-    void t.offsetWidth;
-    t.classList.add('flash');
+    for (const x of $$('.flash')) x.classList.remove('flash');
+    ST.flash(t);
     return t;
-  }
-  function jump(animate) {
-    var h = decodeURIComponent(location.hash.slice(1));
+  };
+  const jump = animate => {
+    const h = decodeURIComponent(location.hash.slice(1));
     if (!h) return null;
-    var seq = ++jumpSeq;
+    const seq = ++jumpSeq;
     if (links[h]) pinTarget(h);
-    var t = findAnchorTarget(h);
-    if (t) {
-      var blk = t.closest('#flow > *');
-      var bi = blk ? [].indexOf.call(flow.children, blk) : -1;
-      return finishJump(t, h, !!animate, bi);
-    }
+    const t = findAnchorTarget(h);
+    if (t) return finishJump(t, h, !!animate, blockIndexOf(t));
     if (!isChunked) return null;
     jumping = true;
-    var slot = $('#flow > .slot[data-a="' + h.replace(/["\\]/g, '') + '"]');
-    var req;
-    if (slot) {
-      var sbi = +slot.dataset.bi;
-      req = mountRange(Math.max(0, sbi - 2), Math.min(flow.children.length, sbi + 5), { preserveAnchor: false })
-        .then(function () { return sbi; });
-    } else {
-      req = fetchAnchorChunk(h);
-    }
-    req.then(function (bi) {
+    const slot = findSlotByAnchor(h);
+    mountAnchorBlock(h).then(bi => {
       if (seq !== jumpSeq) return;
       jumping = false;
-      var target = findAnchorTarget(h);
+      const target = findAnchorTarget(h);
       if (target) finishJump(target, h, false, bi);
     });
     return slot || true;
-  }
+  };
 
-  document.addEventListener('click', function (e) {
+  document.addEventListener('click', e => {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    var a = e.target.closest('a[href^="#"]');
+    const a = e.target.closest('a[href^="#"]');
     if (!a || a.closest('.agent-drawer')) return;
-    var href = a.getAttribute('href');
+    const href = a.getAttribute('href');
     if (!href || href === '#') return;
-    var h = decodeURIComponent(href.slice(1));
+    const h = decodeURIComponent(href.slice(1));
     if (!isChunked && !findAnchorTarget(h)) return;
     e.preventDefault();
     if (location.hash !== href) history.pushState(null, '', href);
@@ -928,76 +881,67 @@
 
   /* ================= 增量更新 ================= */
 
-  var pill = null;
-  function showPill() {
+  let pill = null;
+  const showPill = () => {
     if (!pill) {
       pill = el('button', 'newpill');
       pill.type = 'button';
-      pill.appendChild(el('span', null, '有新内容'));
-      pill.appendChild(ST.icon('down'));
-      pill.onclick = function () { pill.classList.remove('on'); ST.actions.end(); };
+      pill.append(el('span', null, '有新内容'), ST.icon('down'));
+      pill.onclick = () => { pill.classList.remove('on'); ST.actions.end(); };
       body.appendChild(pill);
     }
-    requestAnimationFrame(function () { pill.classList.add('on'); });
-  }
-  function keepOpen(o, n) {
+    requestAnimationFrame(() => pill.classList.add('on'));
+  };
+  const keepOpen = (o, n) => {
     if (isSlot(o) || isSlot(n)) return;
-    var os = $('details.steps', o), ns = $('details.steps', n);
+    const os = $('details.steps', o), ns = $('details.steps', n);
     if (os && ns) ns.open = os.open;
-    $$('details.tools[open] > details.tool:first-of-type, details.tool[open]', o).forEach(function (t) {
-      if (!t.dataset.u) return;
-      var sel = 'details.tool[data-u="' + t.dataset.u.replace(/"/g, '') + '"]';
-      var m = $(sel, n);
+    for (const t of $$('details.tools[open] > details.tool:first-of-type, details.tool[open]', o)) {
+      if (!t.dataset.u) continue;
+      const sel = `details.tool[data-u="${t.dataset.u.replace(/"/g, '')}"]`;
+      let m = $(sel, n);
       if (!m) {
-        $$('details.tools > template.lazy-b', n).some(function (tpl) {
+        for (const tpl of $$('details.tools > template.lazy-b', n)) {
           if (tpl.content.querySelector(sel)) {
-            if (ST.hydrate) ST.hydrate(tpl.parentNode);
+            ST.hydrate?.(tpl.parentNode);
             m = $(sel, n);
-            return !!m;
+            if (m) break;
           }
-          return false;
-        });
+        }
       }
-      if (!m) return;
+      if (!m) continue;
       m.parentNode.open = true;
       if (t.open) m.open = true;
-    });
-    var thinks = $$('details.think', o), nthinks = $$('details.think', n);
-    thinks.forEach(function (t, i) { if (nthinks[i]) nthinks[i].open = t.open; });
-  }
-  function countTurns(nodes) {
-    var n = 0;
-    for (var i = 0; i < nodes.length; i++) if (nodes[i].classList.contains('turn') || (isSlot(nodes[i]) && nodes[i].dataset.a)) n++;
-    return n;
-  }
-  function apply(j, manual) {
-    var olds = [].slice.call(flow.children);
+    }
+    const nthinks = $$('details.think', n);
+    $$('details.think', o).forEach((t, i) => { if (nthinks[i]) nthinks[i].open = t.open; });
+  };
+  const countTurns = nodes => nodes.reduce((n, node) => n + (node.classList.contains('turn') || (isSlot(node) && node.dataset.a) ? 1 : 0), 0);
+  const apply = (j, manual) => {
+    const olds = Array.from(flow.children);
     if (j.sig === body.dataset.sig && j.start === olds.length && !j.blocks.length) return { changed: false };
-    blockCache.forEach(function (_, k) { if (k >= j.start) blockCache.delete(k); });
-    var news = ST.parse(j.blocks.join('\n')), end = atEnd();
-    var removedTurns = countTurns(olds.slice(j.start)), addedTurns = countTurns(news);
-    keepPlace(function () {
-      var head = $('main .head'), filesOpen = !!$('.files[open]', head), nhead = ST.parse(j.head)[0];
+    for (const k of Array.from(blockCache.keys())) if (k >= j.start) blockCache.delete(k);
+    const news = ST.parse(j.blocks.join('\n')), end = atEnd();
+    const removedTurns = countTurns(olds.slice(j.start)), addedTurns = countTurns(news);
+    keepPlace(() => {
+      const head = $('main .head'), filesOpen = !!$('.files[open]', head), nhead = ST.parse(j.head)[0];
       head.replaceWith(nhead);
       if (filesOpen && $('.files', nhead)) $('.files', nhead).open = true;
-      news.forEach(function (n, k) {
-        var o = olds[j.start + k];
+      news.forEach((n, k) => {
+        const o = olds[j.start + k];
         n.dataset.bi = String(j.start + k);
         n.dataset.bytes = String((j.blocks[k] || '').length);
         if (o) keepOpen(o, n); else n.classList.add('new');
       });
-      ST.bulk(function () {
-        for (var i = j.start; i < olds.length; i++) olds[i].remove();
-        var frag = document.createDocumentFragment();
-        for (var k = 0; k < news.length; k++) {
-          ST.awaitImages(news[k]);
-          frag.appendChild(news[k]);
-        }
+      ST.bulk(() => {
+        for (let i = j.start; i < olds.length; i++) olds[i].remove();
+        const frag = document.createDocumentFragment();
+        for (const n of news) { ST.awaitImages(n); frag.appendChild(n); }
         flow.appendChild(frag);
       });
     });
     if (tocEl && j.toc !== rawToc) {
-      var tst = tocEl.scrollTop;
+      const tst = tocEl.scrollTop;
       rawToc = j.toc;
       renderToc();
       tocEl.scrollTop = tst;
@@ -1012,56 +956,61 @@
     else if (!manual && news.length) showPill();
     syncProgress();
     if (isChunked) syncWindowLater();
-    var more = addedTurns - removedTurns;
-    return { changed: true, text: more > 0 ? '已更新 · 新增 ' + more + ' 轮对话' : '已更新到最新内容',
-      action: end ? null : { action: '跳到最新', run: ST.actions.end } };
-  }
-  ST.actions.reload = function () {
-    var u = new URL(location.href);
+    const more = addedTurns - removedTurns;
+    return {
+      changed: true,
+      text: more > 0 ? `已更新 · 新增 ${more} 轮对话` : '已更新到最新内容',
+      action: end ? null : { action: '跳到最新', run: ST.actions.end },
+    };
+  };
+  ST.actions.reload = () => {
+    const u = new URL(location.href);
     u.searchParams.set('fresh', '1');
     location.href = u.toString();
   };
-  ST.setPull(function (fresh) {
-    return fetch('/api/blocks' + (fresh ? '?fresh=1' : ''), {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ page: page, keys: [].map.call(flow.children, function (n) { return n.dataset.k || ''; }) })
-    }).then(function (r) {
-      if (!r.ok) throw new Error(r.status);
-      return r.json();
-    }).then(function (j) { return apply(j, fresh); });
+  ST.setPull(async fresh => {
+    const j = await ST.fetchJSON('/api/blocks' + (fresh ? '?fresh=1' : ''), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ page, keys: Array.from(flow.children, n => n.dataset.k || '') }),
+    });
+    return apply(j, fresh);
   });
 
-  ST.keys = [['J  K', '下一条 / 上一条你的提问'], ['1  2  3', '完整 / 对话 / 结果视图'],
-    ['E', '折起或展开当前这一轮的过程'], ['I', '会话详情'], ['Enter  Shift+Enter', '搜索时跳到下一处 / 上一处'],
-    ['←  →', '放大图片时切换上一张 / 下一张']];
+  ST.keys = [
+    ['J  K', '下一条 / 上一条你的提问'], ['1  2  3', '完整 / 对话 / 结果视图'],
+    ['E', '折起或展开当前这一轮的过程'], ['I', '会话详情'],
+    ['Enter  Shift+Enter', '搜索时跳到下一处 / 上一处'], ['←  →', '放大图片时切换上一张 / 下一张'],
+  ];
 
-  var ready = false, userMoved = false;
-  var savePosLater = ST.debounce(savePos, 140), spyLater = ST.debounce(function () { spy(true); }, 45);
+  let ready = false, userMoved = false;
+  const savePosLater = ST.debounce(savePos, 140), spyLater = ST.debounce(() => spy(true), 45);
   setView(ST.store('view') || 'full', false);
   renderToc();
   collect();
 
-  var fq = $('#fq'), target = jump(false), q0 = '';
+  const fq = $('#fq'), target = jump(false);
+  let q0 = '';
   if (fq) {
     q0 = new URLSearchParams(location.search).get('q') || '';
-    if (q0) { fq.value = q0; highlight(q0, target && target.nodeType ? target : null); }
-    fq.oninput = ST.debounce(function () { highlight(fq.value.trim(), null); }, 250);
-    fq.onkeydown = function (e) {
+    if (q0) { fq.value = q0; highlight(q0, target?.nodeType ? target : null); }
+    fq.oninput = ST.debounce(() => highlight(fq.value.trim(), null), 250);
+    fq.onkeydown = e => {
       if (e.key === 'Enter') go(e.shiftKey ? -1 : 1);
       if (e.key === 'Escape') { fq.value = ''; highlight('', null); fq.blur(); }
     };
   }
-  window.addEventListener('hashchange', function () { jump(true); });
+  window.addEventListener('hashchange', () => jump(true));
 
-  var restored = !target && !q0 && restorePos();
+  const restored = !target && !q0 && restorePos();
   spy(false, restored || !!target);
-  requestAnimationFrame(function () {
+  requestAnimationFrame(() => {
     ready = true;
     syncProgress();
     if (isChunked && !jumping) syncWindow();
   });
 
-  ST.onMainScroll(function () {
+  ST.onMainScroll(() => {
     syncProgressSoon();
     if (!ready) return;
     userMoved = true;
@@ -1070,21 +1019,21 @@
     savePosLater();
     if (isChunked) syncWindowLater();
   });
-  window.addEventListener('resize', ST.debounce(function () { syncProgress(); if (isChunked) syncWindow(); }, 120));
-  window.addEventListener('pagehide', function () { if (userMoved) savePos(); });
-  document.addEventListener('visibilitychange', function () { if (document.hidden && userMoved) savePos(); });
+  window.addEventListener('resize', ST.debounce(() => { syncProgress(); if (isChunked) syncWindow(); }, 120));
+  window.addEventListener('pagehide', () => { if (userMoved) savePos(); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden && userMoved) savePos(); });
 
-  document.addEventListener('keydown', function (e) {
+  document.addEventListener('keydown', e => {
     if (ST.hasModal() || ST.typing(e) || e.ctrlKey || e.metaKey || e.altKey) return;
-    var k = e.key;
+    const k = e.key;
     if (k === 'j') step(1);
     else if (k === 'k') step(-1);
     else if (k === '/' && fq) { e.preventDefault(); fq.focus(); fq.select(); }
     else if (k === 'i' && $('#info')) ST.openInfo(page);
     else if (k >= '1' && k <= '3') switchView(VIEWS[k - 1]);
     else if (k === 'e' && view !== 'result') {
-      var t = turnInView(), d = t && $('details.steps', t);
-      if (d) keepPlace(function () { ST.bulk(function () { d.open = !d.open; }); });
+      const d = turnInView()?.querySelector('details.steps');
+      if (d) keepPlace(() => ST.bulk(() => { d.open = !d.open; }));
     }
   });
 })();
