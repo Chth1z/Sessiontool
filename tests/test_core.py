@@ -626,6 +626,105 @@ class SearchAndDetailsTest(Case):
             self.assertTrue(callable(p.module.finalize_meta))
         self.assertTrue({'Edit', 'apply_patch', 'edit_file'}.issubset(providers.EDIT_TOOLS))
 
+    def test_persistent_summary_cache_fts_gzip_etag_and_turn_cache(self):
+        import gzip
+        import http.client
+        from sessiontool.sessions import Catalog
+
+        cat = self.build()
+        # 首次 entries() 写入 SQLite sess_cache；新建 Catalog 实例时应直接命中持久化摘要缓存
+        entries1 = self.app.entries()
+        self.assertEqual(len(entries1), 2)
+        fresh = Catalog(self.app.index)
+        fresh.refresh(force=True)
+        # 如果再次命中磁盘缓存，summaries() 不应触发任何 merged() 解析
+        orig_merged = fresh.merged
+        called = []
+        fresh.merged = lambda *a, **kw: (called.append(1), orig_merged(*a, **kw))[1]
+        sums = fresh.summaries()
+        self.assertEqual(called, [])
+        self.assertEqual(len(sums), 2)
+        # FTS5 三字符及以上中文/英文搜索、带引号词与 tools=True 跨字段多词搜索
+        self.assertEqual(len(cat.search('蓝鲸')), 2)
+        self.assertEqual(len(cat.search('复刻后又问')), 1)
+        self.assertEqual(len(cat.search('蓝鲸 独角兽', tools=False)), 0)
+        self.assertEqual(len(cat.search('蓝鲸 独角兽', tools=True)), 1)
+        self.assertEqual(cat.search('foo"bar'), [])
+        # 会话页增量轮次缓存：追加新轮后复用前缀轮次，与冷渲染结果完全一致
+        s = [x for x in cat.sessions if x.id == 'local_f'][0]
+        v1 = self.app.view(s)
+        self.write('ffff0002', [user('f2', 'f1', '新增一轮验证前缀缓存', 20, 'ffff0002'),
+                                asst('f3', 'f2', '缓存复用回答', 21, 'ffff0002')], mode='a')
+        cat.refresh(force=True)
+        s2 = cat.by_page[s.page]
+        v2 = self.app.view(s2)
+        cold = render.session_view(s2, cat.content(s2), render.ServerMode(cat.agents),
+                                   (s2.parent.page, cat.summary(s2.parent)['title']), cat.state(s2), info=cat.info(s2))
+        self.assertEqual(v2['keys'], cold['keys'])
+        self.assertEqual(v2['blocks'], cold['blocks'])
+        self.assertEqual(v2['toc'], cold['toc'])
+        self.assertEqual(v2['keys'][:len(v1['keys'])], v1['keys'])
+        # HTTP gzip 压缩与静态资源 ETag / 304
+        self.serve()
+        con = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        con.request('GET', '/', headers={'Host': '127.0.0.1:%d' % self.port, 'Accept-Encoding': 'gzip'})
+        r = con.getresponse()
+        raw = r.read()
+        self.assertEqual(r.status, 200)
+        self.assertEqual(r.getheader('Content-Encoding'), 'gzip')
+        self.assertIn('local_a', gzip.decompress(raw).decode('utf-8'))
+        con.request('GET', '/static/core.js', headers={'Host': '127.0.0.1:%d' % self.port, 'Accept-Encoding': 'gzip'})
+        r2 = con.getresponse()
+        raw2 = r2.read()
+        etag = r2.getheader('ETag')
+        self.assertEqual(r2.status, 200)
+        self.assertTrue(etag)
+        self.assertEqual(r2.getheader('Content-Encoding'), 'gzip')
+        self.assertIn('window.ST', gzip.decompress(raw2).decode('utf-8'))
+        con.request('GET', '/static/core.js', headers={'Host': '127.0.0.1:%d' % self.port, 'If-None-Match': etag})
+        r3 = con.getresponse()
+        r3.read()
+        self.assertEqual(r3.status, 304)
+        con.close()
+
+    def test_claude_session_owner_mode_peer_and_new_tools(self):
+        calls = [
+            {'type': 'tool_use', 'id': 't1', 'name': 'mcp__ccd_turn__update_plan',
+             'input': {'scope': '优化索引', 'items': [{'title': '建 FTS5', 'status': 'in_progress'}]}},
+            {'type': 'tool_use', 'id': 't2', 'name': 'mcp__ccd_turn__wrap_up', 'input': {'recap': '已完成优化'}},
+            {'type': 'tool_use', 'id': 't3', 'name': 'AskUserQuestion', 'input': {'questions': [{'question': '是否启用缓存？'}]}},
+            {'type': 'tool_use', 'id': 't4', 'name': 'SendMessage', 'input': {'to': 'worker-1', 'summary': '请检查测试'}},
+            {'type': 'tool_use', 'id': 't5', 'name': 'TaskStop', 'input': {'task_id': 'bg-9'}},
+        ]
+        self.write('c9990001', [
+            {'type': 'session-owner', 'accountUuid': 'acct-owner-1', 'organizationUuid': 'org-owner-1', 'sessionId': 'c9990001'},
+            {'type': 'mode', 'mode': 'acceptEdits', 'sessionId': 'c9990001'},
+            user('u1', None, '开始优化', 1, 'c9990001', entrypoint='cli', gitBranch='perf-opt'),
+            user('p1', 'u1', '队友回报进度', 2, 'c9990001', origin={'kind': 'peer'}),
+            asst('a1', 'p1', calls, 3, 'c9990001', effort='xhigh', message={
+                'role': 'assistant', 'id': 'msg_c9', 'model': 'claude-opus-5-5', 'content': calls,
+                'usage': {'input_tokens': 1000, 'output_tokens': 100, 'cache_read_input_tokens': 0,
+                          'cache_creation_input_tokens': 0, 'service_tier': 'priority'}}),
+        ])
+        cat = self.open()
+        s = [x for x in cat.sessions if x.id == 'file_c9990001'][0]
+        self.assertEqual((s.account, s.org, s.permission, s.model, s.effort, s.branches),
+                         ('acct-owner-1', 'org-owner-1', 'acceptEdits', 'claude-opus-5-5', 'xhigh', ['perf-opt']))
+        c = cat.content(s)
+        # peer 消息归入 note，不计入用户提问
+        self.assertEqual(c['n_user'], 1)
+        self.assertEqual([it['kind'] for it in c['items']], ['user', 'note', 'tools'])
+        hints = [(t['name'], t['hint']) for t in c['items'][2]['tools']]
+        self.assertEqual(hints, [
+            ('mcp__ccd_turn__update_plan', '优化索引'),
+            ('mcp__ccd_turn__wrap_up', '已完成优化'),
+            ('AskUserQuestion', '是否启用缓存？'),
+            ('SendMessage', 'worker-1: 请检查测试'),
+            ('TaskStop', 'bg-9'),
+        ])
+        # service_tier='priority' 触发 2 倍快速模式计价
+        self.assertAlmostEqual(c['usage']['cost'], (1000 * 4 + 100 * 20) * 2 / 1e6, places=8)
+
     def test_refresh_button_rereads_the_disk_at_once(self):
         cat = self.build()
         get = self.serve()

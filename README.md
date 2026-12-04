@@ -27,8 +27,8 @@ pip install -e .
 
 - **完整历史**：一个应用会话在磁盘上常常对应多份记录（压缩或重启后会新建文件），本工具按应用自己的会话清单把它们合并去重，一个会话一页。
 - **多个账号**：普通安装的应用和 multi-claude 的每个配置各有一份会话清单，都会读到；同一个会话在几处都有时取最近活动的那份。每个会话标着属于哪个账号（邮箱 @ 前面那段，悬停看完整邮箱），列表可以按账号筛选。
-- **Codex**：`~/.codex` 里 Codex 的会话和 Claude、Gemini 的放在一起看，左栏最上面切换来源或“全部”。标题、归档取自 Codex 自己的线程表，工具调用、推理摘要、截图、改过的文件和 Claude 的会话一样显示。
-- **Gemini**：读取 `~/.gemini/antigravity` 与 `~/.gemini/antigravity-cli` 中 Antigravity 应用和 CLI 的会话记录。标题、工作区、归档状态和子代理归属取自 `conversation_summaries.db`，思考过程、工具调用、图片、修改过的文件与子代理过程按统一格式展示，子代理用量计入所属会话。
+- **Codex**：`~/.codex` 里 Codex 的会话和 Claude、Gemini 的放在一起看，左栏最上面切换来源或“全部”。标题、归档、审批策略与子代理父子关系取自 Codex 自己的线程表与记录，工具调用、推理摘要、截图、改过的文件、子代理过程和额度窗口与 Claude 一样展示，子代理用量计入所属会话。
+- **Gemini**：读取 `~/.gemini/antigravity` 与 `~/.gemini/antigravity-cli` 中 Antigravity 应用和 CLI 的会话记录。标题、工作区、归档状态、运行状态和子代理（含多 worker swarm）归属取自 `conversation_summaries.db`，思考过程、工具调用、图片、修改过的文件与子代理过程按统一格式展示，子代理用量计入所属会话。
 - **实时更新**：页面开着时，有新记录就自动显示出来，不用刷新页面；只换有变化的部分，读到哪、展开了什么都保持原样。正在看最新内容时自动跟到底，不在底部时浮出“有新内容”。右上角的“实时”可以暂停。
 - **复刻的会话**：补上只存在于原会话里的更早历史，并标出复刻点。
 - **全文搜索**：搜全部会话的对话内容，空格分隔的多个词要同时出现在一条消息里；可选择同时搜工具调用与输出。点结果直接跳到那条消息并高亮，会话页里也可以单独搜索。
@@ -117,11 +117,11 @@ python -m sessiontool reindex              # 删除索引并重建
     `%LOCALAPPDATA%\Claude-Data\<包名>\claude-code-sessions`（2.42304 起）、`%APPDATA%\Claude\claude-code-sessions`；
     Windows 商店版在 `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude\claude-code-sessions`；
     multi-claude 的各个配置在 `~/.multi-claude/data/Claude-<配置名>/claude-code-sessions`
-  - 额度用量：上面各个应用数据目录里的 `plan-usage-history.json`
-  - 账号的邮箱：Claude Code 在终端登录的账号（`~/.claude.json`）；记录里写着的邮箱；
+  - 额度用量：上面各个应用数据目录里的 `plan-usage-history.json`，以及 Codex 记录里自带的 `rate_limits` 窗口快照
+  - 账号的邮箱：Claude Code 在终端登录的账号（`~/.claude.json`）、记录里的 `session-owner` 与邮箱线索；
     Codex 登录的账号（`~/.codex/auth.json` 里只解开身份令牌中写着邮箱的那段，不读、不用任何令牌）；
     Gemini（Antigravity）登录的账号（`Antigravity/app_storage.json` 中的 `agy.onboarding.lastLoginUsername` 或 `~/.gemini/antigravity-cli/cli.log`）
-  - Codex：`~/.codex/sessions/**/rollout-*.jsonl`、`~/.codex/archived_sessions`，标题和归档取自 `~/.codex/state_*.sqlite`（只读打开）
+  - Codex：`~/.codex/sessions/**/rollout-*.jsonl`、`~/.codex/archived_sessions`，标题、归档与子代理关系取自 `~/.codex/state_*.sqlite`（只读打开）
   - Gemini（Antigravity）：`~/.gemini/antigravity/brain/*/.system_generated/logs/transcript_full.jsonl` 及 `~/.gemini/antigravity-cli` 下同结构记录；标题、工作区、归档与子代理归属取自 `conversation_summaries.db`，项目名取自 `~/.gemini/config/projects/*.json`，各步骤的精确模型、用量与思考 token 取自 `conversations/*.db`（均只读打开）
 - **写入的位置**：只有索引 `~/.sessiontool/index.db`（可用环境变量 `SESSIONTOOL_HOME` 改位置）。
   索引只存文字、位置和用量，图片和工具的完整输出留在原记录里按需读取，所以索引远小于记录本身。删掉它不影响任何记录，下次启动会重建。
@@ -134,7 +134,7 @@ python -m sessiontool reindex              # 删除索引并重建
 - “在应用中打开”依赖应用注册的 `claude://` 链接，由系统默认的那个 Claude 打开；multi-claude 的配置里的会话要在那个配置的窗口里找。不在应用列表中的会话没有这个按钮。
 - 思考过程只有在记录里保存了文字时才显示。应用多数时候只保存一段加密签名、不保存文字，那部分无法还原。
 - 账号的邮箱靠线索推断：登录信息里没有的账号，取它的会话记录里出现最多的邮箱。
-- 子代理的过程读取 Claude 的 `<会话>/subagents/agent-*.jsonl` 以及 Antigravity 中按父会话关联的子代理记录。写在 Claude 主记录内部的旧式子代理记录不显示。
+- 子代理的过程读取 Claude 的 `<会话>/subagents/agent-*.jsonl`、Codex 中按 `thread_spawn_edges` / `session_meta.source` 关联的子线程记录，以及 Antigravity 中按父会话关联的子代理（含 swarm）记录。写在 Claude 主记录内部的旧式子代理记录不显示。
 - 工具截图和发给你的图片读的是原文件或原记录：临时目录里的文件被清掉后，对应的图片就不再显示。
 - 只覆盖 Code 标签页的会话，不包括普通聊天和 Cowork。
 - 浏览器对同一个地址同时只开六条连接：实时更新只在看得见的标签页里连着，切到后台的页面回到前台时再补上。
@@ -153,13 +153,13 @@ python -m unittest discover -s tests
 | `gemini.py` | 将 Gemini（Antigravity）记录与 `conversations/*.db` 元数据整理为统一数据结构 |
 | `providers.py` | 多来源适配器注册表（统一维护各来源元数据、编辑工具集合与解析入口） |
 | `sources.py` | 发现会话记录、各处应用清单（含 multi-claude）、Codex 与 Gemini 数据及账号线索 |
-| `index.py` | 将各来源 `.jsonl` 增量解析入 SQLite，并按文件与消息索引对话和用量 |
-| `sessions.py` | 合并同一会话的多份记录，识别复刻与改写分支，整理条目、账号归属、用量与全文搜索 |
+| `index.py` | 将各来源 `.jsonl` 增量解析入 SQLite（FTS5 全文索引、额度快照、会话摘要缓存与增量空间回收） |
+| `sessions.py` | 合并同一会话的多份记录，识别复刻与改写分支，整理条目、三来源子代理、账号归属、用量与全文搜索 |
 | `pricing.py` | 模型价目表、按 API 价格估算费用与模型显示名归一化 |
-| `stats.py` | 计算统计页的时间序列、热力图、模型槽位、账号额度与汇总指标 |
+| `stats.py` | 计算统计页的时间序列、热力图、模型槽位、Claude / Codex 额度与汇总指标 |
 | `details.py` | 按偏移量从原记录或允许目录按需读取工具详情与图片 |
 | `markdown.py` | 面向消息正文的零依赖 Markdown → HTML 渲染器 |
-| `render.py` | 条目 → HTML / Markdown，按页面装配样式与前端脚本 |
-| `server.py` | 本地只读 HTTP 服务、首页渲染缓存与 SSE 实时更新事件流 |
+| `render.py` | 条目 → HTML / Markdown，支持轮次前缀增量缓存并按页面装配样式与前端脚本 |
+| `server.py` | 本地只读 HTTP 服务、gzip 压缩、静态资源 ETag、LRU 缓存与 SSE 实时更新事件流 |
 | `export.py` | 导出离线单文件 HTML / Markdown |
 | `static/` | 按页拆分的零构建前端资源（`theme.js`、`core.js`、`info.js`、`session.js`、`index.js`、`stats.js`、`app.css`、`icon.svg`） |

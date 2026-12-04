@@ -251,6 +251,84 @@ class CodexTest(StoreCase):
         cat.refresh(force=True)
         self.assertEqual(cat.content({s.id: s for s in cat.sessions}['codex_' + tid2])['title'], '流式改名')
 
+    def test_codex_subagents_settings_granular_approval_tools_and_quota(self):
+        parent_id = '01a20e11-b340-7650-a3fe-13191c824313'
+        child_id = '01a20e11-c999-7650-a3fe-13191c824399'
+        codex_dir = os.path.join(self.tmp.name, 'codex')
+        os.makedirs(codex_dir, exist_ok=True)
+        db = os.path.join(codex_dir, 'state_5.sqlite')
+        con = sqlite3.connect(db)
+        con.execute('CREATE TABLE threads(id TEXT, title TEXT, name TEXT, archived INT, approval_mode TEXT, '
+                    'source TEXT, agent_nickname TEXT, creator_account_id TEXT)')
+        con.execute('CREATE TABLE thread_spawn_edges(parent_thread_id TEXT, child_thread_id TEXT, status TEXT)')
+        granular = json.dumps({'granular': {'sandbox_approval': False, 'request_permissions': True}})
+        sub_src = json.dumps({'subagent': {'thread_spawn': {
+            'parent_thread_id': parent_id, 'depth': 1, 'agent_path': '/root/inference', 'agent_nickname': 'Hooke'}}})
+        con.execute('INSERT INTO threads VALUES(?,?,?,?,?,?,?,?)',
+                    (parent_id, '父线程', 'Codex 主任务', 0, granular, 'exec', None, 'acct-cx'))
+        con.execute('INSERT INTO threads VALUES(?,?,?,?,?,?,?,?)',
+                    (child_id, '子线程', '', 0, 'never', sub_src, 'Hooke', 'acct-cx'))
+        con.execute('INSERT INTO thread_spawn_edges VALUES(?,?,?)', (parent_id, child_id, 'open'))
+        con.commit()
+        con.close()
+
+        win_patch = '*** Begin Patch\n*** Update File: src\\win\\mod.py\n@@\n-a\n+b\n*** End Patch'
+        rl = {'primary': {'used_percent': 42.5, 'window_minutes': 10080, 'resets_at': 1800000000},
+              'secondary': {'used_percent': 15.0, 'window_minutes': 300, 'resets_at': 1799000000}}
+        tok_with_rl = dict(tokens(1050, 1000, 800, 50), rate_limits=rl)
+        self.rollout([
+            cx(0, 'session_meta', {'id': parent_id, 'cwd': 'C:\\work\\cxsub', 'originator': 'codex_exec', 'creator_account_id': 'acct-cx'}),
+            cx(1, 'response_item', {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '调度子代理'}]}),
+            cx(2, 'event_msg', {'type': 'thread_settings_applied', 'thread_settings': {
+                'model': 'gpt-6.2-astra', 'reasoning_effort': 'ultra', 'service_tier': 'priority', 'approval_policy': {'granular': {}}}}),
+            cx(3, 'response_item', {'type': 'custom_tool_call', 'name': 'exec', 'call_id': 'c_spawn',
+                                    'input': '// spawn worker\nawait spawn({ role: "worker" })'}),
+            cx(4, 'response_item', {'type': 'custom_tool_call_output', 'call_id': 'c_spawn', 'output': 'spawned ' + child_id}),
+            cx(5, 'response_item', {'type': 'function_call', 'name': 'wait', 'call_id': 'c_wait',
+                                    'arguments': json.dumps({'cell_id': 2, 'yield_time_ms': 10000})}),
+            cx(6, 'response_item', {'type': 'function_call', 'name': 'sleep', 'call_id': 'c_sleep',
+                                    'arguments': json.dumps({'duration_ms': 5000})}),
+            cx(7, 'response_item', {'type': 'function_call', 'name': 'send_message_to_user_async', 'call_id': 'c_msg',
+                                    'arguments': json.dumps({'message': '正在处理中'})}),
+            cx(8, 'response_item', {'type': 'function_call', 'name': 'request_user_input_async', 'call_id': 'c_ask',
+                                    'arguments': json.dumps({'questions': [{'question': '继续吗？'}]})}),
+            cx(9, 'response_item', {'type': 'custom_tool_call', 'name': 'apply_patch', 'call_id': 'c_pat', 'input': win_patch}),
+            cx(10, 'event_msg', tok_with_rl),
+        ], name=parent_id)
+        self.rollout([
+            cx(0, 'session_meta', {'id': child_id, 'cwd': 'C:\\work\\cxsub', 'source': json.loads(sub_src)}),
+            cx(1, 'turn_context', {'model': 'gpt-6.2-sol', 'effort': 'high'}),
+            cx(2, 'response_item', {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '子代理干活'}]}),
+            cx(3, 'response_item', {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '子代理完成'}]}),
+            cx(4, 'event_msg', tokens(600, 500, 300, 100)),
+        ], name=child_id)
+
+        cat = self.open()
+        self.assertEqual(len(cat.sessions), 1)
+        s = cat.sessions[0]
+        self.assertEqual((s.permission, s.model, s.effort), ('granular', 'gpt-6.2-astra', 'ultra'))
+        self.assertIs(cat.agent_owner(child_id), s)
+        c = cat.content(s)
+        # 父会话用量聚合子代理用量（主 1 次 + 子代理 1 次 = 2 次）
+        self.assertEqual(c['usage']['n'], 2)
+        self.assertEqual([p for p, _, _ in c['changed']], ['src\\win\\mod.py'])
+        tools = [t for it in c['items'] if it['kind'] == 'tools' for t in it['tools']]
+        self.assertEqual(tools[0]['agent'], child_id)
+        hints = {t['name']: t['hint'] for t in tools}
+        self.assertEqual(hints['wait'], 'cell 2 · 10s')
+        self.assertEqual(hints['sleep'], '5s')
+        self.assertEqual(hints['send_message_to_user_async'], '正在处理中')
+        self.assertEqual(hints['request_user_input_async'], '继续吗？')
+        info = cat.info(s)
+        self.assertEqual(info['subagents'], [{'id': child_id, 'name': 'Hooke'}])
+        page = render.session_page(s, c, render.ServerMode(cat.agents), info=info)
+        self.assertIn('href="/agent/%s"' % child_id, page)
+        # Codex rate_limits 额度出现在统计页（src='codex' 与 全部）
+        st = stats.compute(cat, src='codex')
+        self.assertEqual(len(st['quota']), 1)
+        self.assertEqual((st['quota'][0]['src'], st['quota'][0]['five_hour'], st['quota'][0]['seven_day']),
+                         ('codex', 15.0, 42.5))
+
 
 class GeminiTest(StoreCase):
     def gwrite(self, cid, steps, flavor='antigravity', mode='w'):
@@ -589,6 +667,66 @@ class GeminiTest(StoreCase):
         self.assertEqual(render.money(858.82), '$858.82')
         self.assertEqual(render.money(1162.45), '$1,162.45')
         self.assertEqual(render.money(12345.6), '$12,345.60')
+
+    def test_gemini_swarm_multi_workers_tools_ultra_and_trimming(self):
+        w1 = 'dddd1111-1111-4111-8111-111111111111'
+        w2 = 'dddd2222-2222-4222-8222-222222222222'
+        self.assertEqual(gemini.parse_model('gemini-4-neon-ultra'), ('gemini-4-neon', 'ultra'))
+        self.assertEqual(pricing.key('gemini-4-neon-ultra'), 'gemini-4-neon')
+        self.gwrite(GID, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE', 'created_at': ts(1),
+             'content': '', 'media': [{'mime_type': 'audio/mp4', 'uri': 'file:///tmp/a.m4a'}]},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'created_at': ts(2),
+             'model': 'gemini-4-neon-ultra', 'input_tokens': 100, 'cache_read_tokens': 0, 'output_tokens': 20,
+             'tool_calls': [
+                 {'name': 'swarm', 'args': {'action': 'add', 'name': 'worker', 'n': 2, 'brief': '并行处理'}},
+                 {'name': 'read_board', 'args': {'since': 12, 'status': 'unread'}},
+                 {'name': 'manage_task', 'args': {'Action': 'status', 'TaskId': 'conv/task-9'}},
+                 {'name': 'swarm_wait', 'args': {'since': 12, 'mentions_only': True}},
+                 {'name': 'post_message', 'args': {'text': '大家好'}},
+                 {'name': 'schedule', 'args': {'DurationSeconds': 60, 'Prompt': '检查状态'}},
+                 {'name': 'send_message', 'args': {'Recipient': w1, 'Message': '继续下一步'}},
+                 {'name': 'generate_image', 'args': {'ImageName': 'hero', 'Prompt': '一只猫'}},
+                 {'name': 'search_marketplace', 'args': {'queries': ['figma', 'design']}},
+             ]},
+            {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'created_at': ts(3),
+             'content': 'Spawned worker-1 (%s) and worker-2 (%s)' % (w1, w2)},
+            {'step_index': 3, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'status': 'DONE', 'created_at': ts(4),
+             'content': 'The following is a <SYSTEM_MESSAGE>\n' + ('超长系统通知' * 2000) + '\n</SYSTEM_MESSAGE>'},
+        ])
+        for wid in (w1, w2):
+            self.gwrite(wid, [
+                {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE', 'created_at': ts(3),
+                 'content': '<USER_REQUEST>\n子任务\n</USER_REQUEST>'},
+            ])
+        self.gdb('antigravity', [
+            (GID, '多代理协作', '', '', '', 'CASCADE_RUN_STATUS_RUNNING', '', '', '', 0, 0),
+            (w1, 'worker-1', '', '', '', 'CASCADE_RUN_STATUS_IDLE', '', 'worker-1', GID, 1, 0),
+            (w2, 'worker-2', '', '', '', 'CASCADE_RUN_STATUS_IDLE', '', 'worker-2', GID, 1, 0),
+        ])
+        cat = self.open()
+        self.assertEqual(len(cat.sessions), 1)
+        s = cat.sessions[0]
+        self.assertEqual((s.effort, s.status['status_category']), ('ultra', 'in_progress'))
+        c = cat.content(s)
+        self.assertEqual(c['items'][0]['text'], '（音频附件）')
+        tools = c['items'][1]['tools']
+        self.assertEqual(tools[0]['agents'], [w1, w2])
+        hints = {t['name']: t['hint'] for t in tools}
+        self.assertEqual(hints['read_board'], 'unread · since 12')
+        self.assertEqual(hints['manage_task'], 'status task-9')
+        self.assertEqual(hints['swarm_wait'], 'since 12 · mentions')
+        self.assertEqual(hints['post_message'], '大家好')
+        self.assertEqual(hints['schedule'], '60s · 检查状态')
+        self.assertEqual(hints['send_message'], w1[:8] + ': 继续下一步')
+        self.assertEqual(hints['generate_image'], 'hero: 一只猫')
+        self.assertEqual(hints['search_marketplace'], 'figma / design')
+        note = [it for it in c['items'] if it['kind'] == 'note'][0]
+        self.assertLessEqual(len(note['text']), gemini.MAX_NOTE + 20)
+        page = render.session_page(s, c, render.ServerMode(cat.agents), info=cat.info(s))
+        self.assertIn('href="/agent/%s"' % w1, page)
+        self.assertIn('href="/agent/%s"' % w2, page)
+        self.assertIn('子代理 2 →', page)
 
 
 class UsageTest(StoreCase):
