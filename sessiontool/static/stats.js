@@ -326,19 +326,36 @@
   }
 
   // ----- 额度与账号筛选 -----
-  function meter(label, v) {
+  function fmtPct(x) {
+    if (x == null) return '—';
+    return (Math.abs(x - Math.round(x)) < 0.05 ? String(Math.round(x)) : x.toFixed(1)) + '%';
+  }
+  function meter(label, v, stale, resetMs) {
     var m = el('div', 'meter'), track = el('span', 'track'), fill = el('i');
     var x = typeof v === 'number' ? v : null;
     fill.style.width = Math.max(0, Math.min(100, x || 0)) + '%';
-    if (x >= 95) m.classList.add('crit'); else if (x >= 80) m.classList.add('warn');
+    var stateText = '';
+    if (stale) {
+      m.classList.add('stale');
+      stateText = '历史';
+    } else if (x >= 95) {
+      m.classList.add('crit');
+      stateText = '将满';
+    } else if (x >= 80) {
+      m.classList.add('warn');
+      stateText = '偏高';
+    }
+    if (resetMs) m.title = '窗口重置于 ' + ST.stamp(resetMs);
+    else if (stale) m.title = '该账号最近 7 天无新采样，显示的是上次活跃时记录的额度';
     track.appendChild(fill);
     m.appendChild(el('span', 'ml', label));
     m.appendChild(track);
-    m.appendChild(el('b', null, x == null ? '—' : x + '%' + (x >= 95 ? ' · 将满' : x >= 80 ? ' · 偏高' : '')));
+    m.appendChild(el('b', 'mv', fmtPct(x)));
+    m.appendChild(el('span', 'ms', stateText));
     return m;
   }
   function spark(points) {
-    var W = 160, H = 34;
+    var W = 148, H = 34;
     var s = svg('svg', { 'class': 'spark', width: W, height: H, viewBox: '0 0 ' + W + ' ' + H, 'aria-hidden': 'true' });
     if (points.length < 2) return s;
     var t0 = points[0][0], t1 = points[points.length - 1][0] || t0 + 1;
@@ -610,18 +627,42 @@
       if (d.quota.length) {
         var qs = el('div', 'quota');
         d.quota.forEach(function (q) {
-          var b = el('div', 'qcard'), h = el('div', 'qh'), left = el('span', 'qh-who');
-          left.appendChild(ST.acctChip({ key: q.org, name: q.account, email: q.email }));
+          var b = el('div', 'qcard' + (q.stale ? ' stale' : '')), h = el('div', 'qh'), left = el('span', 'qh-who');
+          left.appendChild(ST.acctChip({ key: q.account_key || q.org, name: q.account, email: q.email }));
           var qmeta = q.src && ST.SRC[q.src];
           if (src === 'all' && multi && qmeta) left.appendChild(el('span', 'badge ' + qmeta.badge, qmeta.name));
           h.appendChild(left);
           h.appendChild(el('small', null, '记于 ' + ST.ago(q.t)));
           b.appendChild(h);
-          if (q.five_hour != null || q.seven_day == null) b.appendChild(meter('5 小时', q.five_hour));
-          if (q.seven_day != null || q.five_hour == null) b.appendChild(meter('7 天', q.seven_day));
+          var bars = el('div', 'qbars');
+          var wins = q.windows && q.windows.length ? q.windows : (function () {
+            var arr = [];
+            if (q.five_hour != null) arr.push({ id: '5h', label: '5 小时', used: q.five_hour, reset: null });
+            if (q.seven_day != null) arr.push({ id: '7d', label: '7 天', used: q.seven_day, reset: null });
+            return arr;
+          })();
+          wins.forEach(function (w) { bars.appendChild(meter(w.label, w.used, q.stale, w.reset)); });
+          if (wins.length === 1) {
+            var infoBits = [];
+            if (q.plan) infoBits.push(q.plan);
+            if (wins[0].reset) infoBits.push('重置于 ' + ST.stamp(wins[0].reset).slice(5));
+            else infoBits.push('仅按 ' + wins[0].label + '窗口计额');
+            if (q.credits != null) infoBits.push('余额 ' + ST.money(q.credits));
+            var mr = el('div', 'qmeta');
+            mr.appendChild(el('span', 'ml', q.plan ? '套餐' : '说明'));
+            mr.appendChild(el('span', 'qm-val', infoBits.join(' · ')));
+            bars.appendChild(mr);
+          }
+          b.appendChild(bars);
           var sp = el('div', 'qs');
-          sp.appendChild(spark(q.trend));
-          sp.appendChild(el('small', null, q.seven_day != null ? '最近 7 天里 7 天窗口的变化' : '最近 7 天里额度窗口的变化'));
+          if (q.trend && q.trend.length >= 2) {
+            sp.appendChild(spark(q.trend));
+            var cap = q.trend_mode === 'last_active' ? '历史 7 天走势'
+              : (q.seven_day != null ? '近 7 天窗口走势' : '近 7 天额度走势');
+            sp.appendChild(el('small', null, cap));
+          } else {
+            sp.appendChild(el('small', 'qs-empty', '最近 7 天暂无足够采样点'));
+          }
           b.appendChild(sp);
           qs.appendChild(b);
         });
@@ -633,7 +674,8 @@
     frag.appendChild(two);
     c = card('推理强度', '', null, two);
     c.body.appendChild(ST.grid(['推理强度', '回复', '输出', '其中思考', '费用'], d.efforts.map(function (e) {
-      return [e.effort || '（未记录）', ST.compact(e.n), ST.compact(e.output), ST.compact(e.thinking), ST.cost(e)];
+      var lbl = e.effort || (function () { var sp = el('span', null, '（未记录）'); sp.title = '模型未单独记录推理强度（如 Flash 默认档或早期记录）'; return sp; })();
+      return [lbl, ST.compact(e.n), ST.compact(e.output), ST.compact(e.thinking), ST.cost(e)];
     }), { share: d.efforts.map(function (e) { return t.cost ? e.cost / t.cost : 0; }) }));
     c = card('项目', '前 20 个', null, two);
     c.body.appendChild(ST.grid(['项目', '会话', '回复', 'Tokens', '费用'], d.projects.map(function (p) {

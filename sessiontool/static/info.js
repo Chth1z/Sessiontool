@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   var ST = window.ST;
-  var $ = ST.$, el = ST.el, ibtn = ST.ibtn;
+  var $ = ST.$, $$ = ST.$$, el = ST.el, ibtn = ST.ibtn;
 
   var PERMISSION = {
     'default': '每次询问', normal: '每次询问', acceptEdits: '自动接受编辑', plan: '计划模式', auto: '自动判断',
@@ -40,7 +40,8 @@
     if (u.efforts.length) {
       s = ST.section(b, '按推理强度');
       s.appendChild(ST.grid(['推理强度', '回复', '输出', '费用'], u.efforts.map(function (e) {
-        return [e.effort || '（未记录）', e.n, ST.compact(e.output), ST.cost(e)];
+        var lbl = e.effort || (function () { var sp = el('span', null, '（未记录）'); sp.title = '模型未单独记录推理强度（如 Flash 默认档或早期记录）'; return sp; })();
+        return [lbl, e.n, ST.compact(e.output), ST.cost(e)];
       }), { share: u.efforts.map(function (e) { return u.cost ? e.cost / u.cost : 0; }) }));
     }
   }
@@ -147,7 +148,7 @@
         a.href = '/s/' + r[1].page;
         a.appendChild(el('small', null, r[0]));
         a.appendChild(el('span', null, r[1].title));
-        if (ST.live) s.appendChild(a); else s.appendChild(el('div', 'rel', r[0] + '：' + r[1].title));
+        if (ST.served) s.appendChild(a); else s.appendChild(el('div', 'rel', r[0] + '：' + r[1].title));
       });
     }
     if (d.subagents && d.subagents.length) {
@@ -159,9 +160,10 @@
         if (ag.state === 'running') meta.push('运行中');
         else if (ag.state === 'killed' || ag.state === 'finished') meta.push('已结束');
         var label = meta.length ? ag.name + ' · ' + meta.join(' · ') : ag.name;
-        if (ST.live) {
+        if (ST.served) {
           var a = el('a', 'rel');
           a.href = '/agent/' + encodeURIComponent(ag.id) + agFrom;
+          a.dataset.agent = ag.id;
           a.appendChild(el('small', null, ag.id.slice(0, 8)));
           a.appendChild(el('span', null, label));
           s.appendChild(a);
@@ -281,5 +283,185 @@
     }
   });
 
+  /* ================= 会话内嵌子代理阅读抽屉与筛选 ================= */
+
+  var agentStack = [], agentCtrl = null, agentView = 'full';
+  function paintAgentDrawer(b, j, aid) {
+    if (!b.isConnected) return;
+    b.textContent = '';
+    var panel = b.closest('.drawer');
+    var h2 = panel && $('header h2', panel);
+    if (h2) h2.textContent = j.title || ('子代理：' + aid.slice(0, 8));
+    if (agentStack.length) agentStack[agentStack.length - 1].title = (j.title || '').replace(/^子代理：/, '') || aid.slice(0, 8);
+    if (agentStack.length > 1) {
+      var crumb = el('div', 'ag-crumb');
+      var backBtn = el('button', 'ag-back', '← 返回上级');
+      backBtn.type = 'button';
+      backBtn.onclick = function () {
+        if (agentStack.length > 1) {
+          agentStack.pop();
+          loadAgentInto(b, agentStack[agentStack.length - 1].id, false);
+        }
+      };
+      crumb.appendChild(backBtn);
+      var trail = el('div', 'ag-trail');
+      agentStack.forEach(function (item, idx) {
+        if (idx > 0) trail.appendChild(el('span', 'sep', '›'));
+        if (idx === agentStack.length - 1) {
+          trail.appendChild(el('b', null, item.title));
+        } else {
+          var bt = el('button', 'ag-step', item.title);
+          bt.type = 'button';
+          bt.onclick = function () {
+            agentStack = agentStack.slice(0, idx + 1);
+            loadAgentInto(b, item.id, false);
+          };
+          trail.appendChild(bt);
+        }
+      });
+      crumb.appendChild(trail);
+      b.appendChild(crumb);
+    }
+
+    var p = ST.SRC[j.src] || ST.SRC.claude;
+    var head = el('div', 'ag-head');
+    var tags = el('div', 'dtags');
+    tags.appendChild(el('span', 'badge ' + p.badge, p.name));
+    tags.appendChild(el('span', 'badge', '子代理'));
+    if (j.role) tags.appendChild(el('span', 'badge', j.role));
+    if (j.state === 'running') tags.appendChild(el('span', 'badge', '运行中'));
+    else if (j.state === 'killed' || j.state === 'finished') tags.appendChild(el('span', 'badge', '已结束'));
+    if (j.model_name || j.model) tags.appendChild(el('span', 'badge', (j.model_name || j.model) + (j.effort ? ' · ' + j.effort : '')));
+    if (j.cost_text) {
+      var sp = el('span', 'spent', j.cost_text);
+      sp.title = j.usage_tip || '';
+      tags.appendChild(sp);
+    }
+    head.appendChild(tags);
+
+    var bar = el('div', 'ag-bar');
+    var c = j.counts || {};
+    var statsTxt = [
+      (j.first || j.last) ? (ST.stamp(j.first).slice(5) + ' → ' + ST.stamp(j.last).slice(5)) : '',
+      (c.prompts || 0) + ' 问 · ' + (c.replies || 0) + ' 答 · ' + (c.tools || 0) + ' 次工具调用'
+    ].filter(Boolean).join(' · ');
+    bar.appendChild(el('span', 'ag-meta', statsTxt));
+    var acts = el('div', 'ag-acts');
+    var seg = el('div', 'seg sm');
+    var flow = el('div', 'ag-flow');
+    function setAgView(v) {
+      agentView = v;
+      flow.classList.toggle('chat', v === 'chat');
+      flow.classList.toggle('result', v === 'result');
+      $$('button', seg).forEach(function (x) { x.classList.toggle('on', x.dataset.v === v); });
+    }
+    [['full', '完整'], ['chat', '对话'], ['result', '结果']].forEach(function (o) {
+      var btn = el('button', o[0] === agentView ? 'on' : null, o[1]);
+      btn.type = 'button';
+      btn.dataset.v = o[0];
+      btn.onclick = function () { setAgView(o[0]); };
+      seg.appendChild(btn);
+    });
+    acts.appendChild(seg);
+    var refBtn = ibtn('refresh', '立刻重读磁盘', 'sm');
+    refBtn.onclick = function () { loadAgentInto(b, aid, true); };
+    acts.appendChild(refBtn);
+    var ext = el('a', 'ib sm');
+    ext.href = j.url;
+    ext.title = '在独立页面打开子代理';
+    ext.setAttribute('aria-label', '在独立页面打开子代理');
+    ext.appendChild(ST.icon('open'));
+    acts.appendChild(ext);
+    bar.appendChild(acts);
+    head.appendChild(bar);
+    b.appendChild(head);
+
+    if (j.changed_html) {
+      var chWrap = el('div', 'ag-extra');
+      chWrap.innerHTML = j.changed_html;
+      b.appendChild(chWrap);
+    }
+    if (j.subagents && j.subagents.length) {
+      var subBox = el('details', 'files subagents ag-subs');
+      var sm = el('summary', null, '下级子代理（' + j.subagents.length + '）');
+      subBox.appendChild(sm);
+      var ul = el('ul');
+      j.subagents.forEach(function (ag) {
+        var li = el('li'), a = el('a');
+        a.href = '/agent/' + encodeURIComponent(ag.id) + '?from=' + encodeURIComponent(aid);
+        a.dataset.agent = ag.id;
+        a.appendChild(el('b', null, ag.name));
+        var m = [];
+        if (ag.model) m.push(ag.model);
+        if (ag.state === 'running') m.push('运行中');
+        else if (ag.state === 'killed' || ag.state === 'finished') m.push('已结束');
+        if (m.length) a.appendChild(el('small', null, m.join(' · ')));
+        li.appendChild(a);
+        ul.appendChild(li);
+      });
+      subBox.appendChild(ul);
+      b.appendChild(subBox);
+    }
+
+    flow.innerHTML = j.html || '<p class="empty">暂无对话记录。</p>';
+    setAgView(agentView);
+    b.appendChild(flow);
+    b.scrollTop = 0;
+  }
+
+  function loadAgentInto(b, aid, fresh) {
+    if (agentCtrl) { agentCtrl.abort(); agentCtrl = null; }
+    b.textContent = '';
+    b.appendChild(el('div', 'shimmer'));
+    var opt = {};
+    if (window.AbortController) { agentCtrl = new AbortController(); opt.signal = agentCtrl.signal; }
+    fetch('/api/agent?id=' + encodeURIComponent(aid) + (fresh ? '&fresh=1' : ''), opt).then(function (r) {
+      if (!r.ok) throw new Error(r.status);
+      return r.json();
+    }).then(function (j) {
+      paintAgentDrawer(b, j, aid);
+    }).catch(function (err) {
+      if (err && err.name === 'AbortError') return;
+      if (b.isConnected) b.textContent = '读取子代理失败：本地服务没有响应。';
+    });
+  }
+
+  function openAgent(aid, push) {
+    var existing = $('.drawer.agent-drawer .dbody');
+    var b;
+    if (push && existing && existing.isConnected) {
+      b = existing;
+      agentStack.push({ id: aid, title: aid.slice(0, 8) });
+    } else {
+      agentStack = [{ id: aid, title: aid.slice(0, 8) }];
+      b = ST.openLayer('drawer wide agent-drawer', '子代理');
+    }
+    loadAgentInto(b, aid, false);
+  }
+
+  document.addEventListener('click', function (e) {
+    if (!ST.served || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    var a = e.target.closest && e.target.closest('a[data-agent]');
+    if (!a) return;
+    var aid = a.dataset.agent;
+    if (!aid) return;
+    e.preventDefault();
+    openAgent(aid, !!a.closest('.agent-drawer'));
+  });
+
+  document.addEventListener('input', function (e) {
+    var inp = e.target;
+    if (!inp || !inp.classList || !inp.classList.contains('sub-filter')) return;
+    var box = inp.closest('details.subagents');
+    if (!box) return;
+    var words = ST.terms(inp.value);
+    $$('ul > li', box).forEach(function (li) {
+      var q = li.dataset.q || '';
+      var ok = !words.length || words.every(function (w) { return q.indexOf(w) >= 0; });
+      li.hidden = !ok;
+    });
+  });
+
   ST.openInfo = openInfo;
+  ST.openAgent = openAgent;
 })();

@@ -240,7 +240,11 @@ def assemble(recs, links, own_ids, forked, has_branches=True, resolve_agent=None
             elif d.get('compact'):
                 target.append({'kind': 'summary', 'ts': ts, 'u': u, 'text': body})
             elif d.get('origin') in ('task-notification', 'peer') or body.startswith(NOTE_PREFIX):
-                target.append({'kind': 'note', 'ts': ts, 'text': body})
+                note_ags = norm_agents(d.get('agents') or ())
+                item = {'kind': 'note', 'ts': ts, 'text': body}
+                if note_ags:
+                    item['agents'] = note_ags
+                target.append(item)
             elif body.startswith(AUTO_CONTINUE):
                 target.append({'kind': 'auto', 'ts': ts})
             else:
@@ -627,7 +631,18 @@ class Catalog:
                 agents_of[anc].append(f)
                 m = gemini_meta.get(cid) or {}
                 fctx = gemini_ctxs.get(cid) or {}
-                lbl = (m.get('agent_name') or fctx.get('subagent_type') or m.get('title') or '').strip()
+                raw_an = (m.get('agent_name') or fctx.get('subagent_type') or '').strip()
+                raw_tt = (m.get('title') or '').strip()
+                raw_pv = re.sub(r'\s+', ' ', str(m.get('preview') or '')).strip()[:40]
+                if raw_an == 'self':
+                    if raw_tt and raw_tt.lower() != 'self' and not raw_tt.lower().startswith('subagent '):
+                        lbl = raw_tt
+                    elif raw_pv:
+                        lbl = raw_pv
+                    else:
+                        lbl = raw_an
+                else:
+                    lbl = raw_an or raw_tt or raw_pv
                 if lbl:
                     self.agent_labels[cid] = lbl
                 is_cli = (m.get('source') == 'CORTEX_TRAJECTORY_SOURCE_CLI'
@@ -947,11 +962,15 @@ class Catalog:
 
     def _subagent_row(self, aid):
         am = self.agent_meta.get(aid) or {}
-        row = {'id': aid, 'name': self.agent_labels.get(aid) or aid[:8]}
+        name = self.agent_labels.get(aid) or aid[:8]
+        row = {'id': aid, 'name': name}
         if am.get('model'):
             row['model'] = pricing.model_name(am['model']) or am['model']
         if am.get('state'):
             row['state'] = am['state']
+        role = am.get('role') or ''
+        if role and role != name:
+            row['role'] = role
         return row
 
     def content(self, s):

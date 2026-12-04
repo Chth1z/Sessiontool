@@ -3,7 +3,8 @@
   'use strict';
 
   var body = document.body, root = document.documentElement;
-  var live = !!body.dataset.state;          // 有本地服务可以问（导出的独立文件没有）
+  var live = !!body.dataset.state;          // 支持 SSE 实时更新（主会话页 / 列表页 / 统计页）
+  var served = live || !!body.dataset.served; // 由本地服务提供（含子代理独立页；导出的离线文件为 false）
   var SVG = 'http://www.w3.org/2000/svg';
   var WEEK = '一二三四五六日';
   var SRC = {
@@ -317,7 +318,7 @@
     $('.box-n', box).textContent = (boxAt + 1) + ' / ' + boxList.length;
   }
   function openBox(img) {
-    boxList = $$('main img.pic').filter(function (i) { return i.isConnected; });
+    boxList = $$('main img.pic, .drawer img.pic').filter(function (i) { return i.isConnected; });
     if (boxList.indexOf(img) < 0) boxList = [img];
     box = el('div', 'box');
     box.setAttribute('role', 'dialog');
@@ -371,7 +372,7 @@
     body.appendChild(panel);
     layer = { nodes: [scrim, panel], focus: document.activeElement };
     requestAnimationFrame(function () { scrim.classList.add('in'); panel.classList.add('in'); });
-    x.focus();
+    x.focus({ preventScroll: true });
     return content;
   }
 
@@ -653,7 +654,7 @@
   }, true);
 
   var ST = window.ST = {
-    body: body, root: root, mainEl: mainEl, live: live, SVG: SVG, WEEK: WEEK, SRC: SRC,
+    body: body, root: root, mainEl: mainEl, live: live, served: served, SVG: SVG, WEEK: WEEK, SRC: SRC,
     $: $, $$: $$, mainScroller: mainScroller, scrollYOf: scrollYOf, viewHOf: viewHOf, scrollHOf: scrollHOf,
     scrollToY: scrollToY, scrollByY: scrollByY, onMainScroll: onMainScroll, reducedMotion: reducedMotion,
     el: el, svg: svg, icon: icon, ibtn: ibtn, debounce: debounce, store: store, tab: tab, typing: typing, terms: terms,

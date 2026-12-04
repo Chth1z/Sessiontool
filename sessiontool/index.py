@@ -15,7 +15,7 @@ from . import claude, providers
 from .claude import EMAIL, LOCAL_IMAGE, is_agent_file, parse_record, prompt_blocks, usage as claude_usage
 from .util import HINT_KEYS, flatten_result, is_base64_image, tool_hint
 
-SCHEMA = 13
+SCHEMA = 14
 
 DDL = """
 CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT UNIQUE, src TEXT, cli TEXT, size INT, mtime INT, off INT, guard TEXT,
@@ -31,7 +31,7 @@ CREATE TABLE usage(file INT, off INT, mid TEXT, ts TEXT, sid TEXT, model TEXT, e
                    inp INT, out INT, cr INT, cw5 INT, cw1h INT, web INT, think INT);
 CREATE INDEX usage_file ON usage(file);
 CREATE INDEX usage_mid ON usage(mid);
-CREATE TABLE quota(file INT, ts TEXT, src TEXT, acct TEXT, fh REAL, sd REAL);
+CREATE TABLE quota(file INT, ts TEXT, src TEXT, acct TEXT, fh REAL, sd REAL, extra TEXT);
 CREATE INDEX quota_file ON quota(file);
 CREATE TABLE sess_cache(id TEXT PRIMARY KEY, isig TEXT, sig TEXT, psig TEXT, data TEXT);
 CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
@@ -205,7 +205,7 @@ class Index:
                 con.executemany('INSERT INTO usage(file,off,%s) VALUES(?,?%s)' % (','.join(USAGE_COLS), ',?' * len(USAGE_COLS)), uses)
                 del uses[:]
             if quotas:
-                con.executemany('INSERT INTO quota(file,ts,src,acct,fh,sd) VALUES(?,?,?,?,?,?)', quotas)
+                con.executemany('INSERT INTO quota(file,ts,src,acct,fh,sd,extra) VALUES(?,?,?,?,?,?,?)', quotas)
                 del quotas[:]
 
         def add_row(uuid, parent, ts, sid, kind, data, text, tool):
@@ -236,7 +236,8 @@ class Index:
                 used(use, sid)
             q = ctx.pop('_quota', None)
             if q:
-                quotas.append((fid, q['ts'] or last_ts, src, q.get('acct') or '', q.get('fh'), q.get('sd')))
+                ex = json.dumps(q['extra'], ensure_ascii=False, separators=(',', ':')) if q.get('extra') else None
+                quotas.append((fid, q['ts'] or last_ts, src, q.get('acct') or '', q.get('fh'), q.get('sd'), ex))
 
         parse_line = getattr(prov.module, 'parse_line', None)
         ts_key = getattr(prov.module, 'TS_KEY', 'timestamp')
@@ -321,8 +322,8 @@ class Index:
     def quotas(self, src=None):
         """各记录里提取到的额度窗口快照（如 Codex 的 rate_limits）。"""
         if src:
-            return self.con().execute('SELECT file, ts, src, acct, fh, sd FROM quota WHERE src=? ORDER BY ts', (src,)).fetchall()
-        return self.con().execute('SELECT file, ts, src, acct, fh, sd FROM quota ORDER BY ts').fetchall()
+            return self.con().execute('SELECT file, ts, src, acct, fh, sd, extra FROM quota WHERE src=? ORDER BY ts', (src,)).fetchall()
+        return self.con().execute('SELECT file, ts, src, acct, fh, sd, extra FROM quota ORDER BY ts').fetchall()
 
     def load_sess_cache(self):
         """批量读取持久化的会话汇总缓存：{session_id: (isig, sig, psig, data_json)}。"""

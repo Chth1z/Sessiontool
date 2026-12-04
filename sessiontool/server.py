@@ -298,6 +298,16 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith('/sent/'):
             got = load_sent_image(app.index, path[6:])
             return self.reply(got[0], got[1], cache='private, max-age=3600') if got else self.not_found()
+        if path == '/api/agent':
+            app.refresh(force=fresh)
+            agent_id = arg('id')
+            c = app.catalog.agent_content(agent_id)
+            if not c:
+                return self.not_found()
+            pseudo = app.catalog.agent_session(agent_id)
+            info = app.catalog.agent_info(agent_id)
+            mode = render.ServerMode(app.catalog.agents, app.catalog.agent_labels, from_agent=agent_id)
+            return self.reply_json(render.agent_fragment(pseudo, c, mode, info))
         if path.startswith('/agent/'):
             app.refresh(force=fresh)
             agent_id = path[7:]

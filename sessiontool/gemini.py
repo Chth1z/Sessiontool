@@ -221,14 +221,48 @@ def conv_db_path(transcript_path):
     return ''
 
 
-def _decode_gen_parent(buf):
-    """从 gen_metadata.data 的 inner.20 键值表提取 (parent_cascade_id, subagent_type)，作为 summaries.db 缺失时的回退。"""
+def decode_summary_parent(buf, self_cid=''):
+    """从 conversation_summaries.raw_summary 的字段 17 提取 (parent_id, root_id, agent_name)。
+    Antigravity 的 run_workflow 子代理在主表不填 parent_conversation_id / nesting_depth，但在 17.6 记着 root_conversation_id。"""
+    if not isinstance(buf, (bytes, bytearray)) or not buf:
+        return '', '', ''
+    self_low = (self_cid or '').lower()
+    parent_id = root_id = agent_name = ''
+    for fn, wt, val in _pb_fields(buf):
+        if fn != 17 or wt != 2:
+            continue
+        for sfn, swt, sval in _pb_fields(val):
+            if swt != 2:
+                continue
+            if sfn == 5 and len(sval) == 36:
+                s = sval.decode('ascii', 'ignore')
+                if UUID_RE.fullmatch(s) and s.lower() != self_low:
+                    parent_id = s
+            elif sfn == 6 and len(sval) == 36:
+                s = sval.decode('ascii', 'ignore')
+                if UUID_RE.fullmatch(s):
+                    root_id = s
+            elif sfn == 4 and not agent_name:
+                for afn, awt, aval in _pb_fields(sval):
+                    if afn == 1 and awt == 2 and len(aval) <= 64:
+                        nm = aval.decode('utf-8', 'ignore').strip()
+                        if nm:
+                            agent_name = nm
+                            break
+    if not parent_id and root_id and root_id.lower() != self_low:
+        parent_id = root_id
+    return parent_id, root_id, agent_name
+
+
+def _decode_gen_parent(buf, self_cid=''):
+    """从 gen_metadata.data 的 inner.20 键值表提取 (parent_id, subagent_type)，兼容 parent_cascade_id 与 root_cascade_id。"""
     if not isinstance(buf, (bytes, bytearray)) or not buf:
         return '', ''
     inner = next((val for fn, wt, val in _pb_fields(buf) if fn == 1 and wt == 2), None)
     if not inner:
         return '', ''
-    parent = sub_type = ''
+    self_low = (self_cid or '').lower()
+    parent = root_cid = sub_type = ''
     for fn, wt, val in _pb_fields(inner):
         if fn == 20 and wt == 2:
             k = v = ''
@@ -238,10 +272,14 @@ def _decode_gen_parent(buf):
                         k = sval.decode('utf-8', 'ignore')
                     elif sfn == 2:
                         v = sval.decode('utf-8', 'ignore')
-            if k == 'parent_cascade_id' and v:
+            if k == 'parent_cascade_id' and v and v.lower() != self_low:
                 parent = v
+            elif k == 'root_cascade_id' and v:
+                root_cid = v
             elif k == 'subagent_type' and v:
                 sub_type = v
+    if not parent and root_cid and root_cid.lower() != self_low:
+        parent = root_cid
     return parent, sub_type
 
 
@@ -250,6 +288,7 @@ def conv_gen_meta(transcript_path):
     db = conv_db_path(transcript_path)
     if not db or not os.path.isfile(db):
         return {}
+    self_cid = conv_id(transcript_path)
     out = {}
     parent = sub_type = ''
     try:
@@ -259,7 +298,7 @@ def conv_gen_meta(transcript_path):
                 if rec:
                     out[rec[0]] = rec[1:]
                 if not parent or not sub_type:
-                    p, st = _decode_gen_parent(data)
+                    p, st = _decode_gen_parent(data, self_cid)
                     parent = parent or p
                     sub_type = sub_type or st
     except sqlite3.Error:
@@ -549,7 +588,12 @@ def parse_line(d, ctx, gen_meta=None):
         body = (m.group(1) if m else raw).strip()
         if not body:
             return [], None
-        return [('user', {'b': [['text', _trim_note(body)]], 'origin': 'task-notification'}, '', '')], None
+        self_sid = (ctx.get('sid') or '').lower()
+        uuids = [u for u in dict.fromkeys(x.lower() for x in UUID_RE.findall(body)) if u != self_sid][:16]
+        rec = {'b': [['text', _trim_note(body)]], 'origin': 'task-notification'}
+        if uuids:
+            rec['agents'] = uuids
+        return [('user', rec, '', '')], None
 
     if t == 'CHECKPOINT':
         recs = [('compact', {'trigger': 'auto', 'pre': None, 'post': None}, '', '')]

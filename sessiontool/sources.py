@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 
+from . import gemini as gemini_mod
 from .util import readonly_sqlite
 
 # 清单里只留用得到的字段：完整的记录带着几十 KB 的提示词快照，缓存起来没有意义
@@ -547,7 +548,7 @@ class Sources:
         dbs = [db for db in dbs if os.path.isfile(db)]
         watch = [p for db in dbs for p in (db, db + '-wal')]
         cols = ('conversation_id', 'title', 'preview', 'workspace_uris', 'project_id', 'status', 'source',
-                'agent_name', 'parent_conversation_id', 'nesting_depth', 'killed', 'last_modified_time', 'group_id')
+                'agent_name', 'parent_conversation_id', 'nesting_depth', 'killed', 'last_modified_time', 'group_id', 'raw_summary')
 
         def build():
             out = {}
@@ -563,8 +564,17 @@ class Sources:
                                 cid = r.get('conversation_id')
                                 if not cid:
                                     continue
+                                rs = r.pop('raw_summary', None)
                                 cur = out.setdefault(cid, {})
                                 cur.update({k: v for k, v in r.items() if v is not None and (v != '' or k not in cur)})
+                                if isinstance(rs, (bytes, bytearray)):
+                                    p_id, r_id, a_name = gemini_mod.decode_summary_parent(rs, cid)
+                                    if p_id and not cur.get('parent_conversation_id'):
+                                        cur['parent_conversation_id'] = p_id
+                                    if r_id and r_id.lower() != cid.lower():
+                                        cur.setdefault('root_conversation_id', r_id)
+                                    if a_name and not cur.get('agent_name'):
+                                        cur['agent_name'] = a_name
                         try:
                             for cid, pid in con.execute('SELECT conversation_id, parent_id FROM conversation_parents'):
                                 if cid and pid:

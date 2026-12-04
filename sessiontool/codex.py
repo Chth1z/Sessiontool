@@ -239,29 +239,51 @@ def token_usage(p, ctx):
 
 
 def rate_limit(p, ctx, ts):
-    """从 token_count.rate_limits 提取 5 小时 / 7 天窗口用量快照，同一文件每 5 分钟最多记一条。"""
+    """从 token_count.rate_limits 提取 5 小时 / 7 天窗口用量、套餐、重置时间与额度快照，同一文件每 5 分钟最多记一条。"""
     rl = p.get('rate_limits')
     if not isinstance(rl, dict) or not ts:
         return None
-    fh = sd = None
+    fh = sd = fh_reset = sd_reset = None
     for slot in (rl.get('primary'), rl.get('secondary')):
         if not isinstance(slot, dict) or not isinstance(slot.get('used_percent'), (int, float)):
             continue
         mins = slot.get('window_minutes')
+        if not isinstance(mins, (int, float)) or mins <= 0:
+            continue
         val = round(float(slot['used_percent']), 1)
-        if isinstance(mins, (int, float)) and mins <= 360:
-            fh = val
+        rst = slot.get('resets_at')
+        rst_ms = int(rst * 1000) if isinstance(rst, (int, float)) and rst > 0 else None
+        if mins <= 360:
+            fh, fh_reset = val, rst_ms
         else:
-            sd = val
+            sd, sd_reset = val, rst_ms
     if fh is None and sd is None:
         return None
+    extra = {}
+    if isinstance(rl.get('plan_type'), str) and rl['plan_type'].strip():
+        extra['plan'] = rl['plan_type'].strip()
+    if fh_reset:
+        extra['fh_reset'] = fh_reset
+    if sd_reset:
+        extra['sd_reset'] = sd_reset
+    cr = rl.get('credits')
+    if isinstance(cr, dict):
+        if cr.get('unlimited'):
+            extra['credits_unlimited'] = True
+        elif cr.get('has_credits') and cr.get('balance') is not None:
+            try:
+                bal = float(cr['balance'])
+                if bal > 0:
+                    extra['credits'] = round(bal, 2)
+            except (TypeError, ValueError):
+                pass
     # 按 5 分钟时间桶节流（ISO 前 16 位精确到分钟，按 5 分钟步进）
     bucket = ts[:15] + str(int(ts[15]) // 5) if len(ts) >= 16 and ts[15].isdigit() else ts[:16]
-    cur_q = [bucket, fh, sd]
+    cur_q = [bucket, fh, sd, extra.get('plan'), extra.get('credits')]
     if ctx.get('_q_b') == cur_q:
         return None
     ctx['_q_b'] = cur_q
-    return {'ts': ts, 'acct': ctx.get('acct') or '', 'fh': fh, 'sd': sd}
+    return {'ts': ts, 'acct': ctx.get('acct') or '', 'fh': fh, 'sd': sd, 'extra': extra or None}
 
 
 def parse_line(d, ctx, extra=None):

@@ -300,9 +300,14 @@ class CodexTest(StoreCase):
                                     'arguments': json.dumps({'target': '/root/inference', 'message': '汇报进度'})}),
             cx(9, 'response_item', {'type': 'custom_tool_call', 'name': 'apply_patch', 'call_id': 'c_pat', 'input': win_patch}),
             cx(10, 'event_msg', tok_with_rl),
-            # 超过 1 小时后的新快照只有 7 天窗口，不应把旧的 5 小时窗口硬带过来
+            # 超过 1 小时后的新快照只有 7 天窗口，不应把旧的 5 小时窗口硬带过来；window_minutes=0 也不应误判为 5 小时窗口
             {'timestamp': '2026-01-02T00:00:00.000Z', 'type': 'event_msg', 'payload': dict(
-                tokens(1200, 100, 50, 20), rate_limits={'primary': {'used_percent': 55.0, 'window_minutes': 10080}})},
+                tokens(1200, 100, 50, 20), rate_limits={
+                    'primary': {'used_percent': 55.0, 'window_minutes': 10080, 'resets_at': 1800000000},
+                    'secondary': {'used_percent': 0.0, 'window_minutes': 0},
+                    'plan_type': 'prolite',
+                    'credits': {'has_credits': True, 'unlimited': False, 'balance': '25.50'},
+                })},
         ], name=parent_id)
         self.rollout([
             cx(0, 'session_meta', {'id': child_id, 'cwd': 'C:\\work\\cxsub', 'source': json.loads(sub_src)}),
@@ -343,11 +348,15 @@ class CodexTest(StoreCase):
         ag_info = cat.agent_info(child_id)
         self.assertEqual((ag_info['model'], ag_info['effort'], ag_info['agent_path'], ag_info['usage']['n']),
                          ('gpt-6.2-sol', 'high', '/root/inference', 1))
-        # Codex rate_limits 额度出现在统计页（src='codex' 与 全部），且跨天不继承旧的 5 小时窗口
+        # Codex rate_limits 额度出现在统计页（src='codex' 与 全部），且跨天不继承旧的 5 小时窗口，并保留套餐、重置时间与余额
         st = stats.compute(cat, src='codex')
         self.assertEqual(len(st['quota']), 1)
-        self.assertEqual((st['quota'][0]['src'], st['quota'][0]['five_hour'], st['quota'][0]['seven_day']),
-                         ('codex', None, 55.0))
+        q0 = st['quota'][0]
+        self.assertEqual((q0['src'], q0['five_hour'], q0['seven_day'], q0['plan'], q0['credits']),
+                         ('codex', None, 55.0, 'Pro Lite', 25.5))
+        self.assertEqual([(w['id'], w['used'], w['reset']) for w in q0['windows']], [('7d', 55.0, 1800000000000)])
+        self.assertEqual(q0['trend_mode'], 'last_active')
+        self.assertGreaterEqual(len(q0['trend']), 2)
 
 
 class GeminiTest(StoreCase):
@@ -692,6 +701,7 @@ class GeminiTest(StoreCase):
         w1 = 'dddd1111-1111-4111-8111-111111111111'
         w2 = 'dddd2222-2222-4222-8222-222222222222'
         w3 = 'dddd3333-3333-4333-8333-333333333333'
+        w4 = 'dddd4444-4444-4444-8444-444444444444'
         self.assertEqual(gemini.parse_model('gemini-4-neon-ultra'), ('gemini-4-neon', 'ultra'))
         self.assertEqual(pricing.key('gemini-4-neon-ultra'), 'gemini-4-neon')
         self.gwrite(GID, [
@@ -721,7 +731,7 @@ class GeminiTest(StoreCase):
             {'step_index': 14, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'created_at': ts(3),
              'content': 'Workflow agent %s finished' % w3},
             {'step_index': 15, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'status': 'DONE', 'created_at': ts(4),
-             'content': 'The following is a <SYSTEM_MESSAGE>\n' + ('超长系统通知' * 2000) + '\n</SYSTEM_MESSAGE>'},
+             'content': 'The following is a <SYSTEM_MESSAGE>\nWorkflow %s done\n' % w4 + ('超长系统通知' * 2000) + '\n</SYSTEM_MESSAGE>'},
         ])
         # worker-1 自己又拉起一个 helper w3，验证嵌套子代理互跳与带 ?from= 返回
         self.gwrite(w1, [
@@ -733,22 +743,50 @@ class GeminiTest(StoreCase):
             {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'created_at': ts(5),
              'content': 'Spawned helper (%s)' % w3},
         ])
-        for wid in (w2, w3):
+        for wid in (w2, w3, w4):
             self.gwrite(wid, [
                 {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE', 'created_at': ts(5),
                  'content': '<USER_REQUEST>\n子任务\n</USER_REQUEST>'},
                 {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'created_at': ts(6),
                  'model': 'gemini-3.8-flash', 'input_tokens': 100, 'cache_read_tokens': 0, 'output_tokens': 20, 'content': '完毕'},
             ])
-        self.gdb('antigravity', [
-            (GID, '多代理协作', '', '', '', 'CASCADE_RUN_STATUS_RUNNING', '', '', '', 0, 0),
-            (w1, 'worker-1', '', '', '', 'CASCADE_RUN_STATUS_IDLE', '', 'worker-1', GID, 1, 0),
-            (w2, 'worker-2', '', '', '', 'CASCADE_RUN_STATUS_IDLE', '', 'worker-2', GID, 1, 1),
-            (w3, 'helper', '', '', '', 'CASCADE_RUN_STATUS_IDLE', '', 'helper', GID, 1, 1),
+        # w4 模拟 Antigravity run_workflow 子代理：主表 parent_conversation_id 为空、nesting_depth=0、agent_name='self'，
+        # 仅在 raw_summary 的字段 17.6 记着 root_conversation_id=GID
+        def _pb_bytes(fn, data):
+            b = data.encode('utf-8') if isinstance(data, str) else data
+            out = bytearray()
+            tag = (fn << 3) | 2
+            for n in (tag, len(b)):
+                while True:
+                    c = n & 0x7f
+                    n >>= 7
+                    out.append(c | (0x80 if n else 0))
+                    if not n:
+                        break
+            return bytes(out) + b
+        raw_w4 = _pb_bytes(17, _pb_bytes(6, GID))
+        db = os.path.join(self.tmp.name, 'gemini', 'antigravity', 'conversation_summaries.db')
+        os.makedirs(os.path.dirname(db), exist_ok=True)
+        con = sqlite3.connect(db)
+        con.execute('CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, '
+                    'workspace_uris TEXT, project_id TEXT, status TEXT, source TEXT, agent_name TEXT, '
+                    'parent_conversation_id TEXT, nesting_depth INT, killed INT, raw_summary BLOB)')
+        con.executemany('INSERT INTO conversation_summaries VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', [
+            (GID, '多代理协作', '', '', '', 'CASCADE_RUN_STATUS_RUNNING', '', '', '', 0, 0, None),
+            (w1, 'worker-1', '', '', '', 'CASCADE_RUN_STATUS_IDLE', '', 'worker-1', GID, 1, 0, None),
+            (w2, 'worker-2', '', '', '', 'CASCADE_RUN_STATUS_IDLE', '', 'worker-2', GID, 1, 1, None),
+            (w3, 'helper', '', '', '', 'CASCADE_RUN_STATUS_IDLE', '', 'helper', GID, 1, 1, None),
+            (w4, '并行巡检子任务', '', '', '', 'CASCADE_RUN_STATUS_IDLE', '', 'self', '', 0, 0, raw_w4),
         ])
+        con.execute('CREATE TABLE conversations_fts(conversation_id TEXT, archived INT)')
+        con.commit()
+        con.close()
         cat = self.open()
+        # w4 不得泄露为独立顶层会话，必须归入 GID 子代理并保留真实标题
         self.assertEqual(len(cat.sessions), 1)
         s = cat.sessions[0]
+        self.assertEqual(len(s.agent_files), 4)
+        self.assertEqual(cat.agent_labels.get(w4), '并行巡检子任务')
         self.assertEqual((s.effort, s.status['status_category']), ('ultra', 'in_progress'))
         c = cat.content(s)
         self.assertEqual(c['items'][0]['text'], '（音频附件）')
@@ -771,14 +809,26 @@ class GeminiTest(StoreCase):
         self.assertIn(('finish', '全部检查通过'), hints)
         note = [it for it in c['items'] if it['kind'] == 'note'][0]
         self.assertLessEqual(len(note['text']), gemini.MAX_NOTE + 20)
+        self.assertEqual(note['agents'], [w4])
         # 传 labels 时显示具体子代理名，不传时回退为“子代理 N →”
         page_plain = render.session_page(s, c, render.ServerMode(cat.agents), info=cat.info(s))
         self.assertIn('子代理 2 →', page_plain)
         page_named = render.session_page(s, c, render.ServerMode(cat.agents, cat.agent_labels), info=cat.info(s))
         self.assertIn('worker-1 →', page_named)
         self.assertIn('worker-2 →', page_named)
-        # 子代理页：展示模型、用量、详情抽屉、已结束标记，以及嵌套子代理 ?from= 跳转与返回
+        self.assertIn('包含 4 个子代理', page_named)
+        self.assertIn('data-agent="%s"' % w4, page_named)
+        self.assertIn('并行巡检子任务 →', page_named)
+        self.assertIn('4 个子代理', self.app.index_html())
+        # 子代理页与内嵌阅读抽屉接口 /api/agent：展示模型、用量、详情抽屉、已结束标记，以及嵌套子代理 ?from= 跳转与返回
         get = self.serve()
+        st_api, b_api, _ = get('/api/agent?id=' + w1)
+        self.assertEqual(st_api, 200)
+        ag_json = json.loads(b_api)
+        self.assertEqual((ag_json['id'], ag_json['model_name'], ag_json['effort']), (w1, 'Gemini 4 Hydrogen', 'high'))
+        self.assertIn('子任务一', ag_json['html'])
+        self.assertEqual([x['id'] for x in ag_json['subagents']], [w3])
+        self.assertEqual(get('/api/agent?id=nope')[0], 404)
         st1, b1, _ = get('/agent/' + w1)
         self.assertEqual(st1, 200)
         h1 = b1.decode()

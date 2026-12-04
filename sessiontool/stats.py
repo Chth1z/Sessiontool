@@ -1,12 +1,17 @@
 """总的统计：全部会话的用量、费用（按 API 价格估算）、缓存命中率，按天、模型、推理强度、账号、项目、时段分组；
 各账号的额度用量。结果可以直接转成 JSON，页面脚本画图。"""
 import collections
+import json
 from datetime import date, datetime, timedelta
 
 from . import pricing
 from .util import parse_iso_local as when
 
 SLOTS = 10          # 图上单独着色的模型数，其余并成“其他”
+PLAN_NAMES = {
+    'prolite': 'Pro Lite', 'pro': 'Pro', 'plus': 'Plus', 'team': 'Team',
+    'enterprise': 'Enterprise', 'free': 'Free', 'max': 'Max',
+}
 
 
 def streaks(days, today):
@@ -97,6 +102,9 @@ def compute(cat, src='', account='', days=0):
               for m, t in sorted(by_model.items(), key=lambda kv: (-kv[1].cost, -kv[1].n))]
     total_json = total.json()
     total_json['unpriced_models'] = [m['name'] for m in models if m['model'] and m['unpriced']]
+    by_account = [dict(t.json(), sessions=sessions_in[k], **acct_info(k))
+                  for k, t in sorted(by_acct.items(), key=lambda kv: -kv[1].cost)]
+    acct_rank = {a['key']: i for i, a in enumerate(by_account)}
     return {
         'range': {'days': days, 'from': span[0].isoformat(), 'to': today.isoformat()},
         'filters': {'src': src, 'account': account},
@@ -114,21 +122,44 @@ def compute(cat, src='', account='', days=0):
         'hours': hours,
         'models': models,
         'efforts': [dict(t.json(), effort=e) for e, t in sorted(by_effort.items(), key=lambda kv: -kv[1].n)],
-        'by_account': [dict(t.json(), sessions=sessions_in[k], **acct_info(k))
-                       for k, t in sorted(by_acct.items(), key=lambda kv: -kv[1].cost)],
+        'by_account': by_account,
         'projects': [dict(t.json(), src=k[0], proj=k[1], sessions=proj_sessions[k])
                      for k, t in sorted(by_proj.items(), key=lambda kv: -kv[1].cost)[:20]],
         'top': [dict(t.json(), page=by_id[i].page, title=sums[i]['title'] if i in sums else cat.summary(by_id[i])['title'],
                      proj=by_id[i].proj, src=by_id[i].src, account=(cat.account(by_id[i]) or {}).get('name', ''))
                 for i, t in sorted(by_sess.items(), key=lambda kv: -kv[1].cost)[:12] if i in by_id],
-        'quota': quota(cat, account, src) if src in ('', 'claude', 'codex') else [],
+        'quota': quota(cat, account, src, acct_rank) if src in ('', 'claude', 'codex') else [],
     }
 
 
-def quota(cat, account='', src=''):
-    """各账号最近一次记下的额度用量（5 小时窗口、7 天窗口），和最近 7 天里的走势。
+def _pick_trend(all_pts, cut_ms, latest_ms):
+    """优先取最近 7 天走势；若该账号超过 7 天未更新，回退取其最后活跃前 7 天的走势，避免卡片出现空白走势图。"""
+    recent = [p for p in all_pts if p[0] >= cut_ms]
+    if len(recent) >= 2:
+        pts, mode = recent, 'recent'
+    else:
+        hist_cut = latest_ms - 7 * 86400 * 1000
+        hist = [p for p in all_pts if p[0] >= hist_cut]
+        pts, mode = (hist, 'last_active') if len(hist) >= 2 else (recent, 'none')
+    step = max(1, len(pts) // 60)
+    return pts[::step], mode
+
+
+def _build_windows(fh, sd, fh_reset=None, sd_reset=None):
+    wins = []
+    if fh is not None:
+        wins.append({'id': '5h', 'label': '5 小时', 'used': fh, 'reset': fh_reset})
+    if sd is not None:
+        wins.append({'id': '7d', 'label': '7 天', 'used': sd, 'reset': sd_reset})
+    return wins
+
+
+def quota(cat, account='', src='', acct_rank=None):
+    """各账号最近一次记下的额度用量（5 小时窗口、7 天窗口、重置时间与套餐信息），以及 7 天走势。
     同时覆盖 Claude 桌面应用的 plan-usage-history.json 与 Codex 记录里的 rate_limits 快照。"""
-    cut = (datetime.now().timestamp() - 7 * 86400) * 1000
+    now_ms = int(datetime.now().timestamp() * 1000)
+    cut = now_ms - 7 * 86400 * 1000
+    acct_rank = acct_rank or {}
     out = []
     if src in ('', 'claude'):
         org_acct = {}
@@ -138,24 +169,29 @@ def quota(cat, account='', src=''):
         for r in cat.sources.app_sessions().values():
             if r.get('_org') and r.get('_account'):
                 org_acct.setdefault(r['_org'], r['_account'])
-        latest, trend = {}, collections.defaultdict(list)
+        latest, all_pts = {}, collections.defaultdict(list)
         for org, t, fh, sd in cat.sources.plan_usage():
             if fh is None and sd is None:
                 continue
             latest[org] = (t, fh, sd)
-            if t >= cut and isinstance(sd, (int, float)):
-                trend[org].append((t, sd))
+            val = sd if isinstance(sd, (int, float)) else fh
+            if isinstance(val, (int, float)):
+                all_pts[org].append((t, val))
         for org, (t, fh, sd) in latest.items():
             key = org_acct.get(org, '')
             if account and key != account:
                 continue
             a = cat.accounts.get(key) or {}
-            pts = trend[org]
-            step = max(1, len(pts) // 60)
-            out.append({'org': org, 'src': 'claude', 'account': a.get('name') or org[:8], 'email': a.get('email', ''), 't': t,
-                        'five_hour': fh, 'seven_day': sd, 'trend': pts[::step]})
+            pts, tmode = _pick_trend(all_pts[org], cut, t)
+            out.append({
+                'org': org, 'src': 'claude', 'account_key': key,
+                'account': a.get('name') or org[:8], 'email': a.get('email', ''), 't': t,
+                'five_hour': fh, 'seven_day': sd, 'windows': _build_windows(fh, sd),
+                'plan': '', 'credits': None, 'stale': (now_ms - t) > 7 * 86400 * 1000,
+                'trend': pts, 'trend_mode': tmode,
+            })
     if src in ('', 'codex'):
-        latest_x, trend_x = {}, collections.defaultdict(list)
+        latest_x, all_pts_x = {}, collections.defaultdict(list)
         for r in cat.index.quotas('codex'):
             dt = when(r['ts'])
             if not dt:
@@ -166,22 +202,40 @@ def quota(cat, account='', src=''):
             fh, sd = r['fh'], r['sd']
             if fh is None and sd is None:
                 continue
+            ex = {}
+            if r['extra']:
+                try:
+                    ex = json.loads(r['extra'])
+                except ValueError:
+                    ex = {}
             prev = latest_x.get(key)
             if not prev or ms >= prev[0]:
                 # 仅在 1 小时内合并拆分上报的 5h/7d 字段，避免把几天前的旧 5h 窗口带到最新快照里
                 near = bool(prev and ms - prev[0] <= 3600_000)
+                pex = prev[3] if near else {}
+                merged_ex = dict(pex, **ex)
                 latest_x[key] = (ms, fh if fh is not None else (prev[1] if near else None),
-                                 sd if sd is not None else (prev[2] if near else None))
+                                 sd if sd is not None else (prev[2] if near else None), merged_ex)
             val = sd if isinstance(sd, (int, float)) else fh
-            if ms >= cut and isinstance(val, (int, float)):
-                trend_x[key].append((ms, val))
-        for key, (t, fh, sd) in latest_x.items():
+            if isinstance(val, (int, float)):
+                all_pts_x[key].append((ms, val))
+        for key, (t, fh, sd, ex) in latest_x.items():
             if account and key != account:
                 continue
             a = cat.accounts.get(key) or {}
-            pts = trend_x[key]
-            step = max(1, len(pts) // 60)
-            out.append({'org': 'codex:' + key, 'src': 'codex', 'account': a.get('name') or ('Codex' if key == 'codex' else key[:8]),
-                        'email': a.get('email', ''), 't': t, 'five_hour': fh, 'seven_day': sd, 'trend': pts[::step]})
-    out.sort(key=lambda q: -q['t'])
+            pts, tmode = _pick_trend(all_pts_x[key], cut, t)
+            raw_plan = str(ex.get('plan') or '').strip().lower()
+            plan = PLAN_NAMES.get(raw_plan, ex.get('plan') or '')
+            resets = [x for x in (ex.get('fh_reset'), ex.get('sd_reset')) if isinstance(x, (int, float))]
+            expired = bool(resets) and all(x < now_ms for x in resets)
+            out.append({
+                'org': 'codex:' + key, 'src': 'codex', 'account_key': key,
+                'account': a.get('name') or ('Codex' if key == 'codex' else key[:8]),
+                'email': a.get('email', ''), 't': t,
+                'five_hour': fh, 'seven_day': sd,
+                'windows': _build_windows(fh, sd, ex.get('fh_reset'), ex.get('sd_reset')),
+                'plan': plan, 'credits': ex.get('credits'), 'stale': expired or (now_ms - t) > 7 * 86400 * 1000,
+                'trend': pts, 'trend_mode': tmode,
+            })
+    out.sort(key=lambda q: (acct_rank.get(q.get('account_key', ''), 999), -q['t']))
     return out

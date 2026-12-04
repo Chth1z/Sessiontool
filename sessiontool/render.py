@@ -396,12 +396,12 @@ class Renderer:
             aid, u = subs[0]
             lbl = get_lbl(aid) if get_lbl else ''
             text = ('查看子代理（%s）→' % esc(lbl[:24])) if lbl else '查看子代理的过程 →'
-            badges += '<a class="badge go" href="%s" title="%s">%s</a>' % (u, esc(lbl or aid), text)
+            badges += '<a class="badge go" href="%s" data-agent="%s" title="%s">%s</a>' % (u, esc(aid), esc(lbl or aid), text)
         elif len(subs) > 1:
             for k, (aid, u) in enumerate(subs, 1):
                 lbl = get_lbl(aid) if get_lbl else ''
                 text = esc(lbl[:20]) if lbl else ('子代理 %d' % k)
-                badges += '<a class="badge go" href="%s" title="%s">%s →</a>' % (u, esc(lbl or aid), text)
+                badges += '<a class="badge go" href="%s" data-agent="%s" title="%s">%s →</a>' % (u, esc(aid), esc(lbl or aid), text)
         hint = short_path(t['hint'], self.cwd) if looks_like_path(t['hint']) else t['hint']
         attrs = self.anchor('t-', t['u']) + (' data-r="%s"' % t['ru'] if t['ru'] else '') + self.mode.tool_attrs(t)
         return ('<details class="tool"%s><summary><code>%s</code><span class="hint" title="%s">%s</span>%s</summary>%s</details>'
@@ -452,8 +452,19 @@ class Renderer:
         if k == 'note':
             lead = next((ln.strip()[:80] for ln in (it['text'] or '').splitlines() if ln.strip()), '')
             hint = '<span class="hint">%s</span>' % esc(lead) if lead else ''
-            return '<details class="fold sys"><summary>系统通知 · %s%s</summary><pre>%s</pre></details>' % (
-                fmt(it['ts'], '%H:%M'), hint, esc(it['text'][:5000]))
+            nbadges = ''
+            subs = [(aid, self.mode.agent(aid)) for aid in (it.get('agents') or ())]
+            subs = [(aid, u) for aid, u in subs if u]
+            if subs:
+                get_lbl = getattr(self.mode, 'agent_label', None)
+                for aid, u in subs[:4]:
+                    lbl = (get_lbl(aid) if get_lbl else '') or aid[:8]
+                    nbadges += '<a class="badge go" href="%s" data-agent="%s" title="%s">%s →</a>' % (
+                        u, esc(aid), esc(lbl), esc(lbl[:20]))
+                if len(subs) > 4:
+                    nbadges += '<span class="badge">+%d</span>' % (len(subs) - 4)
+            return '<details class="fold sys"><summary>系统通知 · %s%s%s</summary><pre>%s</pre></details>' % (
+                fmt(it['ts'], '%H:%M'), hint, nbadges, esc(it['text'][:5000]))
         if k == 'cmd':
             return ('<details class="fold sys"><summary>本地命令 <code>%s</code> · %s</summary><pre>%s</pre></details>'
                     % (esc((it['cmd'] + ' ' + it['args']).strip()[:120]), fmt(it['ts'], '%H:%M'), esc(it['out'])))
@@ -508,9 +519,15 @@ class Renderer:
             for i, t in enumerate(turns)
         ]
         get_lbl = getattr(self.mode, 'agent_label', None)
-        ref_agents = sorted({aid for it in items if it['kind'] == 'tools' for x in it['tools']
-                             for aid in (x.get('agents') or ([x['agent']] if x.get('agent') else ()))})
-        agents_sig = tuple((aid, self.mode.agent(aid), get_lbl(aid) if get_lbl else '') for aid in ref_agents)
+        ref_set = set()
+        for it in items:
+            if it['kind'] == 'tools':
+                for x in it['tools']:
+                    for aid in (x.get('agents') or ([x['agent']] if x.get('agent') else ())):
+                        ref_set.add(aid)
+            elif it['kind'] == 'note' and it.get('agents'):
+                ref_set.update(it['agents'])
+        agents_sig = tuple((aid, self.mode.agent(aid), get_lbl(aid) if get_lbl else '') for aid in sorted(ref_set))
         can_reuse = bool(main and cache and cache.get('agents_sig') == agents_sig)
         c_turns, c_costs, c_sdays, c_edays, c_blocks, c_keys, c_tocs, c_ids = [], [], [], [], [], [], [], []
         prev_turns = cache['turns'] if can_reuse else ()
@@ -593,6 +610,57 @@ def changed_files(c, cwd):
             u, esc(path), esc(name), '' if same or not folder else '<small>%s</small>' % esc(short_path(folder, cwd, 70)),
             '<small>×%d</small>' % n if n > 1 else ''))
     return '<details class="files"><summary>修改过 %d 个文件</summary><ul>%s</ul></details>' % (len(c['changed']), ''.join(rows))
+
+
+def subagents_panel(info, mode):
+    """会话顶部可展开的子代理总览：点击任意子代理即在当前页滑出内嵌阅读面板，不必离开当前会话。"""
+    subs = (info or {}).get('subagents') or []
+    if not subs or mode.standalone:
+        return ''
+    running = sum(1 for a in subs if a.get('state') == 'running')
+    extra = '（%d 个运行中）' % running if running else ''
+    rows = []
+    for a in subs:
+        aid = a['id']
+        url = mode.agent(aid) or ('/agent/' + quote(aid, safe=''))
+        meta = []
+        if a.get('role') and a['role'] != a['name']:
+            meta.append(a['role'])
+        if a.get('model'):
+            meta.append(a['model'])
+        st = a.get('state')
+        if st == 'running':
+            meta.append('运行中')
+        elif st in ('killed', 'finished'):
+            meta.append('已结束')
+        meta_html = '<small>%s</small>' % esc(' · '.join(meta)) if meta else ''
+        qkey = esc((a['name'] + ' ' + ' '.join(meta) + ' ' + aid[:8]).lower())
+        rows.append('<li data-q="%s"><a href="%s" data-agent="%s" title="%s"><b>%s</b>%s</a></li>' % (
+            qkey, url, esc(aid), esc(a['name']), esc(a['name']), meta_html))
+    filt = '<input type="search" class="sub-filter" placeholder="筛选 %d 个子代理…">' % len(subs) if len(subs) > 12 else ''
+    return ('<details class="files subagents"><summary>包含 %d 个子代理%s</summary>%s<ul>%s</ul></details>'
+            % (len(subs), extra, filt, ''.join(rows)))
+
+
+def agent_fragment(s, c, mode, info):
+    """给会话页内嵌子代理抽屉（/api/agent）用的片段与元信息，复用同一套 Renderer。"""
+    src = getattr(s, 'src', 'claude') or 'claude'
+    r = Renderer(mode, s.cwd, src, c.get('spend'))
+    blocks = r.conversation(c['items'], main=False)
+    u = c.get('usage') or {}
+    return {
+        'id': info['cli'], 'src': src, 'title': c['title'],
+        'model': s.model, 'model_name': model_name(s.model) if s.model else '', 'effort': s.effort,
+        'state': info.get('agent_state') or '', 'role': info.get('agent_role') or '',
+        'path': info.get('agent_path') or '',
+        'first': c['first'], 'last': c['last'],
+        'counts': info['counts'], 'usage': u,
+        'cost_text': cost_text(u) if u.get('n') else '', 'usage_tip': usage_tip(u) if u.get('n') else '',
+        'subagents': info.get('subagents') or [],
+        'changed_html': changed_files(c, s.cwd),
+        'html': '\n'.join(blocks),
+        'url': '/agent/' + quote(info['cli'], safe=''),
+    }
 
 
 VIEW = ('<div class="seg" id="view" title="完整：全部内容（默认展开思考）；对话：隐藏工具调用和思考过程；'
@@ -702,9 +770,11 @@ def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=
            '<button type="button" class="toc-sort" data-act="tocsort" title="切换提问目录顺序">'
            '%s<span>正序</span></button></div></div><div class="toc">' % icon('sort') + toc + '</div>')
     attrs = ' data-page="%s" data-state="/api/state?page=%s" data-sig="%s"' % (s.page, s.page, state) if live else ''
+    if not mode.standalone:
+        attrs += ' data-served="1"'
     attrs += ' data-src="%s"' % providers.get(src).key
     head_html = ''.join(['<header class="head"><div class="crumbs">', crumbs, '</div><h1>', esc(c['title']), '</h1><div class="facts">',
-                         ''.join(facts), '</div>', changed_files(c, s.cwd), '</header>'])
+                         ''.join(facts), '</div>', changed_files(c, s.cwd), subagents_panel(info, mode), '</header>'])
     # 拼接而不是 % 格式化：内嵌的样式和脚本里有 % 号
     top = ''.join([head(c['title'], mode.standalone), '<body class="session"', attrs, '>', SPRITE,
                    '<div class="progress"></div><div class="layout"><nav>', nav, '</nav><main><div class="page">', bar])
@@ -761,17 +831,18 @@ def index_row(s, c, depth, now, i, accounts):
             % (esc(ident), icon('copy'), icon('info')))
     u = c.get('usage') or {}
     spent = '<span class="spent" title="%s">%s</span>' % (esc(usage_tip(u)), cost_text(u)) if u.get('n') else ''
+    subcnt = '<span class="subcnt">%d 个子代理</span>' % len(s.agent_files) if s.agent_files else ''
     return ('<div class="row%s%s" data-page="%s" data-p="%s" data-t="%s" data-a="%s" data-src="%s" data-acct="%s" '
             'style="--d:%d;--i:%d;--c:hsl(%d 55%% 55%%)">'
             '<a class="cover" href="/s/%s" aria-label="%s"></a>'
             '<div class="r1"><span class="title">%s</span>%s%s<time title="%s">%s</time></div>'
             '<div class="r2">%s</div>'
-            '<div class="r3"><span class="proj"><i></i>%s</span><span>%d 问</span><span>%d 答</span>%s<span>%s</span>'
+            '<div class="r3"><span class="proj"><i></i>%s</span><span>%d 问</span><span>%d 答</span>%s%s<span>%s</span>'
             '<span class="acts">%s</span></div></div>'
             % (' child' if depth else '', ' stagger' if i < 16 else '', s.page, esc(s.proj), esc(c['title'].lower()),
                '1' if s.archived else '', s.src, esc(s.account), min(depth, 3), min(i, 16), hue(s.proj), s.page, esc(c['title']),
                esc(c['title']), acct_chip(accounts.get(s.account)), tags, fmt(c['last']), when(c['last'], now), sub,
-               esc(s.proj), c['n_user'], c['n_asst'], spent, size(s.size), acts))
+               esc(s.proj), c['n_user'], c['n_asst'], subcnt, spent, size(s.size), acts))
 
 
 def index_page(entries, state='', accounts=None):
