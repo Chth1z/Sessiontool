@@ -295,8 +295,9 @@ mark.cur{background:var(--cur)}
 .sub-filter:focus{border-color:var(--you)}
 .r3 .subcnt{color:var(--accent);font-weight:500}
 
-/* 一轮对话：你的消息 → 过程（可折起）→ 最终答复，左侧一条竖线把它们串起来；离屏轮次按需布局绘制 */
-.turn{margin:38px 0;content-visibility:auto;contain-intrinsic-size:auto 320px}
+/* 一轮对话：你的消息 → 过程（可折起）→ 最终答复；超长会话改由窗口化分块按需挂载，不再用 content-visibility 引起子元素坐标归零与跳转漂移 */
+.turn{margin:38px 0;contain:layout style}
+.slot{margin:38px 0;contain:strict;border-radius:12px}
 .msg{display:flex;gap:14px;margin:14px 0;scroll-margin-top:82px}
 .av{flex:none;width:30px;height:30px;border-radius:50%;display:grid;place-items:center;font-size:12.5px;font-weight:700;color:var(--on-accent)}
 .asst{--sc:var(--claude)}

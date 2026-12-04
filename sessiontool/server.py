@@ -6,6 +6,7 @@
 import collections
 import gzip
 import hashlib
+import html as html_mod
 import json
 import os
 import re
@@ -38,7 +39,56 @@ LOCAL_HOSTS = ('127.0.0.1', 'localhost', '[::1]')
 RANGES = (0, 7, 30, 90, 365)
 SOURCES = providers.PROVIDER_KEYS
 SYNCED_RE = re.compile(r'<time id="synced">[^<]*</time>')
+_TPL_RE = re.compile(r'<template class="lazy-b">.*?</template>', re.S)
+_THINK_RE = re.compile(r'<details class="fold think"[^>]*>.*?</details>', re.S)
+_TOOLS_RE = re.compile(r'<details class="tools">.*?</details>', re.S)
+_SYS_RE = re.compile(r'<details class="fold sys">.*?</details>', re.S)
+_MSG_RE = re.compile(r'<section class="msg\b.*?</section>', re.S)
+_TAG_RE = re.compile(r'<[^>]+>')
 _ASSET_CACHE = {}
+
+
+def _find_anchor_block(v, anchor):
+    """在会话视图 v 中定位锚点（m-xxx / t-xxx / r-xxx）所在的块下标，找不到返回 -1。"""
+    if not anchor:
+        return -1
+    amap = v.get('_anchor_bi')
+    if amap is None:
+        amap = {a: i for i, a in enumerate(v.get('anchors') or ()) if a}
+        v['_anchor_bi'] = amap
+    if anchor in amap:
+        return amap[anchor]
+    if anchor.startswith('r-'):
+        needle = 'data-r="%s"' % re.sub(r'[^\w]', '', anchor[2:])
+    else:
+        needle = 'id="%s"' % anchor.replace('"', '')
+    for i, b in enumerate(v['blocks']):
+        if needle in b:
+            return i
+    return -1
+
+
+def _find_matching_blocks(v, terms, view):
+    """按当前视图模式在全部块中查找命中词条的块下标（按视图懒建索引并缓存在 v 上）。"""
+    fcache = v.setdefault('_find_cache', {})
+    texts = fcache.get(view)
+    if texts is None:
+        texts = []
+        for b in v['blocks']:
+            if view == 'result':
+                raw = ' '.join(_MSG_RE.findall(b))
+            else:
+                raw = _TPL_RE.sub('', b)
+                raw = _TOOLS_RE.sub('', raw)
+                raw = _SYS_RE.sub('', raw)
+                if view == 'chat':
+                    raw = _THINK_RE.sub('', raw)
+            texts.append(html_mod.unescape(_TAG_RE.sub(' ', raw)).lower() if raw else '')
+        fcache[view] = texts
+    both = [i for i, txt in enumerate(texts) if txt and all(t in txt for t in terms)]
+    if both or len(terms) <= 1:
+        return both
+    return [i for i, txt in enumerate(texts) if txt and any(t in txt for t in terms)]
 
 
 def _static_asset(name):
@@ -312,6 +362,39 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/info':
             s = app.catalog.by_page.get(arg('page'))
             return self.reply_json(app.catalog.info(s)) if s else self.not_found()
+        if path == '/api/chunk':
+            s = app.catalog.by_page.get(arg('page'))
+            if not s:
+                return self.not_found()
+            v = app.view(s)
+            bks, ks, total = v['blocks'], v['keys'], len(v['blocks'])
+            anchor = arg('anchor').strip()
+            if anchor:
+                bi = _find_anchor_block(v, anchor)
+                if bi < 0:
+                    return self.reply_json({'sig': v['sig'], 'total': total, 'start': 0, 'bi': -1, 'blocks': [], 'keys': []})
+                start, end = max(0, bi - 2), min(total, bi + 5)
+            else:
+                try:
+                    start = max(0, min(total, int(arg('start') or 0)))
+                    end = max(start, min(total, int(arg('end') or (start + 12))))
+                except ValueError:
+                    start, end = 0, min(total, 12)
+                end = min(end, start + 40)
+                bi = start
+            return self.reply_json({'sig': v['sig'], 'total': total, 'start': start, 'bi': bi,
+                                    'blocks': bks[start:end], 'keys': ks[start:end]})
+        if path == '/api/find':
+            s = app.catalog.by_page.get(arg('page'))
+            if not s:
+                return self.not_found()
+            q = arg('q').strip()
+            vw = arg('view') if arg('view') in ('full', 'chat', 'result') else 'full'
+            terms = [t.lower() for t in q.split() if t]
+            if not terms:
+                return self.reply_json({'q': q, 'blocks': [], 'total': 0})
+            hits = _find_matching_blocks(app.view(s), terms, vw)
+            return self.reply_json({'q': q, 'blocks': hits, 'total': len(hits)})
         if path.startswith('/static/'):
             name = path[8:]
             if name in STATIC_TYPES:

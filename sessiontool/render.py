@@ -229,12 +229,32 @@ def ibutton(name, title, attrs=''):
 THEME_BUTTON = '<button type="button" class="ib" id="theme" title="切换浅色 / 深色 / 跟随系统" aria-label="切换主题"></button>'
 IMAGE_EXT = ('.png', '.jpg', '.jpeg', '.gif', '.webp')
 MINOR = ('stop', 'auto', 'notice', 'note', 'compact', 'cmd', 'summary', 'think')
+CHUNK_BYTES = 500_000   # 超过 500KB HTML 或 60 块的会话启用窗口化分块加载（离线导出永不启用）
+CHUNK_BLOCKS = 60
+INIT_BUDGET = 260_000
+INIT_MIN = 8
+INIT_MAX = 24
 
 
-def keyed(block):
+def keyed(block, extra=''):
     """给顶层的块打上内容指纹 → (块, 指纹)。页面更新时只替换指纹变了的块，其余块的展开状态和已加载的内容都不动。"""
     k = '%08x' % (zlib.crc32(block.encode('utf-8')) & 0xffffffff)
-    return block.replace('>', ' data-k="%s">' % k, 1), k
+    return block.replace('>', ' data-k="%s"%s>' % (k, extra), 1), k
+
+
+def _est_block_height(block):
+    if block.startswith('<div class="day"') or block.startswith('<div class="forkline"'):
+        return 56
+    if block.startswith('<details class="fold branch"'):
+        return 64
+    return max(180, min(2400, 140 + len(block) // 90))
+
+
+def slot_html(bi, key, anchor, est_h):
+    """窗口化分块模式下未挂载块的轻量占位节点（保留 data-k 指纹与 data-a 提问锚点）。"""
+    a = ' data-a="%s"' % anchor if anchor else ''
+    return '<div class="slot" data-k="%s" data-bi="%d"%s data-h="%d" style="min-height:%dpx"></div>' % (
+        key, bi, a, est_h, est_h)
 
 
 def duration(a, b):
@@ -346,6 +366,7 @@ class Renderer:
         self.ids = set()
         self.toc = []
         self.keys = []                      # 顶层各块的内容指纹，和块一一对应
+        self.anchors = []                   # 顶层各块对应的主提问锚点（如 m-xxxx），供左侧目录精准对齐与分块跳转
         self.day = None
 
     def cost(self, start, end):
@@ -477,8 +498,11 @@ class Renderer:
         if k == 'think':
             return '<details class="fold think" open><summary>思考过程</summary><div class="body">%s</div></details>' % md(it['text'])
         if k == 'summary':
-            return ('<details class="fold"%s><summary>上下文压缩摘要 · %s</summary><div class="body">%s</div></details>'
-                    % (self.anchor('m-', it['u']), fmt(it['ts'], '%H:%M'), md(it['text'])))
+            body = '<div class="body">%s</div>' % md(it['text'])
+            if not self.mode.standalone:
+                body = '<template class="lazy-b">%s</template>' % body
+            return ('<details class="fold"%s><summary>上下文压缩摘要 · %s</summary>%s</details>'
+                    % (self.anchor('m-', it['u']), fmt(it['ts'], '%H:%M'), body))
         if k == 'compact':
             how = {'auto': '自动', 'manual': '手动'}.get(it['trigger'], '')
             if it.get('pre') and it.get('post') is not None:
@@ -573,8 +597,8 @@ class Renderer:
             elif it['kind'] == 'note' and it.get('agents'):
                 ref_set.update(it['agents'])
         agents_sig = tuple((aid, self.mode.agent(aid), get_lbl(aid) if get_lbl else '') for aid in sorted(ref_set))
-        can_reuse = bool(main and cache and cache.get('agents_sig') == agents_sig)
-        c_turns, c_costs, c_sdays, c_edays, c_blocks, c_keys, c_tocs, c_ids = [], [], [], [], [], [], [], []
+        can_reuse = bool(main and cache and cache.get('agents_sig') == agents_sig and 'anchors' in cache)
+        c_turns, c_costs, c_sdays, c_edays, c_blocks, c_keys, c_anchors, c_tocs, c_ids = [], [], [], [], [], [], [], [], []
         prev_turns = cache['turns'] if can_reuse else ()
         reuse_ok = can_reuse
         for i, t in enumerate(turns):
@@ -583,11 +607,13 @@ class Renderer:
             if reuse_ok and i < len(prev_turns) and cache['sdays'][i] == sday and cache['costs'][i] == cost and prev_turns[i] == t:
                 bks = cache['blocks'][i]
                 ks = cache['keys'][i]
+                ancs = cache['anchors'][i]
                 tcs = cache['tocs'][i]
                 ids_i = cache['ids'][i]
                 eday = cache['edays'][i]
                 out.extend(bks)
                 self.keys.extend(ks)
+                self.anchors.extend(ancs)
                 self.toc.extend(tcs)
                 self.ids.update(ids_i)
                 self.day = eday
@@ -595,14 +621,17 @@ class Renderer:
                 reuse_ok = False
                 toc0, ids0 = len(self.toc), len(self.ids)
                 old_ids = set(self.ids) if main else None
-                bks, ks = [], []
+                bks, ks, ancs = [], [], []
 
-                def emit(block):
+                def emit(block, anc=''):
                     if block:
                         if main:
-                            block, k = keyed(block)
+                            extra_attr = (' data-a="%s"' % anc) if anc else ''
+                            block, k = keyed(block, extra_attr)
                             self.keys.append(k)
+                            self.anchors.append(anc)
                             ks.append(k)
+                            ancs.append(anc)
                         out.append(block)
                         bks.append(block)
 
@@ -616,13 +645,15 @@ class Renderer:
                          % (n, fmt(mark['ts'], '%H:%M'), ''.join(self.conversation(mark['items'], main=False))))
                 else:
                     emit(self.daymark(t['prompt'] or (t['steps'] + t['finals'] + t['tail'])[0], main))
-                    parts = [self.user(t['prompt'], main)] if t['prompt'] else []
+                    p = t['prompt']
+                    turn_anc = ('m-' + p['u']) if (main and p and p.get('n') and p.get('u') and ('m-' + p['u']) not in self.ids) else ''
+                    parts = [self.user(p, main)] if p else []
                     parts += self.flow(t['steps'], main) if t['plain'] else [self.steps(t, main, cost)]
                     for k, f in enumerate(t['finals']):
                         last = t['plain'] and k == len(t['finals']) - 1     # 没有过程可折的一轮，费用写在答复上
                         parts += [self.daymark(f, main), self.final(f, cost if last else None)]
                     parts += self.flow(t['tail'], main)
-                    emit('<article class="turn">%s</article>' % ''.join(parts))
+                    emit('<article class="turn">%s</article>' % ''.join(parts), turn_anc)
                 tcs = self.toc[toc0:]
                 ids_i = (self.ids - old_ids) if main and len(self.ids) > ids0 else ()
                 eday = self.day
@@ -633,12 +664,14 @@ class Renderer:
                 c_edays.append(eday)
                 c_blocks.append(bks)
                 c_keys.append(ks)
+                c_anchors.append(ancs)
                 c_tocs.append(tcs)
                 c_ids.append(ids_i)
         if main:
             self.turn_cache = {
                 'agents_sig': agents_sig, 'turns': c_turns, 'costs': c_costs,
-                'sdays': c_sdays, 'edays': c_edays, 'blocks': c_blocks, 'keys': c_keys, 'tocs': c_tocs, 'ids': c_ids,
+                'sdays': c_sdays, 'edays': c_edays, 'blocks': c_blocks, 'keys': c_keys, 'anchors': c_anchors,
+                'tocs': c_tocs, 'ids': c_ids,
             }
         return out
 
@@ -814,9 +847,12 @@ def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=
     nav = ('<div class="nav-top">' + home + '<div class="navhead"><span>提问目录</span>'
            '<button type="button" class="toc-sort" data-act="tocsort" title="切换提问目录顺序">'
            '%s<span>正序</span></button></div></div><div class="toc">' % icon('sort') + toc + '</div>')
+    chunked = bool(live and (len(blocks) > CHUNK_BLOCKS or sum(len(b) for b in blocks) > CHUNK_BYTES))
     attrs = ' data-page="%s" data-state="/api/state?page=%s" data-sig="%s"' % (s.page, s.page, state) if live else ''
     if not mode.standalone:
         attrs += ' data-served="1"'
+    if chunked:
+        attrs += ' data-chunked="1"'
     attrs += ' data-src="%s"' % providers.get(src).key
     head_html = ''.join(['<header class="head"><div class="crumbs">', crumbs, '</div><h1>', esc(c['title']), '</h1><div class="facts">',
                          ''.join(facts), '</div>', changed_files(c, s.cwd), subagents_panel(info, mode), '</header>'])
@@ -824,11 +860,25 @@ def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=
     top = ''.join([head(c['title'], mode.standalone), '<body class="session"', attrs, '>', SPRITE,
                    '<div class="progress"></div><div class="layout"><nav>', nav, '</nav><main><div class="page">', bar])
     return {'title': c['title'], 'sig': state, 'top': top, 'head': head_html, 'toc': toc, 'blocks': blocks, 'keys': r.keys,
-            'info': info or None, 'standalone': mode.standalone, 'turn_cache': getattr(r, 'turn_cache', None)}
+            'anchors': r.anchors, 'chunked': chunked, 'info': info or None, 'standalone': mode.standalone,
+            'turn_cache': getattr(r, 'turn_cache', None)}
 
 
 def session_html(v):
-    return ''.join([v['top'], v['head'], '<div id="flow">', '\n'.join(v['blocks']), '</div></div></main></div>',
+    if v.get('chunked'):
+        parts, used = [], 0
+        bks, ks, ancs = v['blocks'], v['keys'], v.get('anchors') or ()
+        for i, b in enumerate(bks):
+            if i < INIT_MIN or (i < INIT_MAX and used + len(b) <= INIT_BUDGET):
+                parts.append(b)
+                used += len(b)
+            else:
+                anc = ancs[i] if i < len(ancs) else ''
+                parts.append(slot_html(i, ks[i], anc, _est_block_height(b)))
+        flow_html = '\n'.join(parts)
+    else:
+        flow_html = '\n'.join(v['blocks'])
+    return ''.join([v['top'], v['head'], '<div id="flow">', flow_html, '</div></div></main></div>',
                     embed('info', v['info']) if v['info'] else '', scripts('session', v['standalone']), '</body></html>'])
 
 

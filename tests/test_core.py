@@ -870,6 +870,67 @@ class SearchAndDetailsTest(Case):
         self.assertAlmostEqual(st['total']['cost'], u['cost'], places=8)
         self.assertAlmostEqual(st['top'][0]['cost'], u['cost'], places=8)
 
+    def test_chunked_long_session_slots_api_chunk_and_api_find(self):
+        # 构造 70 轮会话（超过 CHUNK_BLOCKS=60），含工具调用、思考过程与压缩摘要
+        recs = []
+        prev = None
+        for i in range(70):
+            u_id, a_id, r_id, f_id = 'u%03d' % i, 'a%03d' % i, 'r%03d' % i, 'f%03d' % i
+            recs.append(user(u_id, prev, '第 %d 轮提问%s' % (i + 1, ' 特殊关键词Alpha' if i == 55 else ''), i * 4 + 1, 'long0001'))
+            recs.append(asst(a_id, u_id, [
+                {'type': 'thinking', 'thinking': '第 %d 轮内部推理%s' % (i + 1, ' 仅思考可见Beta' if i == 40 else '')},
+                {'type': 'tool_use', 'id': 'call_%d' % i, 'name': 'Edit',
+                 'input': {'file_path': 'C:/work/proj/f%d.py' % i, 'old_string': 'a', 'new_string': 'b'}}],
+                i * 4 + 2, 'long0001'))
+            recs.append(user(r_id, a_id, [{'type': 'tool_result', 'tool_use_id': 'call_%d' % i, 'content': 'ok'}],
+                             i * 4 + 3, 'long0001'))
+            recs.append(asst(f_id, r_id, '第 %d 轮最终答复%s' % (i + 1, ' 结果关键词Gamma' if i == 62 else ''),
+                             i * 4 + 4, 'long0001'))
+            prev = f_id
+        # 追加一条压缩摘要验证 lazy-b 包裹
+        recs.append(user('sum1', prev, '这是一段很长的上下文压缩摘要正文', 300, 'long0001', isCompactSummary=True))
+        self.write('long0001', recs)
+        cat = self.open()
+        s = [x for x in cat.sessions if x.id == 'file_long0001'][0]
+        v = self.app.view(s)
+        self.assertTrue(v['chunked'])
+        self.assertEqual(len(v['anchors']), len(v['blocks']))
+        html_srv = self.app.session_html(s)
+        self.assertIn('data-chunked="1"', html_srv)
+        self.assertIn('<div class="slot" data-k="', html_srv)
+        self.assertIn('data-a="m-u055"', html_srv)
+        # 初始页面只内联前段，第 60 轮正文暂不出现在首屏 HTML 中
+        self.assertNotIn('结果关键词Gamma', html_srv)
+        # 离线导出不启用分块，完整包含全部轮次与压缩摘要正文
+        exported = export_html(cat, s)
+        self.assertNotIn('data-chunked="1"', exported)
+        self.assertNotIn('<div class="slot"', exported)
+        self.assertIn('结果关键词Gamma', exported)
+        self.assertIn('这是一段很长的上下文压缩摘要正文', exported)
+        # /api/chunk 按范围与按锚点精准返回
+        get = self.serve()
+        st1, b1, _ = get('/api/chunk?page=%s&start=50&end=58' % s.page)
+        self.assertEqual(st1, 200)
+        j1 = json.loads(b1)
+        self.assertEqual((j1['start'], len(j1['blocks'])), (50, 8))
+        self.assertIn('特殊关键词Alpha', ''.join(j1['blocks']))
+        st2, b2, _ = get('/api/chunk?page=%s&anchor=t-a062' % s.page)
+        self.assertEqual(st2, 200)
+        j2 = json.loads(b2)
+        self.assertGreaterEqual(j2['bi'], 60)
+        self.assertIn('id="t-a062"', ''.join(j2['blocks']))
+        self.assertIn('结果关键词Gamma', ''.join(j2['blocks']))
+        # 压缩摘要在服务端块内被 lazy-b 包裹
+        st3, b3, _ = get('/api/chunk?page=%s&anchor=m-sum1' % s.page)
+        self.assertIn('<template class="lazy-b"><div class="body">', ''.join(json.loads(b3)['blocks']))
+        # /api/find 遵守 full / chat / result 视图范围
+        f_full = json.loads(get('/api/find?page=%s&q=Beta&view=full' % s.page)[1])
+        f_chat = json.loads(get('/api/find?page=%s&q=Beta&view=chat' % s.page)[1])
+        f_res = json.loads(get('/api/find?page=%s&q=Gamma&view=result' % s.page)[1])
+        self.assertEqual(f_full['total'], 1)
+        self.assertEqual(f_chat['total'], 0)
+        self.assertEqual(f_res['total'], 1)
+
 
 class MarkdownTest(unittest.TestCase):
     def test_html_in_messages_is_escaped(self):
