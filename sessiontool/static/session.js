@@ -511,6 +511,11 @@
     return { changed: true, text: more > 0 ? '已更新 · 新增 ' + more + ' 轮对话' : '已更新到最新内容',
       action: end ? null : { action: '跳到最新', run: ST.actions.end } };
   }
+  ST.actions.reload = function () {
+    var u = new URL(location.href);
+    u.searchParams.set('fresh', '1');
+    location.href = u.toString();
+  };
   ST.setPull(function (fresh) {
     return fetch('/api/blocks' + (fresh ? '?fresh=1' : ''), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },

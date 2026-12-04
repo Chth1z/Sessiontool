@@ -274,8 +274,10 @@ class ServerMode:
     """工具详情和图片留给浏览器按需向本地服务请求。"""
     standalone = False
 
-    def __init__(self, agents=()):
+    def __init__(self, agents=(), labels=None, from_agent=None):
         self.agents = agents
+        self.labels = labels or {}
+        self.from_agent = from_agent or ''
 
     def image(self, ref):               # 你发的图片
         return '/img/' + ref
@@ -291,7 +293,13 @@ class ServerMode:
         return '/sent/' + ref if os.path.isfile(path) else ''
 
     def agent(self, agent_id):
-        return '/agent/' + quote(agent_id, safe='') if agent_id in self.agents else ''
+        if agent_id not in self.agents:
+            return ''
+        q = ('?from=' + quote(self.from_agent, safe='')) if self.from_agent and self.from_agent != agent_id else ''
+        return '/agent/' + quote(agent_id, safe='') + q
+
+    def agent_label(self, agent_id):
+        return self.labels.get(agent_id, '')
 
     def tool_body(self, t):
         return '<div class="tc"></div>'
@@ -383,11 +391,17 @@ class Renderer:
         ag_ids = t.get('agents') or ([t['agent']] if t.get('agent') else [])
         subs = [(aid, self.mode.agent(aid)) for aid in ag_ids]
         subs = [(aid, u) for aid, u in subs if u]
+        get_lbl = getattr(self.mode, 'agent_label', None)
         if len(subs) == 1:
-            badges += '<a class="badge go" href="%s">查看子代理的过程 →</a>' % subs[0][1]
+            aid, u = subs[0]
+            lbl = get_lbl(aid) if get_lbl else ''
+            text = ('查看子代理（%s）→' % esc(lbl[:24])) if lbl else '查看子代理的过程 →'
+            badges += '<a class="badge go" href="%s" title="%s">%s</a>' % (u, esc(lbl or aid), text)
         elif len(subs) > 1:
-            for k, (_, u) in enumerate(subs, 1):
-                badges += '<a class="badge go" href="%s">子代理 %d →</a>' % (u, k)
+            for k, (aid, u) in enumerate(subs, 1):
+                lbl = get_lbl(aid) if get_lbl else ''
+                text = esc(lbl[:20]) if lbl else ('子代理 %d' % k)
+                badges += '<a class="badge go" href="%s" title="%s">%s →</a>' % (u, esc(lbl or aid), text)
         hint = short_path(t['hint'], self.cwd) if looks_like_path(t['hint']) else t['hint']
         attrs = self.anchor('t-', t['u']) + (' data-r="%s"' % t['ru'] if t['ru'] else '') + self.mode.tool_attrs(t)
         return ('<details class="tool"%s><summary><code>%s</code><span class="hint" title="%s">%s</span>%s</summary>%s</details>'
@@ -428,7 +442,12 @@ class Renderer:
                     % (self.anchor('m-', it['u']), fmt(it['ts'], '%H:%M'), md(it['text'])))
         if k == 'compact':
             how = {'auto': '自动', 'manual': '手动'}.get(it['trigger'], '')
-            size = '（%s → %s tokens）' % (tokens(it['pre']), tokens(it['post'])) if it.get('pre') else ''
+            if it.get('pre') and it.get('post') is not None:
+                size = '（%s → %s tokens）' % (tokens(it['pre']), tokens(it['post']))
+            elif it.get('pre'):
+                size = '（%s tokens）' % tokens(it['pre'])
+            else:
+                size = ''
             return self.line('上下文已%s压缩%s' % (how, size), it['ts'])
         if k == 'note':
             lead = next((ln.strip()[:80] for ln in (it['text'] or '').splitlines() if ln.strip()), '')
@@ -488,7 +507,11 @@ class Renderer:
             None if (not main or t.get('mark')) else self.cost(starts[i], next((x for x in starts[i + 1:] if x), None))
             for i, t in enumerate(turns)
         ]
-        can_reuse = bool(main and cache and cache.get('agents') == len(getattr(self.mode, 'agents', ())))
+        get_lbl = getattr(self.mode, 'agent_label', None)
+        ref_agents = sorted({aid for it in items if it['kind'] == 'tools' for x in it['tools']
+                             for aid in (x.get('agents') or ([x['agent']] if x.get('agent') else ()))})
+        agents_sig = tuple((aid, self.mode.agent(aid), get_lbl(aid) if get_lbl else '') for aid in ref_agents)
+        can_reuse = bool(main and cache and cache.get('agents_sig') == agents_sig)
         c_turns, c_costs, c_sdays, c_edays, c_blocks, c_keys, c_tocs, c_ids = [], [], [], [], [], [], [], []
         prev_turns = cache['turns'] if can_reuse else ()
         reuse_ok = can_reuse
@@ -552,7 +575,7 @@ class Renderer:
                 c_ids.append(ids_i)
         if main:
             self.turn_cache = {
-                'agents': len(getattr(self.mode, 'agents', ())), 'turns': c_turns, 'costs': c_costs,
+                'agents_sig': agents_sig, 'turns': c_turns, 'costs': c_costs,
                 'sdays': c_sdays, 'edays': c_edays, 'blocks': c_blocks, 'keys': c_keys, 'tocs': c_tocs, 'ids': c_ids,
             }
         return out
@@ -611,7 +634,7 @@ def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=
     parent: (页面编号, 标题)，仅复刻的会话有。state: 内容指纹，页面据此实时更新。
     back: (地址, 文字)，子代理页用它回到调用它的会话。info: 详情面板的数据。"""
     src = getattr(s, 'src', 'claude') or 'claude'
-    r = Renderer(mode, s.cwd, src, None if back else c.get('spend'))
+    r = Renderer(mode, s.cwd, src, c.get('spend'))
     blocks = r.conversation(c['items'], cache=cache)
     live = not mode.standalone and not back         # 有本地服务可问、并且是一个真正的会话
     info = info or {}
@@ -629,13 +652,19 @@ def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=
     if getattr(s, 'model', ''):
         facts.append('<span>%s%s</span>' % (esc(model_name(s.model)), ' · ' + esc(s.effort) if s.effort else ''))
     u = c.get('usage')
-    if u and u['n'] and not back:
+    if u and u['n']:
         facts.append('<span class="spent" title="%s">%s</span>' % (esc(usage_tip(u)), cost_text(u)))
     if info:
         facts.append('<button type="button" class="linkish" data-act="info">详情</button>')
     crumbs = '<span class="proj" title="%s"><i style="background:hsl(%d 55%% 55%%)"></i>%s</span>' % (esc(s.cwd), hue(s.proj), esc(s.proj))
     crumbs += acct_chip(info.get('account'))
     crumbs += src_badge(src)
+    if info.get('is_agent'):
+        crumbs += '<span class="badge">子代理</span>'
+        if info.get('agent_state') == 'running':
+            crumbs += '<span class="badge">运行中</span>'
+        elif info.get('agent_state') in ('killed', 'finished'):
+            crumbs += '<span class="badge">已结束</span>'
     if parent:
         crumbs += '<span class="badge">复刻自 %s</span>' % (
             esc(parent[1]) if mode.standalone else '<a href="/s/%s">%s</a>' % (parent[0], esc(parent[1])))
@@ -654,6 +683,8 @@ def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=
         more += ('<a href="/export/%s.html">导出 HTML<small>单个文件，可离线打开</small></a>'
                  '<a href="/export/%s.html?images=1">导出 HTML（含截图）<small>文件可能很大</small></a>'
                  '<a href="/export/%s.md">导出 Markdown<small>只有对话文字</small></a>' % (s.page, s.page, s.page))
+    elif back and not mode.standalone:
+        tools = ibutton('refresh', '立刻重读磁盘', ' data-act="reload"') + tools
     more += '<button type="button" data-act="keys">键盘快捷键<small>按 ? 也可以打开</small></button>'
     search = ''
     if not mode.standalone:
@@ -829,7 +860,7 @@ def stats_page(sessions, state=''):
 def session_markdown(s, c):
     who = providers.get(getattr(s, 'src', 'claude')).name
     out = ['# %s\n' % c['title'],
-           '%s　·　%s → %s　·　你 %d 条 / %s %d 段\n' % (s.cwd, fmt(c['first']), fmt(c['last']), c['n_user'], who, c['n_asst'])]
+           '%s　·　%s → %s　·　你 %d 条 / %s %d 段\n' % (s.cwd or s.proj, fmt(c['first']), fmt(c['last']), c['n_user'], who, c['n_asst'])]
 
     def walk(items):
         for it in items:

@@ -5,9 +5,11 @@
   var $ = ST.$, el = ST.el, ibtn = ST.ibtn;
 
   var PERMISSION = {
-    'default': '每次询问', acceptEdits: '自动接受编辑', plan: '计划模式', auto: '自动判断', bypassPermissions: '跳过权限确认',
+    'default': '每次询问', normal: '每次询问', acceptEdits: '自动接受编辑', plan: '计划模式', auto: '自动判断',
+    bypassPermissions: '跳过权限确认', dontAsk: '静默拒绝',
     never: '从不询问', 'on-request': '需要时询问', 'on-failure': '失败时询问', untrusted: '不受信任的命令要询问',
-    granular: '细粒度审批', suggest: '建议模式', 'auto-edit': '自动接受编辑', 'full-auto': '全自动'
+    granular: '细粒度审批', suggest: '建议模式', 'auto-edit': '自动接受编辑', 'full-auto': '全自动',
+    'read-only': '只读', 'workspace-write': '工作区可写', 'danger-full-access': '完全访问'
   };
   var STATUS = { completed: '已完成', review_ready: '等你过目', blocked: '受阻', in_progress: '进行中', needs_input: '等你处理', failed: '失败' };
   var ORIGIN = {
@@ -52,9 +54,12 @@
     tags.appendChild(el('span', 'badge', d.proj));
     if (d.account) tags.appendChild(ST.acctChip(d.account));
     tags.appendChild(el('span', 'badge ' + p.badge, p.name));
+    if (d.is_agent) tags.appendChild(el('span', 'badge', '子代理'));
+    if (d.agent_state === 'running') tags.appendChild(el('span', 'badge', '运行中'));
+    if (d.agent_state === 'killed' || d.agent_state === 'finished') tags.appendChild(el('span', 'badge', '已结束'));
     if (d.parent) tags.appendChild(el('span', 'badge', '复刻'));
     if (d.archived) tags.appendChild(el('span', 'badge', '已归档'));
-    if (d.orphan) tags.appendChild(el('span', 'badge', '不在应用列表中'));
+    if (d.orphan && !d.is_agent) tags.appendChild(el('span', 'badge', '不在应用列表中'));
     t.appendChild(tags);
     b.appendChild(t);
     if (d.status) {
@@ -72,9 +77,10 @@
 
     var s = ST.section(b, '标识');
     if (d.id) s.appendChild(ST.field('应用会话 ID', d.id, { hint: '在 Claude 里提到这个会话时用它' }));
-    s.appendChild(ST.field(p.idLabel, d.cli, { hint: p.idHint }));
+    if (d.cli) s.appendChild(ST.field(d.is_agent ? '子代理 ID' : p.idLabel, d.cli, { hint: d.is_agent ? '' : p.idHint }));
+    if (d.agent_path) s.appendChild(ST.field('子代理路径', d.agent_path));
     d.files.filter(function (f) { return !f.current; }).forEach(function (f) { s.appendChild(ST.field('更早的记录 ID', f.id)); });
-    s.appendChild(ST.field('恢复命令', d.resume, { hint: '在终端里的项目文件夹下运行' }));
+    if (d.resume) s.appendChild(ST.field('恢复命令', d.resume, { hint: '在终端里的项目文件夹下运行' }));
     if (d.link) s.appendChild(ST.field('应用链接', d.link));
 
     if (d.account || d.org || d.store) {
@@ -98,8 +104,9 @@
     if (d.usage && d.usage.n) usageSection(b, d.usage, d.agents);
 
     s = ST.section(b, '模型与设置');
-    ST.pairs(s, [['当前模型', d.model], ['推理强度', d.effort], [p.permLabel, PERMISSION[d.permission] || d.permission],
-      ['完成的轮数', d.turns != null ? String(d.turns) : ''], ['写入过的分支', (d.branches || []).join('、')]]);
+    var modelShow = d.model_name && d.model && d.model_name !== d.model ? d.model_name + '（' + d.model + '）' : (d.model_name || d.model);
+    ST.pairs(s, [['当前模型', modelShow], ['推理强度', d.effort], [p.permLabel, PERMISSION[d.permission] || d.permission],
+      ['子代理角色', d.agent_role], ['完成的轮数', d.turns != null ? String(d.turns) : ''], ['写入过的分支', (d.branches || []).join('、')]]);
 
     s = ST.section(b, '数量');
     var c = d.counts;
@@ -130,7 +137,9 @@
       if (d.last_prompt && d.last_prompt !== d.first_prompt) s.appendChild(ST.field('最近一条', d.last_prompt, { plain: true, copy: false }));
     }
 
-    var rel = (d.parent ? [['复刻自', d.parent]] : []).concat((d.children || []).map(function (x) { return ['它的复刻', x]; }));
+    var rel = (d.owner ? [['所属会话', d.owner]] : [])
+      .concat(d.parent ? [['复刻自', d.parent]] : [])
+      .concat((d.children || []).map(function (x) { return ['它的复刻', x]; }));
     if (rel.length) {
       s = ST.section(b, '相关会话');
       rel.forEach(function (r) {
@@ -143,15 +152,21 @@
     }
     if (d.subagents && d.subagents.length) {
       s = ST.section(b, '子代理（' + d.subagents.length + '）');
+      var agFrom = d.is_agent && d.cli ? '?from=' + encodeURIComponent(d.cli) : '';
       d.subagents.forEach(function (ag) {
+        var meta = [];
+        if (ag.model) meta.push(ag.model);
+        if (ag.state === 'running') meta.push('运行中');
+        else if (ag.state === 'killed' || ag.state === 'finished') meta.push('已结束');
+        var label = meta.length ? ag.name + ' · ' + meta.join(' · ') : ag.name;
         if (ST.live) {
           var a = el('a', 'rel');
-          a.href = '/agent/' + encodeURIComponent(ag.id);
+          a.href = '/agent/' + encodeURIComponent(ag.id) + agFrom;
           a.appendChild(el('small', null, ag.id.slice(0, 8)));
-          a.appendChild(el('span', null, ag.name));
+          a.appendChild(el('span', null, label));
           s.appendChild(a);
         } else {
-          s.appendChild(el('div', 'rel', ag.name));
+          s.appendChild(el('div', 'rel', label));
         }
       });
     }

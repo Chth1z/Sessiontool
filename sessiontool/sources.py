@@ -192,7 +192,7 @@ class Sources:
         self._manifests = _FileCache()
         self._manifests_agg = _StampCache({})
         self._sidecars = _FileCache()
-        self._sidecars_agg = _StampCache(({}, {}))
+        self._sidecars_agg = _StampCache(({}, {}, {}))
         self._threads = _StampCache({})
         self._gemini = _StampCache({})
         self._gemini_projects = _StampCache({})
@@ -320,9 +320,9 @@ class Sources:
         return self._manifests_agg.load_stamped(stamp, build)
 
     def claude_sidecars(self):
-        """Claude Code CLI 的旁路状态：(后台任务 {sessionId: {name, state}}, 自定义标题 {sessionId: title})。
+        """Claude Code CLI 的旁路状态：(后台任务 {sessionId: {name, state}}, 自定义标题 {sessionId: title}, 子代理元信息 {agentId: dict})。
         在 claude agents 里按 Ctrl+X（或 claude rm）删除后台会话时，jobs/<jobId>/state.json 会被删掉，但 .jsonl 原样保留。"""
-        job_files, title_files = [], []
+        job_files, title_files, agent_meta_files = [], [], []
         jit = _scandir(self.jobs)
         if jit is not None:
             with jit:
@@ -359,12 +359,25 @@ class Sources:
                             info = _stat_file(tp)
                             if info is not None:
                                 title_files.append((tp, (info[1], info[0]), e.name))
+                            sit = _scandir(os.path.join(e.path, 'subagents'))
+                            if sit is not None:
+                                with sit:
+                                    for se in sit:
+                                        try:
+                                            if se.name.endswith('.meta.json') and se.is_file(follow_symlinks=False):
+                                                st = se.stat(follow_symlinks=False)
+                                                aid = re.sub(r'^agent-', '', se.name[:-10])
+                                                agent_meta_files.append((se.path, (st.st_mtime_ns, st.st_size), aid))
+                                        except OSError:
+                                            continue
         job_files.sort()
         title_files.sort()
-        stamp = (tuple(job_files), tuple((p, st) for p, st, _ in title_files))
+        agent_meta_files.sort()
+        stamp = (tuple(job_files), tuple((p, st) for p, st, _ in title_files),
+                 tuple((p, st) for p, st, _ in agent_meta_files))
 
         def build():
-            jobs, titles, seen = {}, {}, set()
+            jobs, titles, agent_metas, seen = {}, {}, {}, set()
             for p, st in job_files:
                 seen.add(p)
                 r = self._sidecars.get(p, read_json, st)
@@ -375,8 +388,18 @@ class Sources:
                 r = self._sidecars.get(p, read_json, st)
                 if isinstance(r, dict) and 'customTitle' in r:
                     titles[sid] = str(r.get('customTitle') or '').strip()
+            for p, st, aid in agent_meta_files:
+                seen.add(p)
+                r = self._sidecars.get(p, read_json, st)
+                if isinstance(r, dict):
+                    agent_metas[aid] = {
+                        'description': str(r.get('description') or '').strip(),
+                        'agentType': str(r.get('agentType') or '').strip(),
+                        'model': str(r.get('model') or '').strip(),
+                        'finished': bool(r.get('finished')),
+                    }
             self._sidecars.prune(seen)
-            return jobs, titles
+            return jobs, titles, agent_metas
 
         return self._sidecars_agg.load_stamped(stamp, build)
 
@@ -490,12 +513,16 @@ class Sources:
                                 if isinstance(ts, dict):
                                     if ts.get('parent_thread_id'):
                                         cur.setdefault('_parent', ts['parent_thread_id'])
+                                    if isinstance(ts.get('agent_path'), str) and ts['agent_path'].strip():
+                                        cur.setdefault('_agent_path', ts['agent_path'].strip())
                                     lbl = ts.get('agent_nickname') or ts.get('agent_role') or (
                                         str(ts.get('agent_path') or '').rsplit('/', 1)[-1])
                                     if lbl:
                                         cur.setdefault('_agent_name', str(lbl).strip())
                             if r.get('attached_thread_parent_id'):
                                 cur.setdefault('_parent', r['attached_thread_parent_id'])
+                            if isinstance(r.get('agent_path'), str) and r['agent_path'].strip():
+                                cur.setdefault('_agent_path', r['agent_path'].strip())
                             if not cur.get('_agent_name'):
                                 lbl = r.get('agent_nickname') or r.get('agent_role') or (
                                     str(r.get('agent_path') or '').rsplit('/', 1)[-1])
@@ -599,7 +626,9 @@ class Sources:
                 for s in d.get('samples') or [] if isinstance(d, dict) else []:
                     u = s.get('u') if isinstance(s, dict) else None
                     if isinstance(u, dict) and s.get('org') and isinstance(s.get('t'), (int, float)):
-                        out.add((s['org'], int(s['t']), u.get('fh'), u.get('sd')))
+                        fh, sd = u.get('fh'), u.get('sd')
+                        if fh is not None or sd is not None:
+                            out.add((s['org'], int(s['t']), fh, sd))
             return sorted(out, key=lambda x: x[1])
 
         return self._plan_usage.load(paths, build)

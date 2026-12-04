@@ -167,12 +167,23 @@ def find_abandoned(recs, links):
     return dead
 
 
-def assemble(recs, links, own_ids, forked, has_branches=True):
+def assemble(recs, links, own_ids, forked, has_branches=True, resolve_agent=None):
     """按时间排好的记录 → 页面条目。线性来源（Codex / Gemini）没有改写分叉，直接跳过分叉图扫描。"""
     dead = find_abandoned(recs, links) if has_branches and links else {}
     items, tools = [], {}
     target, branch = items, None
     n_user, marked = 0, not forked
+
+    def norm_agents(raw):
+        out = []
+        for x in raw:
+            if not isinstance(x, str) or not x:
+                continue
+            v = resolve_agent(x) if resolve_agent else x
+            if v and v not in out:
+                out.append(v)
+        return out
+
     for r in recs:
         b = dead.get(r['uuid'])
         if b != branch:
@@ -209,9 +220,15 @@ def assemble(recs, links, own_ids, forked, has_branches=True):
                 elif blk[0] == 'res':
                     tu = tools.get(blk[1])
                     if tu:
-                        agents = list(blk[9]) if len(blk) > 9 and isinstance(blk[9], list) else ([blk[8]] if blk[8] else [])
+                        raw_res = list(blk[9]) if len(blk) > 9 and isinstance(blk[9], list) else ([blk[8]] if blk[8] else [])
+                        res_ags = norm_agents(raw_res)
+                        merged = list(res_ags)
+                        for x in tu.get('agents') or ():
+                            if x not in merged:
+                                merged.append(x)
+                        ag0 = merged[0] if merged else None
                         tu.update(res='%s.%d' % (ref, blk[2]), preview=blk[3], size=blk[4], error=blk[6], ru=u,
-                                  imgs=['%s.%d.%d' % (ref, blk[2], j) for j in blk[5]], local=blk[7], agent=blk[8], agents=agents)
+                                  imgs=['%s.%d.%d' % (ref, blk[2], j) for j in blk[5]], local=blk[7], agent=ag0, agents=merged)
                         tu['nimg'] = len(tu['imgs']) + len(tu['local'])
             if d.get('meta'):
                 continue
@@ -236,9 +253,13 @@ def assemble(recs, links, own_ids, forked, has_branches=True):
                     target.append({'kind': 'think', 'ts': ts, 'text': blk[1]})
                 elif blk[0] == 'use':
                     extra = blk[5] or {}
+                    raw_use = list(extra.get('agent_refs') or ())
+                    if extra.get('agent_ref'):
+                        raw_use.insert(0, extra['agent_ref'])
+                    use_ags = norm_agents(raw_use)
                     tu = {'name': blk[2], 'hint': blk[3], 'use': '%s.%d' % (ref, blk[4]), 'res': None, 'preview': '',
-                          'size': 0, 'nimg': 0, 'error': False, 'u': u, 'ru': '', 'imgs': [], 'local': [], 'agent': None,
-                          'agents': [], 'paths': extra.get('paths')}
+                          'size': 0, 'nimg': 0, 'error': False, 'u': u, 'ru': '', 'imgs': [], 'local': [],
+                          'agent': use_ags[0] if use_ags else None, 'agents': use_ags, 'paths': extra.get('paths')}
                     tools[blk[1]] = tu
                     if 'files' in extra:        # 发给你的文件单独成一条，不埋在工具调用里
                         target.append({'kind': 'sent', 'ts': ts, 'u': u, 'caption': extra['caption'],
@@ -369,6 +390,7 @@ class Catalog:
         self.inputs = None
         self._build_ver = 0
         self.sessions, self.by_page, self.by_cli, self.owner, self.agents, self.agent_labels, self.accounts = [], {}, {}, {}, {}, {}, {}
+        self.agent_meta, self.agent_paths, self.agent_file_owner = {}, {}, {}
         self._merged, self._content = _LRU(), _LRU()
         self._summaries = {}
         self._disk_cache = None
@@ -391,20 +413,36 @@ class Catalog:
             self.checked = time.time()
             return changed
 
-    def _build(self, apps, threads, hints, sidecars=({}, {}), gemini_meta=None, gemini_projs=None):
-        jobs, custom_titles = sidecars
+    def _build(self, apps, threads, hints, sidecars=({}, {}, {}), gemini_meta=None, gemini_projs=None):
+        jobs, custom_titles, agent_metas = (sidecars + ({},))[:3]
         gemini_meta, gemini_projs = gemini_meta or {}, gemini_projs or {}
         nonempty = self.index.nonempty_files()
         files, codex_files, gemini_files, agents_of = {}, [], [], collections.defaultdict(list)
-        self.agents, self.agent_labels = {}, {}
+        self.agents, self.agent_labels, self.agent_meta, self.agent_paths = {}, {}, {}, collections.defaultdict(dict)
         for f in self.index.files():
             if f['src'] == 'codex':
                 codex_files.append(f)
             elif f['src'] == 'gemini':
                 gemini_files.append(f)
             elif is_agent_file(f['path']):     # 子代理的记录不是独立会话，按编号挂到调用它的地方
-                self.agents[re.sub(r'^agent-', '', f['cli'])] = f
+                aid = re.sub(r'^agent-', '', f['cli'])
+                self.agents[aid] = f
                 agents_of[os.path.basename(os.path.dirname(os.path.dirname(f['path'])))].append(f)
+                fctx = json.loads(f['ctx'] or '{}')
+                am = agent_metas.get(aid) or {}
+                lbl = (am.get('description') or fctx.get('agent_name') or am.get('agentType') or '').strip()
+                if lbl:
+                    self.agent_labels[aid] = lbl
+                self.agent_meta[aid] = {
+                    'model': fctx.get('model') or am.get('model') or '',
+                    'effort': fctx.get('effort') or '',
+                    'state': 'finished' if am.get('finished') else '',
+                    'role': am.get('agentType') or '',
+                    'path': '',
+                    'origin': fctx.get('entrypoint') or '',
+                    'version': fctx.get('version') or '',
+                    'ts': fctx.get('ts') or '',
+                }
             else:
                 files[f['cli']] = f
 
@@ -427,13 +465,14 @@ class Catalog:
         self._accounts(sessions.values(), *hints)
         self.sessions = list(sessions.values())
         self.by_page = {s.page: s for s in self.sessions}
-        self.owner, self.by_cli = {}, {}
+        self.owner, self.by_cli, self.agent_file_owner = {}, {}, {}
         for s in sorted(self.sessions, key=lambda s: s.created):
             for f in s.files:
                 self.owner.setdefault(f['id'], s)
             for i in s.cli_ids:
                 self.by_cli.setdefault(i, s)
             for a in s.agent_files:
+                self.agent_file_owner.setdefault(a['id'], s)
                 if a['src'] in ('gemini', 'codex'):
                     self.by_cli.setdefault(a['cli'], s)
         self._build_ver += 1
@@ -526,6 +565,24 @@ class Catalog:
                 lbl = (t.get('_agent_name') or ctx.get('agent_name') or t.get('name') or '').strip()
                 if lbl:
                     self.agent_labels[tid] = lbl
+                apath = (t.get('_agent_path') or ctx.get('agent_path') or '').strip()
+                if apath:
+                    self.agent_paths[anc][apath.lower()] = tid
+                    short = apath.rsplit('/', 1)[-1].lower()
+                    if short:
+                        self.agent_paths[anc].setdefault(short, tid)
+                if lbl:
+                    self.agent_paths[anc].setdefault(lbl.lower(), tid)
+                self.agent_meta[tid] = {
+                    'model': t.get('model') or ctx.get('model') or '',
+                    'effort': t.get('reasoning_effort') or ctx.get('effort') or '',
+                    'state': '',
+                    'role': ctx.get('agent_role') or t.get('agent_role') or '',
+                    'path': apath,
+                    'origin': ctx.get('origin') or t.get('originator') or '',
+                    'version': ctx.get('version') or t.get('cli_version') or '',
+                    'ts': ctx.get('ts') or '',
+                }
             else:
                 codex_roots.append((f, ctx, tid, t))
         for f, ctx, tid, t in codex_roots:
@@ -552,12 +609,13 @@ class Catalog:
 
     def _build_gemini(self, sessions, gemini_files, gemini_meta, gemini_projs, agents_of, nonempty, page):
         gemini_by_id = {f['cli']: f for f in gemini_files}
+        gemini_ctxs = {f['cli']: json.loads(f['ctx'] or '{}') for f in gemini_files}
         gemini_roots = []
         for f in gemini_files:
             cid = f['cli']
             cur, anc, seen_p = cid, None, {cid}
             for _ in range(8):
-                pid = (gemini_meta.get(cur) or {}).get('parent_conversation_id') or ''
+                pid = (gemini_meta.get(cur) or {}).get('parent_conversation_id') or (gemini_ctxs.get(cur) or {}).get('parent') or ''
                 if not pid or pid in seen_p:
                     break
                 seen_p.add(pid)
@@ -568,9 +626,24 @@ class Catalog:
                 self.agents[cid] = f
                 agents_of[anc].append(f)
                 m = gemini_meta.get(cid) or {}
-                lbl = (m.get('agent_name') or m.get('title') or '').strip()
+                fctx = gemini_ctxs.get(cid) or {}
+                lbl = (m.get('agent_name') or fctx.get('subagent_type') or m.get('title') or '').strip()
                 if lbl:
                     self.agent_labels[cid] = lbl
+                is_cli = (m.get('source') == 'CORTEX_TRAJECTORY_SOURCE_CLI'
+                          or '/antigravity-cli/' in f['path'].replace('\\', '/').lower())
+                g_state = ('running' if m.get('status') == 'CASCADE_RUN_STATUS_RUNNING'
+                           else 'killed' if m.get('killed') else '')
+                self.agent_meta[cid] = {
+                    'model': fctx.get('model') or '',
+                    'effort': fctx.get('effort') or '',
+                    'state': g_state,
+                    'role': (m.get('agent_name') or fctx.get('subagent_type') or '').strip(),
+                    'path': '',
+                    'origin': 'antigravity-cli' if is_cli else 'antigravity',
+                    'version': '',
+                    'ts': m.get('last_modified_time') or fctx.get('ts') or '',
+                }
             else:
                 gemini_roots.append(f)
         for f in gemini_roots:
@@ -578,7 +651,7 @@ class Catalog:
             ag_list = agents_of.get(cid, [])
             if f['id'] not in nonempty and not any(a['id'] in nonempty for a in ag_list):
                 continue
-            ctx = json.loads(f['ctx'] or '{}')
+            ctx = gemini_ctxs.get(cid) or {}
             m = gemini_meta.get(cid) or {}
             cwd = ''
             ws = m.get('workspace_uris') or ''
@@ -742,16 +815,17 @@ class Catalog:
                         pass
                 missed.append((s, isig, sig, isig_s, sig_s, key))
             if missed:
-                # 缺失多项时一次性查完整个 usage 表，避免 N 次 GROUP BY SQLite 查询
+                # 缺失多项时一次性查完整个 usage 表（按 file, mid 去重，避免跨会话复刻同 mid 互相挤掉）
                 by_file = None
                 if len(missed) >= 4:
                     by_file = collections.defaultdict(list)
-                    for r in self.index.usage():
+                    for r in self.index.usage_by_file():
                         by_file[r['file']].append(r)
                 to_save = []
                 for s, isig, sig, isig_s, sig_s, key in missed:
                     recs, links = self.merged(s)
-                    items = assemble(recs, links, set(s.cli_ids), bool(s.parent), has_branches=(s.src == 'claude'))
+                    items = assemble(recs, links, set(s.cli_ids), bool(s.parent), has_branches=(s.src == 'claude'),
+                                     resolve_agent=self._agent_resolver(s))
                     st = stats(items, bool(s.parent))
                     rows = self.spend(s, by_file)
                     st['nfiles'] = len(self.lineage(s))
@@ -846,15 +920,52 @@ class Catalog:
                                 'd': json.loads(row['data'])})
         return out
 
+    def _path_map(self, s):
+        if not s:
+            return {}
+        out = {}
+        for cli in s.cli_ids:
+            m = self.agent_paths.get(cli)
+            if m:
+                out.update(m)
+        return out
+
+    def _agent_resolver(self, s):
+        pmap = self._path_map(s)
+        if not pmap:
+            return lambda raw: None if isinstance(raw, str) and raw.startswith('path:') else raw
+
+        def resolve(raw):
+            if not isinstance(raw, str) or not raw:
+                return None
+            if raw.startswith('path:'):
+                p = raw[5:].strip().lower()
+                return pmap.get(p) or pmap.get(p.rsplit('/', 1)[-1])
+            return raw
+
+        return resolve
+
+    def _subagent_row(self, aid):
+        am = self.agent_meta.get(aid) or {}
+        row = {'id': aid, 'name': self.agent_labels.get(aid) or aid[:8]}
+        if am.get('model'):
+            row['model'] = pricing.model_name(am['model']) or am['model']
+        if am.get('state'):
+            row['state'] = am['state']
+        return row
+
     def content(self, s):
         """一个会话整理好的条目、统计和用量，按文件状态缓存。只有子代理的记录变了时，只重算用量。"""
         with self.lock:
             isig, sig, psig = self.signature(s, agents=False), self.signature(s), pricing.signature()
+            paths_sig = tuple(sorted(self._path_map(s).items()))
             c = self._content.get_lru(s.id)
-            if not c or c['isig'] != isig:
+            if not c or c['isig'] != isig or c.get('paths_sig') != paths_sig:
                 recs, links = self.merged(s)
-                items = assemble(recs, links, set(s.cli_ids), bool(s.parent), has_branches=(s.src == 'claude'))
-                c = {'isig': isig, 'sig': None, 'psig': None, 'items': items, 'nfiles': len(self.lineage(s))}
+                items = assemble(recs, links, set(s.cli_ids), bool(s.parent), has_branches=(s.src == 'claude'),
+                                 resolve_agent=self._agent_resolver(s))
+                c = {'isig': isig, 'paths_sig': paths_sig, 'sig': None, 'psig': None,
+                     'items': items, 'nfiles': len(self.lineage(s))}
                 c.update(stats(items, bool(s.parent)))
                 self._content.put_lru(s.id, c)
             if c['sig'] != sig or c.get('psig') != psig:
@@ -878,16 +989,19 @@ class Catalog:
         subagents = []
         for a in s.agent_files:
             aid = re.sub(r'^agent-', '', a['cli'])
-            subagents.append({'id': aid, 'name': self.agent_labels.get(aid) or aid[:8]})
+            subagents.append((aid, self._subagent_row(aid)))
+        subagents.sort(key=lambda kv: (0 if kv[1].get('state') == 'running' else 1,
+                                       str((self.agent_meta.get(kv[0]) or {}).get('ts') or '')))
         return {
             'src': s.src, 'page': s.page, 'title': c['title'], 'id': None if no_app else s.id, 'cli': current,
             'orphan': s.orphan, 'archived': s.archived, 'cwd': s.cwd, 'proj': s.proj,
             'account': self.account(s), 'org': s.org, 'store': s.store, 'version': s.version, 'origin': s.origin,
             'files': [{'id': f['cli'], 'path': f['path'], 'size': f['size'], 'current': f['cli'] == current} for f in s.files],
-            'agents': len(s.agent_files), 'subagents': subagents,
+            'agents': len(s.agent_files), 'subagents': [row for _, row in subagents],
             'created': s.created or None, 'first': c['first'], 'last': c['last'],
-            'model': s.model, 'effort': s.effort, 'permission': s.permission,
-            'turns': s.turns, 'branches': s.branches, 'status': s.status if any(s.status.values()) else None,
+            'model': s.model, 'model_name': pricing.model_name(s.model) if s.model else '', 'effort': s.effort,
+            'permission': s.permission, 'turns': s.turns, 'branches': s.branches,
+            'status': s.status if any(s.status.values()) else None,
             'counts': {'prompts': c['n_user'], 'replies': c['n_asst'], 'tools': c['n_tools'], 'shots': c['n_shots'],
                        'images': c['n_images'], 'sent': c['n_sent'], 'changed': len(c['changed']),
                        'compact': c['n_compact'], 'branch': c['n_branch'], 'records': c['nfiles']},
@@ -899,24 +1013,91 @@ class Catalog:
             'resume': prov.resume_prefix + current}
 
     def agent_content(self, agent_id):
-        """一个子代理自己的对话，整理成和会话一样的条目。没有这份记录时返回 None。"""
+        """一个子代理自己的对话，整理成和会话一样的条目（含用量与单轮费用）。没有这份记录时返回 None。"""
         f = self.agents.get(agent_id)
         if not f:
             return None
         with self.lock:
-            sig = (f['id'], f['off'])
+            owner = self.agent_owner(agent_id)
+            paths_sig = tuple(sorted(self._path_map(owner).items()))
+            sig = (f['id'], f['off'], pricing.signature(), paths_sig)
             c = self._content.get_lru('agent:' + agent_id)
             if c and c['sig'] == sig:
+                c['title'] = '子代理：' + (self.agent_labels.get(agent_id) or c['first_prompt'][:40] or agent_id)
                 return c
             recs = [{'file': r['file'], 'off': r['off'], 'uuid': r['uuid'], 'parent': r['parent'], 'ts': r['ts'] or '',
                      'sid': r['sid'], 'kind': r['kind'], 'd': json.loads(r['data'])}
                     for r in self.index.rows(f['id']) if r['kind'] != 'link']
-            items = assemble(recs, {}, set(), False, has_branches=(f['src'] == 'claude'))
+            items = assemble(recs, {}, set(), False, has_branches=(f['src'] == 'claude'),
+                             resolve_agent=self._agent_resolver(owner))
+            rows = self.index.usage([f['id']])
             c = {'sig': sig, 'items': items, 'nfiles': 1}
             c.update(stats(items))
+            c['usage'] = summary(rows)
+            c['spend'] = [(r['ts'], sum(pricing.row_parts(r) or ()), r['out']) for r in rows]
+            kids = []
+            for it in items:
+                if it['kind'] == 'tools':
+                    for t in it['tools']:
+                        for cid in t.get('agents') or ([t['agent']] if t.get('agent') else ()):
+                            if cid and cid != agent_id and cid in self.agents and cid not in kids:
+                                kids.append(cid)
+            c['child_agents'] = kids
             c['title'] = '子代理：' + (self.agent_labels.get(agent_id) or c['first_prompt'][:40] or agent_id)
             self._content.put_lru('agent:' + agent_id, c)
             return c
+
+    def agent_session(self, agent_id):
+        """构造供子代理详情页渲染用的 Session 对象（补齐模型、推理强度、归属项目与来源）。"""
+        f = self.agents.get(agent_id)
+        if not f:
+            return None
+        owner = self.agent_owner(agent_id)
+        am = self.agent_meta.get(agent_id) or {}
+        c = self.agent_content(agent_id) or {}
+        u = c.get('usage') or {}
+        model = am.get('model') or next((m['model'] for m in u.get('models') or () if m.get('model')), '')
+        effort = am.get('effort') or next((e['effort'] for e in u.get('efforts') or () if e.get('effort')), '')
+        cwd = (owner.cwd if owner else '') or f['cwd'] or ''
+        proj = owner.proj if owner else (project(cwd) if cwd else '子代理')
+        return Session(src=f['src'], id='agent:' + agent_id, page='', cwd=cwd, proj=proj,
+                       model=model, effort=effort, origin=am.get('origin') or (owner.origin if owner else ''),
+                       version=am.get('version') or (owner.version if owner else ''),
+                       account=owner.account if owner else '', size=f['size'])
+
+    def agent_info(self, agent_id):
+        """子代理页详情抽屉用的全部信息。"""
+        f = self.agents.get(agent_id)
+        if not f:
+            return None
+        c = self.agent_content(agent_id)
+        if not c:
+            return None
+        owner = self.agent_owner(agent_id)
+        am = self.agent_meta.get(agent_id) or {}
+        ps = self.agent_session(agent_id)
+        prov = providers.get(f['src'])
+        return {
+            'src': f['src'], 'page': '', 'title': c['title'], 'id': None, 'cli': agent_id,
+            'is_agent': True, 'agent_state': am.get('state') or '', 'agent_role': am.get('role') or '',
+            'agent_path': am.get('path') or '',
+            'orphan': False, 'archived': False, 'cwd': ps.cwd, 'proj': ps.proj,
+            'account': self.account(owner) if owner else None, 'org': owner.org if owner else '',
+            'store': owner.store if owner else '', 'version': ps.version, 'origin': ps.origin,
+            'files': [{'id': f['cli'], 'path': f['path'], 'size': f['size'], 'current': True}],
+            'agents': len(c.get('child_agents') or ()),
+            'subagents': [self._subagent_row(cid) for cid in (c.get('child_agents') or ())],
+            'created': None, 'first': c['first'], 'last': c['last'],
+            'model': ps.model, 'model_name': pricing.model_name(ps.model) if ps.model else '', 'effort': ps.effort,
+            'permission': '', 'turns': None, 'branches': (), 'status': None,
+            'counts': {'prompts': c['n_user'], 'replies': c['n_asst'], 'tools': c['n_tools'], 'shots': c['n_shots'],
+                       'images': c['n_images'], 'sent': c['n_sent'], 'changed': len(c['changed']),
+                       'compact': c['n_compact'], 'branch': c['n_branch'], 'records': 1},
+            'tools': c['tool_counts'][:10], 'usage': c['usage'], 'size': f['size'],
+            'first_prompt': c['first_prompt'], 'last_prompt': c['last_prompt'],
+            'owner': {'page': owner.page, 'title': self.summary(owner)['title']} if owner else None,
+            'parent': None, 'children': [], 'link': None,
+            'resume': (prov.resume_prefix + agent_id) if f['src'] == 'gemini' else ''}
 
     def agent_owner(self, agent_id):
         """子代理属于哪个会话。Claude 放在 <会话>/subagents/ 下；Codex / Gemini 按父会话归属。"""

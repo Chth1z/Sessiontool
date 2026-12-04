@@ -88,7 +88,52 @@ def describe_tool(name, inp):
             return first(body or to)
     if name == 'TaskStop' and inp.get('task_id'):
         return first(inp['task_id'])
-    return tool_hint(inp)
+    if name == 'TaskUpdate':
+        bits = [b for b in (('#' + str(inp['taskId'])) if inp.get('taskId') is not None else '',
+                            str(inp.get('status') or '').strip(),
+                            str(inp.get('subject') or inp.get('activeForm') or '').strip()) if b]
+        if bits:
+            return first(' '.join(bits))
+    if name in ('Mark chapter', 'mcp__ccd_session__mark_chapter'):
+        for k in ('title', 'summary'):
+            v = inp.get(k)
+            if isinstance(v, str) and v.strip():
+                return first(v)
+    if name == 'SubagentHandback':
+        for k in ('message', 'summary'):
+            v = inp.get(k)
+            if isinstance(v, str) and v.strip():
+                return first(v)
+    if name == 'ScheduleWakeup':
+        if inp.get('stop'):
+            return '停止'
+        delay = ('%ss' % inp['delaySeconds']) if inp.get('delaySeconds') is not None else ''
+        reason = str(inp.get('reason') or '').strip()
+        if delay or reason:
+            return first(' · '.join(b for b in (delay, reason) if b))
+    if name == 'mcp__Claude_Browser__javascript_tool':
+        act = str(inp.get('action') or '').strip()
+        txt = next((ln.strip() for ln in str(inp.get('text') or '').splitlines() if ln.strip()), '')
+        if act or txt:
+            return first(': '.join(b for b in (act, txt) if b))
+    if name in ('mcp__Claude_Browser__get_page_text', 'mcp__Claude_Browser__tabs_close', 'mcp__Claude_Browser__tabs_context'):
+        bits = [b for b in (('tab ' + str(inp['tabId'])) if inp.get('tabId') is not None else '',
+                            ('max ' + str(inp['max_chars'])) if inp.get('max_chars') is not None else '') if b]
+        if bits:
+            return first(' · '.join(bits))
+    h = tool_hint(inp)
+    if h:
+        return h
+    for k in ('title', 'subject', 'summary', 'message', 'reason', 'session_id', 'sessionId',
+              'task_id', 'taskId', 'terminal_id', 'name', 'pmids', 'ids', 'citations', 'action', 'id'):
+        v = inp.get(k)
+        if isinstance(v, str) and v.strip():
+            return first(v)
+        if isinstance(v, list) and v:
+            joined = ', '.join(str(x).strip() for x in v[:4] if x is not None and str(x).strip())
+            if joined:
+                return first(joined + (' …' if len(v) > 4 else ''))
+    return ''
 
 
 def parse_record(d, sidechain=False):

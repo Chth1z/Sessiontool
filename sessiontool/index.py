@@ -15,7 +15,7 @@ from . import claude, providers
 from .claude import EMAIL, LOCAL_IMAGE, is_agent_file, parse_record, prompt_blocks, usage as claude_usage
 from .util import HINT_KEYS, flatten_result, is_base64_image, tool_hint
 
-SCHEMA = 12
+SCHEMA = 13
 
 DDL = """
 CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT UNIQUE, src TEXT, cli TEXT, size INT, mtime INT, off INT, guard TEXT,
@@ -312,6 +312,11 @@ class Index:
             return []
         return self.con().execute('SELECT file, %s, MIN(ts) AS ts FROM usage%s GROUP BY mid ORDER BY ts'
                                   % (','.join(c for c in USAGE_COLS if c != 'ts'), where)).fetchall()
+
+    def usage_by_file(self):
+        """按 (文件, 消息编号) 去重后的全部用量行，供批量汇总每个会话自身花费（避免跨会话同 mid 互相挤掉）。"""
+        return self.con().execute('SELECT file, %s, MIN(ts) AS ts FROM usage GROUP BY file, mid ORDER BY ts'
+                                  % ','.join(c for c in USAGE_COLS if c != 'ts')).fetchall()
 
     def quotas(self, src=None):
         """各记录里提取到的额度窗口快照（如 Codex 的 rate_limits）。"""

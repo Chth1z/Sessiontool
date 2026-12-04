@@ -51,7 +51,8 @@ HINT_BY_TOOL = {
     'run_workflow': ('Description', 'ScriptPath'),
     'update_focus': ('focus',),
     'post_message': ('text',),
-    'webview_browser': ('toolSummary', 'url', 'Url'),
+    'webview_browser': ('toolSummary', 'intention', 'observation', 'url', 'Url'),
+    'finish': ('result',),
 }
 EXTRA_HINTS = ('toolSummary', 'Description', 'Path', 'TargetFile', 'AbsolutePath', 'DirectoryPath',
                'CommandLine', 'Query', 'Pattern', 'Prompt', 'Url', 'Message', 'text')
@@ -220,20 +221,51 @@ def conv_db_path(transcript_path):
     return ''
 
 
+def _decode_gen_parent(buf):
+    """从 gen_metadata.data 的 inner.20 键值表提取 (parent_cascade_id, subagent_type)，作为 summaries.db 缺失时的回退。"""
+    if not isinstance(buf, (bytes, bytearray)) or not buf:
+        return '', ''
+    inner = next((val for fn, wt, val in _pb_fields(buf) if fn == 1 and wt == 2), None)
+    if not inner:
+        return '', ''
+    parent = sub_type = ''
+    for fn, wt, val in _pb_fields(inner):
+        if fn == 20 and wt == 2:
+            k = v = ''
+            for sfn, swt, sval in _pb_fields(val):
+                if swt == 2:
+                    if sfn == 1:
+                        k = sval.decode('utf-8', 'ignore')
+                    elif sfn == 2:
+                        v = sval.decode('utf-8', 'ignore')
+            if k == 'parent_cascade_id' and v:
+                parent = v
+            elif k == 'subagent_type' and v:
+                sub_type = v
+    return parent, sub_type
+
+
 def conv_gen_meta(transcript_path):
     """只读打开同会话的 conversations/<cid>.db，返回 {step_index: (model, effort, inp, out, cr, think)}。"""
     db = conv_db_path(transcript_path)
     if not db or not os.path.isfile(db):
         return {}
     out = {}
+    parent = sub_type = ''
     try:
         with readonly_sqlite(db) as con:
             for (data,) in con.execute('SELECT data FROM gen_metadata'):
                 rec = decode_gen_meta(data)
                 if rec:
                     out[rec[0]] = rec[1:]
+                if not parent or not sub_type:
+                    p, st = _decode_gen_parent(data)
+                    parent = parent or p
+                    sub_type = sub_type or st
     except sqlite3.Error:
         return {}
+    if parent or sub_type:
+        out['_meta'] = (parent, sub_type)
     return out
 
 
@@ -294,14 +326,14 @@ def describe(name, args):
             bits.append('seqs %s' % args['seqs'])
         if args.get('limit'):
             bits.append('limit %s' % args['limit'])
-        return first(' · '.join(bits)), []
+        return first(' · '.join(bits)) or '读取全部', []
     if name == 'swarm_wait':
         bits = []
         if args.get('since') is not None:
             bits.append('since %s' % args['since'])
         if args.get('mentions_only'):
             bits.append('mentions')
-        return first(' · '.join(bits)), []
+        return first(' · '.join(bits)) or '等待消息', []
     if name in ('manage_task', 'manage_subagents'):
         bits = [str(args.get('Action') or '').strip()]
         if args.get('TaskId'):
@@ -404,7 +436,17 @@ def parse_line(d, ctx, gen_meta=None):
     step_key = step if step is not None else ctx.get('seq', 0)
     ctx['seq'] = ctx.get('seq', 0) + 1
     # 仅在需要用量/模型补齐的步骤才触发 gen_meta 懒加载，避免 USER_INPUT / GENERIC 增量时白打开 conversations/*.db
-    gm = gen_meta.get(step) if (gen_meta and step is not None and t in ('PLANNER_RESPONSE', 'CHECKPOINT')) else None
+    gm = None
+    if gen_meta and step is not None and t in ('PLANNER_RESPONSE', 'CHECKPOINT'):
+        gm = gen_meta.get(step)
+        if not ctx.get('_gm_meta'):
+            meta_pair = gen_meta.get('_meta')
+            if meta_pair:
+                if meta_pair[0]:
+                    ctx.setdefault('parent', meta_pair[0])
+                if meta_pair[1]:
+                    ctx.setdefault('subagent_type', meta_pair[1])
+            ctx['_gm_meta'] = 1
 
     if t == 'USER_INPUT':
         ctx['pending'] = []
@@ -461,8 +503,19 @@ def parse_line(d, ctx, gen_meta=None):
             inp = args if isinstance(args, dict) else ({'args': args} if args is not None else {})
             cid = 's%s.%d' % (step_key, i)
             hint, paths = describe(name, inp)
+            extra_blk = {}
+            if paths:
+                extra_blk['paths'] = paths
+            if name == 'send_message':
+                rcp = str(inp.get('Recipient') or '').strip()
+                if UUID_RE.fullmatch(rcp):
+                    extra_blk['agent_ref'] = rcp.lower()
+            elif name == 'manage_subagents' and isinstance(inp.get('ConversationIds'), list):
+                cids = [str(x).strip().lower() for x in inp['ConversationIds'] if isinstance(x, str) and UUID_RE.fullmatch(x.strip())]
+                if cids:
+                    extra_blk['agent_refs'] = list(dict.fromkeys(cids))
             pending.append([cid, name])
-            blocks.append(['use', cid, name, hint, i, {'paths': paths} if paths else None])
+            blocks.append(['use', cid, name, hint, i, extra_blk or None])
             tools.append('%s %s %s' % (name, hint, json.dumps(inp, ensure_ascii=False)[:3000]))
         use = token_usage(d, ctx, step_key, gm)
         if not blocks:
@@ -475,7 +528,7 @@ def parse_line(d, ctx, gen_meta=None):
         if pending:
             cid, tool_name = pending.pop(0)
             agent, agents = None, None
-            if tool_name in ('invoke_subagent', 'swarm'):
+            if tool_name in ('invoke_subagent', 'swarm', 'run_workflow'):
                 uuids = list(dict.fromkeys(m.lower() for m in UUID_RE.findall(text)))
                 if uuids:
                     agent = uuids[0]

@@ -187,6 +187,22 @@ def describe(name, inp):
     if name == 'update_plan' and isinstance(inp.get('plan'), list):
         doing = [s.get('step') for s in inp['plan'] if isinstance(s, dict) and s.get('status') == 'in_progress']
         return name, first(doing[0] if doing else '%d 步' % len(inp['plan'])), []
+    if name == 'spawn_agent':
+        tn = str(inp.get('task_name') or inp.get('role') or '').strip()
+        msg = str(inp.get('message') or inp.get('prompt') or '').strip()
+        if tn or msg:
+            return name, first((tn + ': ' + msg) if tn and msg else (tn or msg)), []
+    if name in ('send_message', 'followup_task'):
+        to = str(inp.get('target') or inp.get('id') or '').strip()
+        msg = str(inp.get('message') or '').strip()
+        if to or msg:
+            return name, first((to + ': ' + msg) if to and msg else (to or msg)), []
+    if name in ('wait_agent', 'close_agent'):
+        to = inp.get('target') or inp.get('id') or inp.get('ids')
+        if isinstance(to, list):
+            to = ', '.join(str(x) for x in to[:4] if x)
+        if to:
+            return name, first(to), []
     return name, tool_hint(inp), []
 
 
@@ -267,6 +283,10 @@ def parse_line(d, ctx, extra=None):
             if isinstance(ts, dict):
                 if isinstance(ts.get('parent_thread_id'), str) and ts['parent_thread_id']:
                     ctx.setdefault('parent', ts['parent_thread_id'])
+                if isinstance(ts.get('agent_path'), str) and ts['agent_path'].strip():
+                    ctx.setdefault('agent_path', ts['agent_path'].strip())
+                if isinstance(ts.get('agent_role'), str) and ts['agent_role'].strip():
+                    ctx.setdefault('agent_role', ts['agent_role'].strip())
                 lbl = ts.get('agent_nickname') or ts.get('agent_role') or (str(ts.get('agent_path') or '').rsplit('/', 1)[-1])
                 if isinstance(lbl, str) and lbl.strip():
                     ctx.setdefault('agent_name', lbl.strip())
@@ -348,12 +368,23 @@ def parse_line(d, ctx, extra=None):
         shown, hint, paths = describe(name, inp)
         cid = p.get('call_id') or p.get('id')
         code = inp.get('input') if isinstance(inp.get('input'), str) else ''
+        extra_blk = {}
+        if paths:
+            extra_blk['paths'] = paths
         if cid and (shown == 'spawn_agent' or (name == 'exec' and JS_SPAWN.search(code))):
             sp = ctx.setdefault('_spawns', [])
             sp.append(cid)
             if len(sp) > 32:
                 del sp[:-32]
-        blk = ['use', cid, shown, hint, 0, {'paths': paths} if paths else None]
+            tn = inp.get('task_name')
+            if isinstance(tn, str) and tn.strip():
+                extra_blk['agent_ref'] = 'path:' + tn.strip()
+        elif shown in ('send_message', 'followup_task', 'wait_agent', 'close_agent'):
+            to = inp.get('target') or inp.get('id')
+            if isinstance(to, str) and to.strip() and to.strip() != '/root':
+                s_to = to.strip()
+                extra_blk['agent_ref'] = s_to.lower() if UUID_RE.fullmatch(s_to) else ('path:' + s_to)
+        blk = ['use', cid, shown, hint, 0, extra_blk or None]
         return [('assistant', {'b': [blk], 'model': model}, '',
                  '%s %s %s' % (shown, hint, json.dumps(inp, ensure_ascii=False)[:3000]))], None
     if pt in OUTPUTS:
@@ -373,6 +404,15 @@ def parse_line(d, ctx, extra=None):
                 agent = uuids[0]
                 if len(uuids) > 1:
                     agents = uuids
+            elif text.lstrip().startswith('{'):
+                try:
+                    rj = json.loads(text)
+                except ValueError:
+                    rj = None
+                if isinstance(rj, dict):
+                    tn = rj.get('task_name') or rj.get('agent_path')
+                    if isinstance(tn, str) and tn.strip():
+                        agent = 'path:' + tn.strip()
         res_blk = ['res', cid, 0, text[:300], len(text), images, error, [], agent]
         if agents:
             res_blk.append(agents)

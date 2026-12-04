@@ -146,7 +146,8 @@ class App:
             return hit[1]
         prev_cache = hit[1].get('turn_cache') if hit else None
         parent = (s.parent.page, cat.summary(s.parent)['title']) if s.parent else None
-        v = render.session_view(s, cat.content(s), render.ServerMode(cat.agents), parent, state, info=info, cache=prev_cache)
+        v = render.session_view(s, cat.content(s), render.ServerMode(cat.agents, cat.agent_labels),
+                                parent, state, info=info, cache=prev_cache)
         with self._cache_lock:
             self.pages.put_lru(s.id, (key, v))
         return v
@@ -298,17 +299,24 @@ class Handler(BaseHTTPRequestHandler):
             got = load_sent_image(app.index, path[6:])
             return self.reply(got[0], got[1], cache='private, max-age=3600') if got else self.not_found()
         if path.startswith('/agent/'):
-            app.refresh()
+            app.refresh(force=fresh)
             agent_id = path[7:]
             c = app.catalog.agent_content(agent_id)
             if not c:
                 return self.not_found()
             owner = app.catalog.agent_owner(agent_id)
-            f = app.catalog.agents.get(agent_id)
-            back = ('/s/' + owner.page, '回到会话') if owner else ('/', '全部会话')
-            pseudo = Session(src=owner.src if owner else (f['src'] if f else 'claude'), id='agent:' + agent_id, page='',
-                             cwd=owner.cwd if owner else '', proj=owner.proj if owner else '子代理', orphan=True)
-            return self.reply(render.session_page(pseudo, c, render.ServerMode(app.catalog.agents), back=back))
+            caller = arg('from')
+            if caller and caller != agent_id and caller in app.catalog.agents:
+                clbl = app.catalog.agent_labels.get(caller) or caller[:8]
+                back = ('/agent/' + quote(caller, safe=''), '回到子代理（%s）' % clbl[:18])
+            elif owner:
+                back = ('/s/' + owner.page, '回到会话')
+            else:
+                back = ('/', '全部会话')
+            pseudo = app.catalog.agent_session(agent_id)
+            info = app.catalog.agent_info(agent_id)
+            mode = render.ServerMode(app.catalog.agents, app.catalog.agent_labels, from_agent=agent_id)
+            return self.reply(render.session_page(pseudo, c, mode, back=back, info=info))
         if path == '/local':
             got = load_local_image(app.sources, arg('p'))
             return self.reply(got[0], got[1], cache='private, max-age=86400') if got else self.not_found()

@@ -695,6 +695,14 @@ class SearchAndDetailsTest(Case):
             {'type': 'tool_use', 'id': 't3', 'name': 'AskUserQuestion', 'input': {'questions': [{'question': '是否启用缓存？'}]}},
             {'type': 'tool_use', 'id': 't4', 'name': 'SendMessage', 'input': {'to': 'worker-1', 'summary': '请检查测试'}},
             {'type': 'tool_use', 'id': 't5', 'name': 'TaskStop', 'input': {'task_id': 'bg-9'}},
+            {'type': 'tool_use', 'id': 't6', 'name': 'TaskUpdate', 'input': {'taskId': '3', 'status': 'completed', 'subject': '补齐提示'}},
+            {'type': 'tool_use', 'id': 't7', 'name': 'Mark chapter', 'input': {'title': '第一阶段收尾'}},
+            {'type': 'tool_use', 'id': 't8', 'name': 'SubagentHandback', 'input': {'message': '排查完毕'}},
+            {'type': 'tool_use', 'id': 't9', 'name': 'ScheduleWakeup', 'input': {'stop': True}},
+            {'type': 'tool_use', 'id': 't10', 'name': 'mcp__Claude_Browser__javascript_tool',
+             'input': {'action': 'javascript_exec', 'text': 'document.title'}},
+            {'type': 'tool_use', 'id': 't11', 'name': 'mcp__plugin_bio-research_pubmed__get_article_metadata',
+             'input': {'pmids': ['12345', '67890']}},
         ]
         self.write('c9990001', [
             {'type': 'session-owner', 'accountUuid': 'acct-owner-1', 'organizationUuid': 'org-owner-1', 'sessionId': 'c9990001'},
@@ -721,9 +729,70 @@ class SearchAndDetailsTest(Case):
             ('AskUserQuestion', '是否启用缓存？'),
             ('SendMessage', 'worker-1: 请检查测试'),
             ('TaskStop', 'bg-9'),
+            ('TaskUpdate', '#3 completed 补齐提示'),
+            ('Mark chapter', '第一阶段收尾'),
+            ('SubagentHandback', '排查完毕'),
+            ('ScheduleWakeup', '停止'),
+            ('mcp__Claude_Browser__javascript_tool', 'javascript_exec: document.title'),
+            ('mcp__plugin_bio-research_pubmed__get_article_metadata', '12345, 67890'),
         ])
         # service_tier='priority' 触发 2 倍快速模式计价
         self.assertAlmostEqual(c['usage']['cost'], (1000 * 4 + 100 * 20) * 2 / 1e6, places=8)
+
+    def test_claude_subagent_meta_and_shared_mid_summary_consistency(self):
+        # 1) Claude 子代理的 .meta.json 补齐名称、角色、完成状态，并在 /agent/<id> 展示用量与详情抽屉
+        call = [{'type': 'tool_use', 'id': 'g1', 'name': 'Agent', 'input': {'description': '核查接口', 'prompt': '检查'}}]
+        self.write('s1110001', [
+            user('u1', None, '主会话任务', 1, 's1110001'),
+            asst('a1', 'u1', call, 2, 's1110001'),
+            user('r1', 'a1', [{'type': 'tool_result', 'tool_use_id': 'g1', 'content': '完成'}], 5, 's1110001',
+                 toolUseResult={'agentId': 'sub999'}),
+            {'type': 'system', 'subtype': 'compact_boundary', 'uuid': 'cp1', 'parentUuid': 'r1', 'timestamp': ts(6),
+             'sessionId': 's1110001', 'compactMetadata': {'trigger': 'auto', 'preTokens': 120000}},
+        ])
+        sub = os.path.join(self.proj, 's1110001', 'subagents')
+        os.makedirs(sub)
+        with open(os.path.join(sub, 'agent-sub999.jsonl'), 'w', encoding='utf-8', newline='\n') as f:
+            for r in (
+                user('x1', None, '检查接口', 3, 's1110001', isSidechain=True, agentId='sub999'),
+                asst('x2', 'x1', '接口正常', 4, 's1110001', isSidechain=True, agentId='sub999', effort='high', message={
+                    'role': 'assistant', 'id': 'msg_sub9', 'model': 'claude-haiku-5-5',
+                    'content': [{'type': 'text', 'text': '接口正常'}],
+                    'usage': {'input_tokens': 1000, 'output_tokens': 200, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}}),
+            ):
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+        with open(os.path.join(sub, 'agent-sub999.meta.json'), 'w', encoding='utf-8') as f:
+            json.dump({'agentType': 'general-purpose', 'description': '核查接口子代理', 'finished': True}, f, ensure_ascii=False)
+        # 2) 批量 summaries() 遇到跨文件重复 mid（复刻/复制文件带各自 sid）时与 content() 保持一致
+        shared_msg = {'role': 'assistant', 'id': 'msg_dup_1', 'model': 'claude-haiku-5-5',
+                      'content': [{'type': 'text', 'text': '回复'}],
+                      'usage': {'input_tokens': 500, 'output_tokens': 100, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}}
+        for idx_i, cli in enumerate(('d1110001', 'd2220002', 'd3330003', 'd4440004')):
+            self.write(cli, [
+                user('u1', None, '问题 %d' % idx_i, 10 + idx_i, cli),
+                asst('a1', 'u1', '回复', 11 + idx_i, cli, message=shared_msg if idx_i < 2 else dict(shared_msg, id='msg_u_%d' % idx_i)),
+            ])
+        cat = self.open()
+        by = {s.id: s for s in cat.sessions}
+        s_main = by['file_s1110001']
+        main_html = self.app.session_html(s_main)
+        self.assertIn('查看子代理（核查接口子代理）→', main_html)
+        self.assertIn('（120k tokens）', main_html)
+        self.assertNotIn('→ ? tokens', main_html)
+        status, body, _ = self.serve()('/agent/sub999')
+        self.assertEqual(status, 200)
+        ag_html = body.decode()
+        self.assertIn('Haiku 5.5 · high', ag_html)
+        self.assertIn('<span class="badge">子代理</span>', ag_html)
+        self.assertIn('<span class="badge">已结束</span>', ag_html)
+        self.assertIn('<script type="application/json" id="info">', ag_html)
+        self.assertIn('data-act="info"', ag_html)
+        ag_info = cat.agent_info('sub999')
+        self.assertTrue(ag_info['is_agent'])
+        self.assertEqual((ag_info['agent_state'], ag_info['agent_role'], ag_info['usage']['n']), ('finished', 'general-purpose', 1))
+        sums = cat.summaries()
+        self.assertEqual(sums['file_d1110001']['usage']['n'], 1)
+        self.assertEqual(sums['file_d2220002']['usage']['n'], 1)
 
     def test_refresh_button_rereads_the_disk_at_once(self):
         cat = self.build()

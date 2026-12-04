@@ -35,6 +35,9 @@ class StandaloneMode:
     def agent(self, agent_id):
         return ''
 
+    def agent_label(self, agent_id):
+        return ''
+
     def tool_attrs(self, t):
         return ''
 

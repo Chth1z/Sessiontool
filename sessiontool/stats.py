@@ -135,8 +135,13 @@ def quota(cat, account='', src=''):
         for s in cat.sessions:
             if s.src == 'claude' and s.org and s.account:
                 org_acct.setdefault(s.org, s.account)
+        for r in cat.sources.app_sessions().values():
+            if r.get('_org') and r.get('_account'):
+                org_acct.setdefault(r['_org'], r['_account'])
         latest, trend = {}, collections.defaultdict(list)
         for org, t, fh, sd in cat.sources.plan_usage():
+            if fh is None and sd is None:
+                continue
             latest[org] = (t, fh, sd)
             if t >= cut and isinstance(sd, (int, float)):
                 trend[org].append((t, sd))
@@ -156,13 +161,17 @@ def quota(cat, account='', src=''):
             if not dt:
                 continue
             ms = int(dt.timestamp() * 1000)
-            owner = cat.owner.get(r['file'])
+            owner = cat.owner.get(r['file']) or cat.agent_file_owner.get(r['file'])
             key = r['acct'] or (owner.account if owner else '') or 'codex'
             fh, sd = r['fh'], r['sd']
+            if fh is None and sd is None:
+                continue
             prev = latest_x.get(key)
             if not prev or ms >= prev[0]:
-                latest_x[key] = (ms, fh if fh is not None else (prev[1] if prev else None),
-                                 sd if sd is not None else (prev[2] if prev else None))
+                # 仅在 1 小时内合并拆分上报的 5h/7d 字段，避免把几天前的旧 5h 窗口带到最新快照里
+                near = bool(prev and ms - prev[0] <= 3600_000)
+                latest_x[key] = (ms, fh if fh is not None else (prev[1] if near else None),
+                                 sd if sd is not None else (prev[2] if near else None))
             val = sd if isinstance(sd, (int, float)) else fh
             if ms >= cut and isinstance(val, (int, float)):
                 trend_x[key].append((ms, val))
