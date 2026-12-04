@@ -40,7 +40,16 @@
     if (u.efforts.length) {
       s = ST.section(b, '按推理强度');
       s.appendChild(ST.grid(['推理强度', '回复', '输出', '费用'], u.efforts.map(function (e) {
-        var lbl = e.effort || (function () { var sp = el('span', null, '（未记录）'); sp.title = '模型未单独记录推理强度（如 Flash 默认档或早期记录）'; return sp; })();
+        var lbl;
+        if (e.effort === 'default') {
+          lbl = el('span', null, 'default');
+          lbl.title = '模型默认推理强度（如 Flash 默认档）';
+        } else if (e.effort) {
+          lbl = e.effort;
+        } else {
+          lbl = el('span', null, '（未记录）');
+          lbl.title = '模型未单独记录推理强度（如早期记录）';
+        }
         return [lbl, e.n, ST.compact(e.output), ST.cost(e)];
       }), { share: u.efforts.map(function (e) { return u.cost ? e.cost / u.cost : 0; }) }));
     }
@@ -251,6 +260,20 @@
     });
   }
 
+  function hydrate(d) {
+    if (!d) return false;
+    var hit = false;
+    for (var n = d.firstElementChild; n;) {
+      var next = n.nextElementSibling;
+      if (n.tagName === 'TEMPLATE' && n.classList.contains('lazy-b')) {
+        d.replaceChild(n.content, n);
+        hit = true;
+      }
+      n = next;
+    }
+    return hit;
+  }
+
   function armDetailsAnim(e) {
     if (e.target.closest && e.target.closest('a, button')) return;
     var s = e.target.closest && e.target.closest('summary');
@@ -268,6 +291,7 @@
   document.addEventListener('toggle', function (e) {
     var d = e.target;
     if (!d.classList) return;
+    if (d.open) hydrate(d);
     if (d.classList.contains('anim')) {
       clearTimeout(d._at);
       d._at = setTimeout(function () { d.classList.remove('anim'); }, 280);
@@ -440,7 +464,32 @@
   }
 
   document.addEventListener('click', function (e) {
-    if (!ST.served || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    var da = e.target.closest && e.target.closest('.agent-drawer a[href^="#"]');
+    if (da) {
+      var drawerBody = da.closest('.dbody');
+      var h = decodeURIComponent((da.getAttribute('href') || '').slice(1));
+      if (drawerBody && h) {
+        var sel = '[id="' + h.replace(/["\\]/g, '') + '"]';
+        var hit = $(sel, drawerBody);
+        if (!hit) {
+          $$('template.lazy-b', drawerBody).some(function (tpl) {
+            if (tpl.content.querySelector(sel)) { hydrate(tpl.parentNode); hit = $(sel, drawerBody); return !!hit; }
+            return false;
+          });
+        }
+        if (hit) {
+          e.preventDefault();
+          ST.bulk(function () { ST.reveal(hit); });
+          hit.scrollIntoView({ block: 'center', behavior: ST.reducedMotion() ? 'auto' : 'smooth' });
+          hit.classList.remove('flash');
+          void hit.offsetWidth;
+          hit.classList.add('flash');
+          return;
+        }
+      }
+    }
+    if (!ST.served) return;
     var a = e.target.closest && e.target.closest('a[data-agent]');
     if (!a) return;
     var aid = a.dataset.agent;
@@ -462,6 +511,7 @@
     });
   });
 
+  ST.hydrate = hydrate;
   ST.openInfo = openInfo;
   ST.openAgent = openAgent;
 })();

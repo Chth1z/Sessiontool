@@ -124,6 +124,7 @@ class CodexTest(StoreCase):
                                     'output': json.dumps({'output': '1 failed', 'metadata': {'exit_code': 1}})}),
             cx(5, 'event_msg', tokens(1050, 1000, 800, 50)),
             cx(5, 'event_msg', tokens(1050, 1000, 800, 50)),         # 同一次回复的事件记了两遍
+            cx(5, 'event_msg', tokens(1050, 0, 0, 0)),               # 同累计总数下的空补报，不能覆盖真实用量
             cx(6, 'response_item', {'type': 'custom_tool_call', 'name': 'apply_patch', 'call_id': 'call_2', 'input': patch}),
             cx(7, 'response_item', {'type': 'custom_tool_call_output', 'call_id': 'call_2', 'output': 'Success'}),
             cx(8, 'response_item', {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '测试修好了。'}]}),
@@ -498,6 +499,8 @@ class GeminiTest(StoreCase):
         self.assertEqual([g['session'].src for g in cat.search('接入', src='gemini')], ['gemini'])
         st = stats.compute(cat, src='gemini')
         self.assertEqual((st['sessions'], st['total']['n'], st['quota']), (2, 4, []))
+        top_main = next(x for x in st['top'] if x['page'] == s.page)
+        self.assertEqual(top_main['agents'], 1)
         page = render.session_page(s, c, render.ServerMode(cat.agents), info=info)
         self.assertIn('<b>Gemini</b>', page)
         self.assertIn('data-src="gemini"', page)
@@ -587,6 +590,7 @@ class GeminiTest(StoreCase):
         u = cat.content(s)['usage']
         self.assertEqual((u['n'], u['unpriced'], u['thinking']), (2, 0, 270))
         self.assertEqual({m['name'] for m in u['models']}, {'Gemini 3.8 Flash', 'Gemini 4 Argon'})
+        self.assertEqual({e['effort'] for e in u['efforts']}, {'default', 'high'})
         self.assertEqual((s.model, s.effort), ('gemini-4-argon', 'high'))
 
     def test_empty_stubs_skipped_and_unknown_projects_and_models_handled(self):

@@ -15,7 +15,7 @@ from . import claude, providers
 from .claude import EMAIL, LOCAL_IMAGE, is_agent_file, parse_record, prompt_blocks, usage as claude_usage
 from .util import HINT_KEYS, flatten_result, is_base64_image, tool_hint
 
-SCHEMA = 14
+SCHEMA = 15
 
 DDL = """
 CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT UNIQUE, src TEXT, cli TEXT, size INT, mtime INT, off INT, guard TEXT,
@@ -46,6 +46,14 @@ CREATE TRIGGER search_text_ad AFTER DELETE ON search_text BEGIN
 END;
 """
 USAGE_COLS = ('mid', 'ts', 'sid', 'model', 'effort', 'speed', 'inp', 'out', 'cr', 'cw5', 'cw1h', 'web', 'think')
+_USAGE_COLS_ALL = ','.join(USAGE_COLS)
+# 同一次回复（mid 相同）可能因流式增量或跨文件复制出现多行：优先取非零且输出最完整的一行，平局取最早文件 / 靠后偏移
+_USAGE_PICK = (
+    'MAX((CASE WHEN inp+out+cr+cw5+cw1h+web>0 THEN 2305843009213693952 ELSE 0 END) '
+    '+ (min(out, 134217727) << 34) '
+    '+ ((16777215 - min(file, 16777215)) << 10) '
+    '+ min(off >> 10, 1023)) AS _k'
+)
 SEARCH_KINDS = frozenset(('user', 'assistant', 'queued'))
 
 
@@ -111,6 +119,7 @@ class Index:
             con.execute('PRAGMA synchronous=NORMAL')
             con.execute('PRAGMA cache_size=-32000')
             con.execute('PRAGMA temp_store=MEMORY')
+            con.execute('PRAGMA mmap_size=268435456')
             self.local.con = con
         return con
 
@@ -307,17 +316,29 @@ class Index:
             return None, None
 
     def usage(self, files=None):
-        """每次回复的用量，同一次回复（消息编号相同）只取最早的一份。files 限定在这些文件里。"""
+        """每次回复的用量，同一次回复（消息编号相同）优先取非零且输出最完整的一份。files 限定在这些文件里。"""
         where = ' WHERE file IN (%s)' % ','.join('%d' % int(f) for f in files) if files is not None else ''
         if files is not None and not files:
             return []
-        return self.con().execute('SELECT file, %s, MIN(ts) AS ts FROM usage%s GROUP BY mid ORDER BY ts'
-                                  % (','.join(c for c in USAGE_COLS if c != 'ts'), where)).fetchall()
+        return self.con().execute(
+            'SELECT file, %s, %s FROM usage%s GROUP BY mid ORDER BY ts'
+            % (_USAGE_COLS_ALL, _USAGE_PICK, where)
+        ).fetchall()
 
     def usage_by_file(self):
         """按 (文件, 消息编号) 去重后的全部用量行，供批量汇总每个会话自身花费（避免跨会话同 mid 互相挤掉）。"""
-        return self.con().execute('SELECT file, %s, MIN(ts) AS ts FROM usage GROUP BY file, mid ORDER BY ts'
-                                  % ','.join(c for c in USAGE_COLS if c != 'ts')).fetchall()
+        return self.con().execute(
+            'SELECT file, %s, %s FROM usage GROUP BY file, mid ORDER BY ts'
+            % (_USAGE_COLS_ALL, _USAGE_PICK)
+        ).fetchall()
+
+    def usage_stats(self):
+        """统计页专用的去重用量原始元组（免除 ORDER BY 与 sqlite3.Row 包装开销）。"""
+        cur = self.con().cursor()
+        cur.row_factory = None
+        return cur.execute(
+            'SELECT file, %s, %s FROM usage GROUP BY mid' % (_USAGE_COLS_ALL, _USAGE_PICK)
+        ).fetchall()
 
     def quotas(self, src=None):
         """各记录里提取到的额度窗口快照（如 Codex 的 rate_limits）。"""

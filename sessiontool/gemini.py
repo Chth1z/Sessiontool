@@ -459,8 +459,11 @@ def token_usage(d, ctx, step_key, gm=None):
         think = n(gm[5])
     if not (inp or cr or out):
         return None
-    return {'mid': 'gemini:%s:%s' % (ctx.get('sid') or '', step_key), 'model': ctx.get('model') or '',
-            'effort': ctx.get('effort') or '', 'speed': '', 'inp': inp, 'out': out,
+    model = ctx.get('model') or ''
+    # 如 gemini-3.8-flash-tiered（browser / image-generator 子代理）开启默认思考但不写强度后缀，归为 default 而非未记录
+    effort = ctx.get('effort') or ('default' if model and think > 0 else '')
+    return {'mid': 'gemini:%s:%s' % (ctx.get('sid') or '', step_key), 'model': model,
+            'effort': effort, 'speed': '', 'inp': inp, 'out': out,
             'cr': cr, 'cw5': 0, 'cw1h': 0, 'web': 0, 'think': think}
 
 

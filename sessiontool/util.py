@@ -38,13 +38,14 @@ def is_base64_image(block):
     return src.get('type') == 'base64' and isinstance(src.get('data'), str)
 
 
-@functools.lru_cache(maxsize=65536)
+@functools.lru_cache(maxsize=131072)
 def parse_iso_local(iso):
     """ISO-8601 时间字符串 → 本地时区 datetime；无效返回 None。带容量受控缓存，避免统计与渲染重复解析。"""
     if not iso or not isinstance(iso, str):
         return None
     try:
-        return datetime.fromisoformat(iso.replace('Z', '+00:00')).astimezone()
+        s = (iso[:-1] + '+00:00') if iso[-1] == 'Z' else iso
+        return datetime.fromisoformat(s).astimezone()
     except (AttributeError, ValueError):
         return None
 

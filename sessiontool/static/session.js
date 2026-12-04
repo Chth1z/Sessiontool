@@ -294,7 +294,10 @@
     if (open && view !== 'full') setView('full', true);
     ST.bulk(function () {
       if (open) $$('details.steps').forEach(function (d) { d.open = true; });
-      all.forEach(function (x) { x.open = open; });
+      all.forEach(function (x) {
+        if (open && ST.hydrate) ST.hydrate(x);
+        x.open = open;
+      });
     });
     b.firstChild.textContent = open ? '收起全部工具调用' : '展开全部工具调用';
     b.closest('details').open = false;
@@ -362,7 +365,7 @@
       rec = { id: raw, y: 76, sy: 0 };
     }
     if (!rec) return false;
-    var anchor = rec.id ? document.getElementById(rec.id) : null;
+    var anchor = rec.id ? findAnchorTarget(rec.id) : null;
     if (anchor) {
       if (!anchor.offsetHeight) ST.bulk(function () { ST.reveal(anchor); });
       if (!anchor.offsetHeight) {
@@ -406,8 +409,21 @@
   function findAnchorTarget(h) {
     if (!h) return null;
     var t = document.getElementById(h);
-    if (!t && h.slice(0, 2) === 'r-') t = $('[data-r="' + h.slice(2).replace(/[^\w]/g, '') + '"]');
-    return t;
+    var isR = h.slice(0, 2) === 'r-', ru = isR ? h.slice(2).replace(/[^\w]/g, '') : '';
+    if (!t && isR && ru) t = $('[data-r="' + ru + '"]');
+    if (t) return t;
+    // 目标可能在折叠工具组的惰性 <template class="lazy-b"> 内：精准定位并仅水合该组
+    var tpls = $$('template.lazy-b', flow);
+    var sel = isR && ru ? '[data-r="' + ru + '"]' : '[id="' + h.replace(/["\\]/g, '') + '"]';
+    for (var i = 0; i < tpls.length; i++) {
+      var c = tpls[i].content;
+      var found = (!isR && c.getElementById) ? c.getElementById(h) : c.querySelector(sel);
+      if (found) {
+        if (ST.hydrate) ST.hydrate(tpls[i].parentNode);
+        return document.getElementById(h) || (isR && ru ? $('[data-r="' + ru + '"]') : null);
+      }
+    }
+    return null;
   }
   function jump(animate) {
     var h = decodeURIComponent(location.hash.slice(1));
@@ -456,7 +472,18 @@
     if (os && ns) ns.open = os.open;
     $$('details.tools[open] > details.tool:first-of-type, details.tool[open]', o).forEach(function (t) {
       if (!t.dataset.u) return;
-      var m = $('details.tool[data-u="' + t.dataset.u.replace(/"/g, '') + '"]', n);
+      var sel = 'details.tool[data-u="' + t.dataset.u.replace(/"/g, '') + '"]';
+      var m = $(sel, n);
+      if (!m) {
+        $$('details.tools > template.lazy-b', n).some(function (tpl) {
+          if (tpl.content.querySelector(sel)) {
+            if (ST.hydrate) ST.hydrate(tpl.parentNode);
+            m = $(sel, n);
+            return !!m;
+          }
+          return false;
+        });
+      }
       if (!m) return;
       m.parentNode.open = true;
       if (t.open) m.open = true;

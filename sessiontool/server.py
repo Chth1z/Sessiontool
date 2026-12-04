@@ -15,7 +15,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from . import __version__, providers, render, stats
+from . import __version__, pricing, providers, render, stats
 from .details import load_image, load_local_image, load_sent_image, load_tool
 from .export import export_html, export_markdown, safe_name
 from .index import Index
@@ -126,24 +126,42 @@ class App:
     def index_html(self):
         cat = self.catalog
         key = (cat.state(), time.strftime('%Y-%m-%d'))
+        hms = time.strftime('%H:%M:%S')
         hit = self._index_cache
         if hit and hit[0] == key:
-            return SYNCED_RE.sub('<time id="synced">%s</time>' % time.strftime('%H:%M:%S'), hit[1], count=1)
+            if hit[2] == hms:
+                return hit[1]
+            html = SYNCED_RE.sub('<time id="synced">%s</time>' % hms, hit[1], count=1)
+            self._index_cache = (key, html, hms, None, None)
+            return html
         html = render.index_page(self.entries(), key[0], cat.accounts)
-        self._index_cache = (key, html)
+        self._index_cache = (key, html, hms, None, None)
         return html
 
+    def index_response(self):
+        """首页的 (UTF-8 原文, 预压缩 gzip 字节)，同一秒内重复请求零拼接与零压缩开销。"""
+        html = self.index_html()
+        hit = self._index_cache
+        if hit and hit[3] is not None:
+            return hit[3], hit[4]
+        raw = html.encode('utf-8')
+        gz = gzip.compress(raw, compresslevel=5) if len(raw) >= 1024 else None
+        if hit:
+            self._index_cache = (hit[0], hit[1], hit[2], raw, gz)
+        return raw, gz
+
     def view(self, s):
-        """会话页的各部分（标题区、对话的各块、目录、详情），按内容指纹和详情缓存，并复用未变轮次的渲染缓存。"""
+        """会话页的各部分（标题区、对话的各块、目录、详情），先比对轻量结构指纹，命中时跳过 cat.info 与 JSON 序列化。"""
         cat = self.catalog
         state = cat.state(s)
-        info = cat.info(s)
-        # 页面里还有标题、复刻关系、账号这些来自应用清单的信息，所以缓存要连它们一起比
-        key = (state, json.dumps(info, sort_keys=True, ensure_ascii=False))
+        rel = ([s.parent] if s.parent else []) + [x for x in cat.sessions if x.parent is s]
+        rel_sig = tuple((x.id, x.record_title, x.file_title, x.files[-1]['off'] if x.files else 0) for x in rel)
+        key = (state, cat._build_ver, pricing.signature(), rel_sig)
         with self._cache_lock:
             hit = self.pages.get_lru(s.id)
         if hit and hit[0] == key:
             return hit[1]
+        info = cat.info(s)
         prev_cache = hit[1].get('turn_cache') if hit else None
         parent = (s.parent.page, cat.summary(s.parent)['title']) if s.parent else None
         v = render.session_view(s, cat.content(s), render.ServerMode(cat.agents, cat.agent_labels),
@@ -155,18 +173,43 @@ class App:
     def session_html(self, s):
         return render.session_html(self.view(s))
 
-    def figures_for(self, src, account, days):
-        """统计页的数据，按内容指纹和筛选条件缓存。"""
+    def session_response(self, s):
+        """会话页的 (UTF-8 原文, 预压缩 gzip 字节)，缓存在 view 上避免重复打开大会话时重拼与重压缩数十 MB。"""
+        v = self.view(s)
+        raw = v.get('_html_raw')
+        if raw is not None:
+            return raw, v.get('_html_gz')
+        raw = render.session_html(v).encode('utf-8')
+        gz = gzip.compress(raw, compresslevel=5) if len(raw) >= 1024 else None
+        v['_html_raw'] = raw
+        v['_html_gz'] = gz
+        return raw, gz
+
+    def _figures_entry(self, src, account, days):
         key = (self.catalog.state(), src, account, days, time.strftime('%Y-%m-%d'))
         ck = (src, account, days)
         with self._cache_lock:
             hit = self.figures.get_lru(ck)
         if hit and hit[0] == key:
-            return hit[1]
+            return hit
         data = stats.compute(self.catalog, src, account, days)
+        entry = [key, data, None, None]
         with self._cache_lock:
-            self.figures.put_lru(ck, (key, data))
-        return data
+            self.figures.put_lru(ck, entry)
+        return entry
+
+    def figures_for(self, src, account, days):
+        """统计页的数据，按内容指纹和筛选条件缓存。"""
+        return self._figures_entry(src, account, days)[1]
+
+    def figures_response(self, src, account, days):
+        """统计接口的 (UTF-8 JSON, 预压缩 gzip 字节)，避免相同筛选下重复序列化与压缩。"""
+        entry = self._figures_entry(src, account, days)
+        if entry[2] is None:
+            raw = json.dumps(entry[1], ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+            gz = gzip.compress(raw, compresslevel=5) if len(raw) >= 1024 else None
+            entry[2], entry[3] = raw, gz
+        return entry[2], entry[3]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -246,11 +289,15 @@ class Handler(BaseHTTPRequestHandler):
         fresh = arg('fresh') == '1'         # 刷新按钮：跳过两秒内不重复同步的节流，立刻重读磁盘
         if path == '/':
             app.refresh(force=fresh)
-            return self.reply(app.index_html())
+            raw, gz = app.index_response()
+            return self.reply(raw, pre_gzip=gz)
         if path.startswith('/s/'):
             app.refresh(force=fresh)
             s = app.catalog.by_page.get(path[3:])
-            return self.reply(app.session_html(s)) if s else self.not_found()
+            if not s:
+                return self.not_found()
+            raw, gz = app.session_response(s)
+            return self.reply(raw, pre_gzip=gz)
         if path == '/stats':
             app.refresh(force=fresh)
             return self.reply(render.stats_page(app.catalog.sessions, app.catalog.state()))
@@ -258,7 +305,8 @@ class Handler(BaseHTTPRequestHandler):
             app.refresh(force=fresh)
             days = int(arg('days')) if arg('days').isdigit() and int(arg('days')) in RANGES else 0
             src = arg('src') if arg('src') in SOURCES else ''
-            return self.reply_json(app.figures_for(src, arg('account'), days))
+            raw, gz = app.figures_response(src, arg('account'), days)
+            return self.reply(raw, 'application/json; charset=utf-8', pre_gzip=gz)
         if path == '/api/live':
             return self.live(arg('page'))
         if path == '/api/info':

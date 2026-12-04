@@ -232,9 +232,12 @@ def token_usage(p, ctx):
     if not last or not n(total.get('total_tokens')):
         return None
     inp, cr, cw = n(last.get('input_tokens')), n(last.get('cached_input_tokens')), n(last.get('cache_write_input_tokens'))
+    out = n(last.get('output_tokens'))
+    if not (inp or out or cr or cw):
+        return None
     return {'mid': 'codex:%s:%d' % (ctx.get('sid') or '', n(total.get('total_tokens'))), 'model': ctx.get('model') or '',
             'effort': ctx.get('effort') or '', 'speed': ctx.get('speed') or '', 'inp': max(0, inp - cr - cw),
-            'out': n(last.get('output_tokens')), 'cr': cr, 'cw5': cw, 'cw1h': 0, 'web': 0,
+            'out': out, 'cr': cr, 'cw5': cw, 'cw1h': 0, 'web': 0,
             'think': n(last.get('reasoning_output_tokens'))}
 
 

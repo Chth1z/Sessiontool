@@ -239,6 +239,23 @@ class Tally:
             parts[3] += p[3]
             parts[4] += p[4]
 
+    def add_bucket(self, n, inp, out, cr, cw, web, think, unpriced, p0, p1, p2, p3, p4):
+        """按预聚合桶批量累加，供统计页筛选时跳过逐条遍历。"""
+        self.n += n
+        self.inp += inp
+        self.out += out
+        self.cr += cr
+        self.cw += cw
+        self.web += web
+        self.think += think
+        self.unpriced += unpriced
+        parts = self.parts
+        parts[0] += p0
+        parts[1] += p1
+        parts[2] += p2
+        parts[3] += p3
+        parts[4] += p4
+
     @property
     def cost(self):
         return sum(self.parts)

@@ -232,13 +232,19 @@ def usage(d):
         return None
     u = msg.get('usage') or {}
     n = lambda x: int(x or 0) if isinstance(x, (int, float)) else 0
+    inp, out = n(u.get('input_tokens')), n(u.get('output_tokens'))
+    cr = n(u.get('cache_read_input_tokens'))
     cw = n(u.get('cache_creation_input_tokens'))
+    web = n((u.get('server_tool_use') or {}).get('web_search_requests'))
+    # 复刻或重启文件里复制的旧消息常带全零 usage，跳过以免在按 mid 去重时覆盖真实用量
+    if not (inp or out or cr or cw or web):
+        return None
     cw1h = min(cw, n((u.get('cache_creation') or {}).get('ephemeral_1h_input_tokens')))
     speed = u.get('speed') or ('fast' if u.get('service_tier') == 'priority' else '')
     return {'mid': msg['id'], 'model': msg.get('model') or '', 'effort': d.get('effort') or d.get('perTurnEffort') or '',
-            'speed': speed, 'inp': n(u.get('input_tokens')), 'out': n(u.get('output_tokens')),
-            'cr': n(u.get('cache_read_input_tokens')), 'cw5': cw - cw1h, 'cw1h': cw1h,
-            'web': n((u.get('server_tool_use') or {}).get('web_search_requests')),
+            'speed': speed, 'inp': inp, 'out': out,
+            'cr': cr, 'cw5': cw - cw1h, 'cw1h': cw1h,
+            'web': web,
             'think': n((u.get('output_tokens_details') or {}).get('thinking_tokens'))}
 
 

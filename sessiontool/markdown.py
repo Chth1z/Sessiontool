@@ -1,5 +1,4 @@
 """极简 Markdown → HTML 渲染器（无第三方依赖，转义所有原始 HTML，防止 XSS）。"""
-import html
 import re
 
 LIST = re.compile(r'^(\s*)([-*+]|\d+[.)])\s+(.*)')
@@ -24,19 +23,43 @@ def _link_repl(m):
     return '<span class="flink" title="%s">%s</span>' % (url, text)
 
 
+def _esc_text(s):
+    if '&' in s:
+        s = s.replace('&', '&amp;')
+    if '<' in s:
+        s = s.replace('<', '&lt;')
+    if '>' in s:
+        s = s.replace('>', '&gt;')
+    return s
+
+
+def _esc_code(s):
+    if '&' in s:
+        s = s.replace('&', '&amp;')
+    if '<' in s:
+        s = s.replace('<', '&lt;')
+    if '>' in s:
+        s = s.replace('>', '&gt;')
+    if '"' in s:
+        s = s.replace('"', '&quot;')
+    if "'" in s:
+        s = s.replace("'", '&#x27;')
+    return s
+
+
 def inline(s):
     if not s:
         return ''
     # 绝大多数普通行不含行内 Markdown 记号，直接转义可省去全部正则扫描
     if '`' not in s and '[' not in s and '*' not in s:
-        return html.escape(s, quote=False)
+        return _esc_text(s)
     codes = []
     if '`' in s:
         def stash(m):
-            codes.append('<code>' + html.escape(m.group(1)) + '</code>')
+            codes.append('<code>' + _esc_code(m.group(1)) + '</code>')
             return '\x00%d\x00' % (len(codes) - 1)
-        s = CODE_RE.sub(stash, s.replace('\x00', ''))
-    s = html.escape(s, quote=False)
+        s = CODE_RE.sub(stash, s.replace('\x00', '') if '\x00' in s else s)
+    s = _esc_text(s)
     if '[' in s and '](' in s:
         s = LINK_RE.sub(_link_repl, s)
     if '*' in s:
@@ -60,7 +83,8 @@ def cells(row):
 
 def md(text):
     out, para = [], []
-    lines = text.replace('\r\n', '\n').split('\n')
+    lines = (text.replace('\r\n', '\n') if '\r' in text else text).split('\n')
+    list_match = LIST.match
 
     def flush():
         if para:
@@ -71,7 +95,12 @@ def md(text):
     while i < n_lines:
         ln = lines[i]
         st = ln.strip()
-        if st.startswith('```'):
+        if not st:
+            flush()
+            i += 1
+            continue
+        c0 = st[0]
+        if c0 == '`' and st.startswith('```'):
             flush()
             lang = LANG_RE.sub('', st[3:].strip().split(' ', 1)[0])[:20]
             buf = []
@@ -81,14 +110,10 @@ def md(text):
                 i += 1
             # 外面包一层，页面脚本在这层上放“复制”按钮；data-lang 用来显示语言
             out.append('<div class="code"%s><pre><code>%s</code></pre></div>'
-                       % (' data-lang="%s"' % lang if lang else '', html.escape('\n'.join(buf))))
+                       % (' data-lang="%s"' % lang if lang else '', _esc_code('\n'.join(buf))))
             i += 1
             continue
-        if not st:
-            flush()
-            i += 1
-            continue
-        if st[0] == '#':
+        if c0 == '#':
             m = HEADING_RE.match(st)
             if m:
                 flush()
@@ -96,7 +121,7 @@ def md(text):
                 out.append('<h%d>%s</h%d>' % (n, inline(m.group(2)), n))
                 i += 1
                 continue
-        if st[0] in '-*_' and len(st) >= 3 and HR_RE.fullmatch(st):
+        if c0 in '-*_' and len(st) >= 3 and HR_RE.fullmatch(st):
             flush()
             out.append('<hr>')
             i += 1
@@ -114,28 +139,29 @@ def md(text):
             tparts.append('</tbody></table></div>')
             out.append(''.join(tparts))
             continue
-        m = LIST.match(ln)
-        if m:
-            flush()
-            ordered = m.group(2)[0].isdigit()
-            start = DIGITS_RE.sub('', m.group(2)) if ordered else ''
-            buf = []
-            while i < n_lines:
-                m2 = LIST.match(lines[i])
-                if m2:
-                    buf.append([len(m2.group(1).expandtabs(4)), m2.group(3)])
-                elif lines[i].strip() and lines[i][:1] in ' \t':
-                    buf[-1][1] += '\n' + lines[i].strip()
-                else:
-                    break
-                i += 1
-            base = min(b[0] for b in buf)
-            tag = 'ol start="%s"' % start if ordered else 'ul'
-            out.append('<%s>' % tag + ''.join(
-                '<li style="margin-left:%.1fem">%s</li>' % ((ind - base) // 2 * 1.2, inline(t).replace('\n', '<br>'))
-                for ind, t in buf) + '</%s>' % tag[:2])
-            continue
-        if st[0] == '>':
+        if c0 in '-*+0123456789':
+            m = list_match(ln)
+            if m:
+                flush()
+                ordered = m.group(2)[0].isdigit()
+                start = DIGITS_RE.sub('', m.group(2)) if ordered else ''
+                buf = []
+                while i < n_lines:
+                    m2 = list_match(lines[i])
+                    if m2:
+                        buf.append([len(m2.group(1).expandtabs(4)), m2.group(3)])
+                    elif lines[i].strip() and lines[i][:1] in ' \t':
+                        buf[-1][1] += '\n' + lines[i].strip()
+                    else:
+                        break
+                    i += 1
+                base = min(b[0] for b in buf)
+                tag = 'ol start="%s"' % start if ordered else 'ul'
+                out.append('<%s>' % tag + ''.join(
+                    '<li style="margin-left:%.1fem">%s</li>' % ((ind - base) // 2 * 1.2, inline(t).replace('\n', '<br>'))
+                    for ind, t in buf) + '</%s>' % tag[:2])
+                continue
+        if c0 == '>':
             flush()
             buf = []
             while i < n_lines and lines[i].strip().startswith('>'):

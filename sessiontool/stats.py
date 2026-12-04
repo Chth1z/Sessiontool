@@ -1,11 +1,9 @@
 """总的统计：全部会话的用量、费用（按 API 价格估算）、缓存命中率，按天、模型、推理强度、账号、项目、时段分组；
 各账号的额度用量。结果可以直接转成 JSON，页面脚本画图。"""
 import collections
-import json
 from datetime import date, datetime, timedelta
 
 from . import pricing
-from .util import parse_iso_local as when
 
 SLOTS = 10          # 图上单独着色的模型数，其余并成“其他”
 PLAN_NAMES = {
@@ -34,11 +32,11 @@ def compute(cat, src='', account='', days=0):
     now = datetime.now().astimezone()
     today = now.date()
     start = today - timedelta(days=days - 1) if days else None
-    snap = cat.usage_snapshot()
+    buckets, day_hours = cat.usage_snapshot()
     # 颜色按当前来源的全部时间排定（切时间范围/账号不变色，也不被其他来源挤占槽位）
     order = collections.Counter()
-    for row in snap:
-        s, model, out, cost = row[0], row[4], row[7], row[13]
+    for row in buckets:
+        s, model, out, cost = row[0], row[2], row[6], row[17]
         if model and (not src or s.src == src):
             order[model] += cost or out / 1e6
     slot = {m: i for i, (m, _) in enumerate(order.most_common(SLOTS))}
@@ -52,34 +50,45 @@ def compute(cat, src='', account='', days=0):
     day_model = collections.defaultdict(lambda: collections.defaultdict(lambda: [0.0, 0]))
     hours = [[0] * 24 for _ in range(7)]
     active, sess_seen = set(), set()
-    for s, d, wd, hr, model, effort, inp, out, cr, cw, web, think, p, cost, tok in snap:
+    slot_get = slot.get
+    for s, d, model, effort, n, inp, out, cr, cw, web, think, unpriced, p0, p1, p2, p3, p4, cost, tok in buckets:
         if (src and s.src != src) or (account and s.account != account) or d is None or (start and d < start):
             continue
-        total.add_fast(inp, out, cr, cw, web, think, p)
-        by_day[d].add_fast(inp, out, cr, cw, web, think, p)
-        by_model[model].add_fast(inp, out, cr, cw, web, think, p)
-        by_effort[effort].add_fast(inp, out, cr, cw, web, think, p)
-        by_acct[s.account].add_fast(inp, out, cr, cw, web, think, p)
-        by_proj[(s.src, s.proj)].add_fast(inp, out, cr, cw, web, think, p)
-        by_sess[s.id].add_fast(inp, out, cr, cw, web, think, p)
-        cell = day_model[d][slot.get(model, SLOTS)]
+        total.add_bucket(n, inp, out, cr, cw, web, think, unpriced, p0, p1, p2, p3, p4)
+        by_day[d].add_bucket(n, inp, out, cr, cw, web, think, unpriced, p0, p1, p2, p3, p4)
+        by_model[model].add_bucket(n, inp, out, cr, cw, web, think, unpriced, p0, p1, p2, p3, p4)
+        by_effort[effort].add_bucket(n, inp, out, cr, cw, web, think, unpriced, p0, p1, p2, p3, p4)
+        by_acct[s.account].add_bucket(n, inp, out, cr, cw, web, think, unpriced, p0, p1, p2, p3, p4)
+        by_proj[(s.src, s.proj)].add_bucket(n, inp, out, cr, cw, web, think, unpriced, p0, p1, p2, p3, p4)
+        by_sess[s.id].add_bucket(n, inp, out, cr, cw, web, think, unpriced, p0, p1, p2, p3, p4)
+        cell = day_model[d][slot_get(model, SLOTS)]
         cell[0] += cost
         cell[1] += tok
-        hours[wd][hr] += 1
         active.add(d)
         sess_seen.add(s.id)
+    for s, d, wd, hr_items in day_hours:
+        if (src and s.src != src) or (account and s.account != account) or (start and d < start):
+            continue
+        row_h = hours[wd]
+        for hr, cnt in hr_items:
+            row_h[hr] += cnt
     # 提问和工具调用直接取自持久化/缓存的会话按日汇总，不必把全部会话条目加载到内存
     prompts, tools, per_day_prompts = 0, 0, collections.Counter()
     by_id = {s.id: s for s in cat.sessions}
     kept = [s for s in cat.sessions if keep(s)]
     sums = cat.summaries(kept)
+    start_iso = start.isoformat() if start else ''
+    dparse = {}
     for s in kept:
         dc = sums[s.id].get('day_counts') or {}
         for dk, (p_cnt, t_cnt) in dc.items():
-            d = date.fromisoformat(dk)
-            if start and d < start:
+            if start_iso and dk < start_iso:
                 continue
             if p_cnt:
+                d = dparse.get(dk)
+                if d is None:
+                    d = date.fromisoformat(dk)
+                    dparse[dk] = d
                 prompts += p_cnt
                 per_day_prompts[d] += p_cnt
                 sess_seen.add(s.id)
@@ -126,7 +135,8 @@ def compute(cat, src='', account='', days=0):
         'projects': [dict(t.json(), src=k[0], proj=k[1], sessions=proj_sessions[k])
                      for k, t in sorted(by_proj.items(), key=lambda kv: -kv[1].cost)[:20]],
         'top': [dict(t.json(), page=by_id[i].page, title=sums[i]['title'] if i in sums else cat.summary(by_id[i])['title'],
-                     proj=by_id[i].proj, src=by_id[i].src, account=(cat.account(by_id[i]) or {}).get('name', ''))
+                     proj=by_id[i].proj, src=by_id[i].src, agents=len(by_id[i].agent_files),
+                     account=(cat.account(by_id[i]) or {}).get('name', ''))
                 for i, t in sorted(by_sess.items(), key=lambda kv: -kv[1].cost)[:12] if i in by_id],
         'quota': quota(cat, account, src, acct_rank) if src in ('', 'claude', 'codex') else [],
     }
@@ -169,20 +179,13 @@ def quota(cat, account='', src='', acct_rank=None):
         for r in cat.sources.app_sessions().values():
             if r.get('_org') and r.get('_account'):
                 org_acct.setdefault(r['_org'], r['_account'])
-        latest, all_pts = {}, collections.defaultdict(list)
-        for org, t, fh, sd in cat.sources.plan_usage():
-            if fh is None and sd is None:
-                continue
-            latest[org] = (t, fh, sd)
-            val = sd if isinstance(sd, (int, float)) else fh
-            if isinstance(val, (int, float)):
-                all_pts[org].append((t, val))
+        latest, all_pts = cat.claude_quota_summary()
         for org, (t, fh, sd) in latest.items():
             key = org_acct.get(org, '')
             if account and key != account:
                 continue
             a = cat.accounts.get(key) or {}
-            pts, tmode = _pick_trend(all_pts[org], cut, t)
+            pts, tmode = _pick_trend(all_pts.get(org, ()), cut, t)
             out.append({
                 'org': org, 'src': 'claude', 'account_key': key,
                 'account': a.get('name') or org[:8], 'email': a.get('email', ''), 't': t,
@@ -191,39 +194,12 @@ def quota(cat, account='', src='', acct_rank=None):
                 'trend': pts, 'trend_mode': tmode,
             })
     if src in ('', 'codex'):
-        latest_x, all_pts_x = {}, collections.defaultdict(list)
-        for r in cat.index.quotas('codex'):
-            dt = when(r['ts'])
-            if not dt:
-                continue
-            ms = int(dt.timestamp() * 1000)
-            owner = cat.owner.get(r['file']) or cat.agent_file_owner.get(r['file'])
-            key = r['acct'] or (owner.account if owner else '') or 'codex'
-            fh, sd = r['fh'], r['sd']
-            if fh is None and sd is None:
-                continue
-            ex = {}
-            if r['extra']:
-                try:
-                    ex = json.loads(r['extra'])
-                except ValueError:
-                    ex = {}
-            prev = latest_x.get(key)
-            if not prev or ms >= prev[0]:
-                # 仅在 1 小时内合并拆分上报的 5h/7d 字段，避免把几天前的旧 5h 窗口带到最新快照里
-                near = bool(prev and ms - prev[0] <= 3600_000)
-                pex = prev[3] if near else {}
-                merged_ex = dict(pex, **ex)
-                latest_x[key] = (ms, fh if fh is not None else (prev[1] if near else None),
-                                 sd if sd is not None else (prev[2] if near else None), merged_ex)
-            val = sd if isinstance(sd, (int, float)) else fh
-            if isinstance(val, (int, float)):
-                all_pts_x[key].append((ms, val))
+        latest_x, all_pts_x = cat.codex_quota_summary()
         for key, (t, fh, sd, ex) in latest_x.items():
             if account and key != account:
                 continue
             a = cat.accounts.get(key) or {}
-            pts, tmode = _pick_trend(all_pts_x[key], cut, t)
+            pts, tmode = _pick_trend(all_pts_x.get(key, ()), cut, t)
             raw_plan = str(ex.get('plan') or '').strip().lower()
             plan = PLAN_NAMES.get(raw_plan, ex.get('plan') or '')
             resets = [x for x in (ex.get('fh_reset'), ex.get('sd_reset')) if isinstance(x, (int, float))]

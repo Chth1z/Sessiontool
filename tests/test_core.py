@@ -805,6 +805,71 @@ class SearchAndDetailsTest(Case):
         self.assertIn('刚刚写进磁盘', get('/s/' + s.page + '?fresh=1')[1].decode())
         self.assertIn('刚刚写进磁盘', get('/?fresh=1')[1].decode())
 
+    def test_lazy_template_and_pre_gzip_responses(self):
+        import gzip
+        import http.client
+        cat = self.build()
+        s, _ = self.content(cat, 'local_a')
+        raw1, gz1 = self.app.session_response(s)
+        html_srv = raw1.decode('utf-8')
+        self.assertIn('<template class="lazy-b"><details class="tool"', html_srv)
+        # 独立导出不含惰性 template 包裹的工具块，确保离线可无 JS 直接展开
+        exported = export_html(cat, s)
+        self.assertNotIn('<template class="lazy-b"><details', exported)
+        # 缓存命中后再次取响应对象引用完全复用，且不重跑 cat.info
+        orig_info = cat.info
+        called = []
+        cat.info = lambda x: (called.append(1), orig_info(x))[1]
+        try:
+            raw2, gz2 = self.app.session_response(s)
+            self.assertEqual(called, [])
+            self.assertIs(raw1, raw2)
+            self.assertIs(gz1, gz2)
+        finally:
+            cat.info = orig_info
+        # HTTP 层直接返回预压缩 gzip（会话页与统计接口）
+        self.serve()
+        con = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        for path in ('/s/' + s.page, '/api/stats?days=0'):
+            con.request('GET', path, headers={'Host': '127.0.0.1:%d' % self.port, 'Accept-Encoding': 'gzip'})
+            r = con.getresponse()
+            body = r.read()
+            self.assertEqual(r.status, 200)
+            if r.getheader('Content-Encoding') == 'gzip':
+                body = gzip.decompress(body)
+            self.assertTrue(len(body) > 0)
+        con.close()
+
+    def test_zeroed_duplicate_and_streaming_usage_dedup(self):
+        from sessiontool import stats
+        # 文件名排序更早的副本带全零 usage，原始文件里同 mid 有流式增长的 out=10 -> out=250
+        self.write('aaaa0001', [
+            user('u1', None, '复刻副本', 1, 'aaaa0001'),
+            asst('a1', 'u1', '答复', 2, 'aaaa0001', message={
+                'role': 'assistant', 'id': 'msg_stream', 'model': 'claude-opus-5-5',
+                'content': [{'type': 'text', 'text': '答复'}],
+                'usage': {'input_tokens': 0, 'output_tokens': 0, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}}),
+        ])
+        self.write('zzzz9999', [
+            user('u1', None, '原始提问', 1, 'zzzz9999'),
+            asst('a1a', 'u1', '前半段', 2, 'zzzz9999', message={
+                'role': 'assistant', 'id': 'msg_stream', 'model': 'claude-opus-5-5',
+                'content': [{'type': 'text', 'text': '前半段'}],
+                'usage': {'input_tokens': 100, 'output_tokens': 10, 'cache_read_input_tokens': 500, 'cache_creation_input_tokens': 0}}),
+            asst('a1b', 'a1a', '完整答复', 2, 'zzzz9999', message={
+                'role': 'assistant', 'id': 'msg_stream', 'model': 'claude-opus-5-5',
+                'content': [{'type': 'text', 'text': '完整答复'}],
+                'usage': {'input_tokens': 100, 'output_tokens': 250, 'cache_read_input_tokens': 500, 'cache_creation_input_tokens': 0}}),
+        ])
+        cat = self.open()
+        s_orig = [x for x in cat.sessions if x.id == 'file_zzzz9999'][0]
+        u = cat.content(s_orig)['usage']
+        st = stats.compute(cat, src='claude', days=0)
+        self.assertEqual((u['n'], u['input'], u['output'], u['cache_read']), (1, 100, 250, 500))
+        self.assertEqual((st['total']['n'], st['total']['output']), (1, 250))
+        self.assertAlmostEqual(st['total']['cost'], u['cost'], places=8)
+        self.assertAlmostEqual(st['top'][0]['cost'], u['cost'], places=8)
+
 
 class MarkdownTest(unittest.TestCase):
     def test_html_in_messages_is_escaped(self):

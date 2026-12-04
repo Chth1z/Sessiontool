@@ -4,7 +4,6 @@
 """
 import bisect
 import collections
-import html
 import json
 import os
 import re
@@ -29,7 +28,19 @@ PAGE_SCRIPTS = {
 
 
 def esc(s):
-    return html.escape(str(s), quote=True)
+    if type(s) is not str:
+        s = str(s)
+    if '&' in s:
+        s = s.replace('&', '&amp;')
+    if '<' in s:
+        s = s.replace('<', '&lt;')
+    if '>' in s:
+        s = s.replace('>', '&gt;')
+    if '"' in s:
+        s = s.replace('"', '&quot;')
+    if "'" in s:
+        s = s.replace("'", '&#x27;')
+    return s
 
 
 def fmt(iso, f='%Y-%m-%d %H:%M'):
@@ -100,7 +111,18 @@ def acct_chip(a, cls='acct'):
 
 
 def looks_like_path(s):
-    return bool(re.match(r'([A-Za-z]:[\\/]|/|~[\\/])', s)) and '\n' not in s
+    if not s or '\n' in s:
+        return False
+    c0 = s[0]
+    if c0 == '/':
+        return True
+    if len(s) >= 2:
+        c1 = s[1]
+        if c0 == '~' and c1 in '\\/':
+            return True
+        if c1 == ':' and len(s) >= 3 and s[2] in '\\/' and (('A' <= c0 <= 'Z') or ('a' <= c0 <= 'z')):
+            return True
+    return False
 
 
 def short_path(path, cwd='', keep=64):
@@ -313,6 +335,8 @@ class Renderer:
     def __init__(self, mode, cwd='', src='claude', spend=None):
         self.mode = mode
         self.cwd = cwd
+        self._cwd_prefix = (cwd.replace('/', '\\').rstrip('\\').lower() + '\\') if cwd else ''
+        self._cwd_cut = len(cwd.rstrip('\\/')) + 1 if cwd else 0
         if isinstance(src, bool):
             src = 'codex' if src else 'claude'
         p = providers.get(src)
@@ -340,7 +364,10 @@ class Renderer:
         return ' id="%s"' % key
 
     def stamp(self, iso):
-        return '<time title="%s">%s</time>' % (fmt(iso, '%Y-%m-%d %H:%M:%S'), fmt(iso, '%H:%M'))
+        t = local(iso)
+        if not t:
+            return '<time title=""></time>'
+        return '<time title="%s">%s</time>' % (t.strftime('%Y-%m-%d %H:%M:%S'), t.strftime('%H:%M'))
 
     def daymark(self, it, main):
         t = local(it.get('ts'))
@@ -402,19 +429,31 @@ class Renderer:
                 lbl = get_lbl(aid) if get_lbl else ''
                 text = esc(lbl[:20]) if lbl else ('子代理 %d' % k)
                 badges += '<a class="badge go" href="%s" data-agent="%s" title="%s">%s →</a>' % (u, esc(aid), esc(lbl or aid), text)
-        hint = short_path(t['hint'], self.cwd) if looks_like_path(t['hint']) else t['hint']
+        raw_hint = t['hint']
+        if looks_like_path(raw_hint):
+            if self._cwd_prefix and raw_hint.replace('/', '\\').rstrip('\\').lower().startswith(self._cwd_prefix):
+                p_hint = raw_hint[self._cwd_cut:]
+            else:
+                p_hint = raw_hint
+            hint = p_hint if len(p_hint) <= 64 else '…' + p_hint[-64:]
+        else:
+            hint = raw_hint
         attrs = self.anchor('t-', t['u']) + (' data-r="%s"' % t['ru'] if t['ru'] else '') + self.mode.tool_attrs(t)
         return ('<details class="tool"%s><summary><code>%s</code><span class="hint" title="%s">%s</span>%s</summary>%s</details>'
-                % (attrs, esc(t['name']), esc(t['hint']), esc(hint), badges, self.mode.tool_body(t)))
+                % (attrs, esc(t['name']), esc(raw_hint), esc(hint), badges, self.mode.tool_body(t)))
 
     def tools(self, it):
         cnt = collections.Counter(x['name'] for x in it['tools'])
         label = '、'.join('%s ×%d' % (n, c) if c > 1 else n for n, c in cnt.most_common())
         fails = sum(1 for x in it['tools'] if x['error'])
         shots = [self.mode.shot(r) for x in it['tools'] for r in x['imgs']] + [self.mode.local(p) for x in it['tools'] for p in x['local']]
+        inner = ''.join(self.tool(x) for x in it['tools'])
+        # 服务模式下将默认折叠的工具明细放入惰性 <template>，把上万条工具调用的初始活 DOM 节点降至零
+        if not self.mode.standalone:
+            inner = '<template class="lazy-b">%s</template>' % inner
         return ('<details class="tools"><summary><span class="n">%d 次工具调用</span><span class="hint">%s</span>%s</summary>%s</details>%s' % (
             len(it['tools']), esc(label), '<span class="badge err">%d 次失败</span>' % fails if fails else '',
-            ''.join(self.tool(x) for x in it['tools']), self.pics(shots, 'thumbs')))
+            inner, self.pics(shots, 'thumbs')))
 
     def sent(self, it):
         shown, names = [], []
@@ -463,11 +502,17 @@ class Renderer:
                         u, esc(aid), esc(lbl), esc(lbl[:20]))
                 if len(subs) > 4:
                     nbadges += '<span class="badge">+%d</span>' % (len(subs) - 4)
-            return '<details class="fold sys"><summary>系统通知 · %s%s%s</summary><pre>%s</pre></details>' % (
-                fmt(it['ts'], '%H:%M'), hint, nbadges, esc(it['text'][:5000]))
+            pre = '<pre>%s</pre>' % esc(it['text'][:5000])
+            if not self.mode.standalone:
+                pre = '<template class="lazy-b">%s</template>' % pre
+            return '<details class="fold sys"><summary>系统通知 · %s%s%s</summary>%s</details>' % (
+                fmt(it['ts'], '%H:%M'), hint, nbadges, pre)
         if k == 'cmd':
-            return ('<details class="fold sys"><summary>本地命令 <code>%s</code> · %s</summary><pre>%s</pre></details>'
-                    % (esc((it['cmd'] + ' ' + it['args']).strip()[:120]), fmt(it['ts'], '%H:%M'), esc(it['out'])))
+            pre = '<pre>%s</pre>' % esc(it['out'])
+            if not self.mode.standalone:
+                pre = '<template class="lazy-b">%s</template>' % pre
+            return ('<details class="fold sys"><summary>本地命令 <code>%s</code> · %s</summary>%s</details>'
+                    % (esc((it['cmd'] + ' ' + it['args']).strip()[:120]), fmt(it['ts'], '%H:%M'), pre))
         if k == 'stop':
             return self.line('你中断了这次回复', it['ts'])
         if k == 'auto':

@@ -399,6 +399,8 @@ class Catalog:
         self._summaries = {}
         self._disk_cache = None
         self._usage_snap = None
+        self._quota_cache = None
+        self._claude_quota_cache = None
         self._state_cache = None
 
     def refresh(self, progress=None, force=False):
@@ -481,6 +483,7 @@ class Catalog:
                     self.by_cli.setdefault(a['cli'], s)
         self._build_ver += 1
         self._usage_snap = None
+        self._quota_cache = None
         self._state_cache = None
 
     def _build_claude(self, sessions, files, apps, jobs, custom_titles, agents_of, nonempty, page):
@@ -857,32 +860,139 @@ class Catalog:
             return out
 
     def usage_snapshot(self):
-        """统计页专用的用量快照：预解包为纯元组并按当前目录版本与价目表缓存，切时间/来源/账号时零 SQL 与零字段查表。"""
+        """统计页专用的预聚合用量快照：把数万条逐次回复压缩为 (会话, 日期, 模型, 推理强度) 桶与按日小时计数，
+        并按当前目录版本与价目表缓存，切换时间/来源/账号时耗时从百毫秒级降到毫秒级。"""
         with self.lock:
             key = (self._build_ver, pricing.signature())
             if self._usage_snap and self._usage_snap[0] == key:
                 return self._usage_snap[1]
-            rows = self.index.usage()
-            by_cli, owner = self.by_cli, self.owner
-            snap = []
-            for r in rows:
-                s = by_cli.get(r['sid']) or owner.get(r['file'])
+            rows = self.index.usage_stats()
+            by_cli_get, owner_get = self.by_cli.get, self.owner.get
+            parts_fn = pricing.parts
+            local_fn = local_time
+            min_cache = {}
+            bmap, hmap = {}, {}
+            for fid, _mid, ts, sid, model, effort, speed, inp, out, cr, cw5, cw1h, web, think, _k in rows:
+                s = by_cli_get(sid) or owner_get(fid)
                 if not s:
                     continue
-                inp, out, cr = r['inp'], r['out'], r['cr']
-                cw5, cw1h = r['cw5'], r['cw1h']
                 cw = cw5 + cw1h
-                web, think = r['web'], r['think']
-                model, effort = r['model'], r['effort']
-                p = pricing.parts(model, r['speed'], inp, out, cr, cw5, cw1h, web)
-                t = local_time(r['ts'])
-                d = t.date() if t else None
-                cost = (p[0] + p[1] + p[2] + p[3] + p[4]) if p else 0.0
+                p = parts_fn(model, speed, inp, out, cr, cw5, cw1h, web)
+                if ts and len(ts) >= 17 and ts[-1] == 'Z' and ts[10] == 'T' and ts[13] == ':':
+                    mk = ts[:16]
+                    hm = min_cache.get(mk)
+                    if hm is None:
+                        t = local_fn(mk + ':00Z')
+                        hm = (t.date(), t.weekday(), t.hour) if t else (None, 0, 0)
+                        min_cache[mk] = hm
+                    d, wd, hr = hm
+                else:
+                    t = local_fn(ts)
+                    if t:
+                        d, wd, hr = t.date(), t.weekday(), t.hour
+                    else:
+                        d, wd, hr = None, 0, 0
                 tok = inp + out + cr + cw
-                snap.append((s, d, t.weekday() if t else 0, t.hour if t else 0, model, effort,
-                             inp, out, cr, cw, web, think, p, cost, tok))
+                if p:
+                    p0, p1, p2, p3, p4 = p
+                    cost = p0 + p1 + p2 + p3 + p4
+                    unp = 0
+                else:
+                    p0 = p1 = p2 = p3 = p4 = cost = 0.0
+                    unp = 1 if tok else 0
+                bk = (s.id, d, model, effort)
+                b = bmap.get(bk)
+                if b is None:
+                    bmap[bk] = [s, d, model, effort, 1, inp, out, cr, cw, web, think, unp, p0, p1, p2, p3, p4, cost, tok]
+                else:
+                    b[4] += 1
+                    b[5] += inp
+                    b[6] += out
+                    b[7] += cr
+                    b[8] += cw
+                    b[9] += web
+                    b[10] += think
+                    b[11] += unp
+                    b[12] += p0
+                    b[13] += p1
+                    b[14] += p2
+                    b[15] += p3
+                    b[16] += p4
+                    b[17] += cost
+                    b[18] += tok
+                if d is not None:
+                    hk = (s.id, d)
+                    h = hmap.get(hk)
+                    if h is None:
+                        hrs = [0] * 24
+                        hrs[hr] = 1
+                        hmap[hk] = (s, d, wd, hrs)
+                    else:
+                        h[3][hr] += 1
+            buckets = [tuple(v) for v in bmap.values()]
+            day_hours = [(s, d, wd, tuple((hr, cnt) for hr, cnt in enumerate(hrs) if cnt))
+                         for s, d, wd, hrs in hmap.values()]
+            snap = (buckets, day_hours)
             self._usage_snap = (key, snap)
             return snap
+
+    def claude_quota_summary(self):
+        """缓存解析好的 Claude 额度快照 (latest, all_pts)，源文件未变时零重复扫描。"""
+        with self.lock:
+            raw = self.sources.plan_usage()
+            if self._claude_quota_cache and self._claude_quota_cache[0] is raw:
+                return self._claude_quota_cache[1]
+            latest, all_pts = {}, collections.defaultdict(list)
+            for org, t, fh, sd in raw:
+                if fh is None and sd is None:
+                    continue
+                latest[org] = (t, fh, sd)
+                val = sd if isinstance(sd, (int, float)) else fh
+                if isinstance(val, (int, float)):
+                    all_pts[org].append((t, val))
+            res = (latest, dict(all_pts))
+            self._claude_quota_cache = (raw, res)
+            return res
+
+    def codex_quota_summary(self):
+        """缓存解析好的 Codex 额度快照 (latest, all_pts)，目录版本未变时零 SQL 与零时间/JSON 重复解析。"""
+        with self.lock:
+            if self._quota_cache and self._quota_cache[0] == self._build_ver:
+                return self._quota_cache[1]
+            latest_x, all_pts_x = {}, collections.defaultdict(list)
+            owner_get, ag_owner_get = self.owner.get, self.agent_file_owner.get
+            local_fn = local_time
+            for r in self.index.quotas('codex'):
+                fh, sd = r['fh'], r['sd']
+                if fh is None and sd is None:
+                    continue
+                dt = local_fn(r['ts'])
+                if not dt:
+                    continue
+                ms = int(dt.timestamp() * 1000)
+                owner = owner_get(r['file']) or ag_owner_get(r['file'])
+                key = r['acct'] or (owner.account if owner else '') or 'codex'
+                ex = {}
+                raw_ex = r['extra']
+                if raw_ex:
+                    try:
+                        ex = json.loads(raw_ex)
+                    except ValueError:
+                        ex = {}
+                prev = latest_x.get(key)
+                if not prev or ms >= prev[0]:
+                    # 仅在 1 小时内合并拆分上报的 5h/7d 字段，避免把几天前的旧 5h 窗口带到最新快照里
+                    near = bool(prev and ms - prev[0] <= 3600_000)
+                    pex = prev[3] if near else {}
+                    merged_ex = dict(pex, **ex) if ex else (dict(pex) if pex else {})
+                    latest_x[key] = (ms, fh if fh is not None else (prev[1] if near else None),
+                                     sd if sd is not None else (prev[2] if near else None), merged_ex)
+                val = sd if isinstance(sd, (int, float)) else fh
+                if isinstance(val, (int, float)):
+                    all_pts_x[key].append((ms, val))
+            res = (latest_x, dict(all_pts_x))
+            self._quota_cache = (self._build_ver, res)
+            return res
 
     def merged(self, s, depth=0):
         """(记录, 父子关系)：父会话里更早的部分 + 自己的各份记录，去重后按时间排序。

@@ -674,17 +674,26 @@
     frag.appendChild(two);
     c = card('推理强度', '', null, two);
     c.body.appendChild(ST.grid(['推理强度', '回复', '输出', '其中思考', '费用'], d.efforts.map(function (e) {
-      var lbl = e.effort || (function () { var sp = el('span', null, '（未记录）'); sp.title = '模型未单独记录推理强度（如 Flash 默认档或早期记录）'; return sp; })();
+      var lbl;
+      if (e.effort === 'default') {
+        lbl = el('span', null, 'default');
+        lbl.title = '模型默认推理强度（如 Flash 默认档）';
+      } else if (e.effort) {
+        lbl = e.effort;
+      } else {
+        lbl = el('span', null, '（未记录）');
+        lbl.title = '模型未单独记录推理强度（如早期记录）';
+      }
       return [lbl, ST.compact(e.n), ST.compact(e.output), ST.compact(e.thinking), ST.cost(e)];
     }), { share: d.efforts.map(function (e) { return t.cost ? e.cost / t.cost : 0; }) }));
-    c = card('项目', '前 20 个', null, two);
+    c = card('项目', '按项目汇总全部会话（前 20 个）', null, two);
     c.body.appendChild(ST.grid(['项目', '会话', '回复', 'Tokens', '费用'], d.projects.map(function (p) {
       var meta = ST.SRC[p.src];
       var suffix = src === 'all' && multi && meta ? '（' + meta.name + '）' : '';
       return [p.proj + suffix, p.sessions, ST.compact(p.n), ST.compact(p.tokens), ST.cost(p)];
     }), { share: d.projects.map(function (p) { return t.cost ? p.cost / t.cost : 0; }) }));
 
-    c = card('花得最多的会话', '');
+    c = card('花得最多的会话', '按单场会话汇总（含各自子代理）');
     var ol = el('ol', 'toplist');
     d.top.forEach(function (x) {
       var li = el('li'), head = el('div', 'tl-title'), a = el('a', null, x.title);
@@ -693,7 +702,8 @@
       var meta = ST.SRC[x.src];
       if (src === 'all' && multi && meta) head.appendChild(el('span', 'badge ' + meta.badge, meta.name));
       li.appendChild(head);
-      li.appendChild(el('small', null, x.proj + (x.account ? ' · ' + x.account : '') + ' · ' + ST.compact(x.n) + ' 次回复'));
+      li.appendChild(el('small', null, x.proj + (x.account ? ' · ' + x.account : '') + ' · ' + ST.compact(x.n) + ' 次回复'
+        + (x.agents ? ' · 含 ' + x.agents + ' 个子代理' : '')));
       li.appendChild(el('b', null, ST.cost(x)));
       ol.appendChild(li);
     });
