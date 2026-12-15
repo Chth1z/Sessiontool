@@ -223,6 +223,8 @@ ICONS = {
     'search': '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>',
     'keys': '<rect x="3" y="6" width="18" height="12" rx="2.5"/><path d="M7 10h.01M11 10h.01M15 10h.01M8 14h8" stroke-width="2.2"/>',
     'list': '<path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01" stroke-width="2"/>',
+    'agents': '<circle cx="9" cy="7.5" r="3"/><path d="M3.5 19c0-2.9 2.5-5 5.5-5s5.5 2.1 5.5 5"/>'
+              '<circle cx="17" cy="9" r="2.4"/><path d="M16 14.3c2.5.3 4.5 2 4.5 4.7"/>',
     'table': '<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 10h17M3.5 15h17M10 10v9.5"/>',
     'sort': '<path d="M7 4v16M7 20l-3.5-3.5M7 20l3.5-3.5M17 20V4M17 4l-3.5 3.5M17 4l3.5 3.5"/>',
     'chev': '<path d="M6 9l6 6 6-6"/>',
@@ -728,34 +730,89 @@ def changed_files(c, cwd):
     return '<details class="files"><summary>修改过 %d 个文件</summary><ul>%s</ul></details>' % (len(c['changed']), ''.join(rows))
 
 
-def subagents_panel(info, mode):
-    """会话顶部可展开的子代理总览：点击任意子代理即在当前页滑出内嵌阅读面板，不必离开当前会话。"""
-    subs = (info or {}).get('subagents') or []
-    if not subs or mode.standalone:
-        return ''
-    running = sum(1 for a in subs if a.get('state') == 'running')
-    extra = '（%d 个运行中）' % running if running else ''
-    rows = []
-    for a in subs:
-        aid = a['id']
-        url = mode.agent(aid) or ('/agent/' + quote(aid, safe=''))
-        meta = []
-        if a.get('role') and a['role'] != a['name']:
-            meta.append(a['role'])
-        if a.get('model'):
-            meta.append(a['model'])
+def _sub_meta(a, include_state=True):
+    meta = []
+    if a.get('role') and a['role'] != a['name']:
+        meta.append(a['role'])
+    if a.get('model'):
+        meta.append(a['model'])
+    if include_state:
         st = a.get('state')
         if st == 'running':
             meta.append('运行中')
         elif st in ('killed', 'finished'):
             meta.append('已结束')
+    return meta
+
+
+def subagents_pill(info, mode):
+    """会话工作区顶栏的醒目子代理状态胶囊（按 G 或点击可直达子代理抽屉/导航）。"""
+    subs = (info or {}).get('subagents') or []
+    if not subs or mode.standalone:
+        return ''
+    running = sum(1 for a in subs if a.get('state') == 'running')
+    cls = 'sub-pill run' if running else 'sub-pill'
+    run_html = '<span class="sp-run">%d 运行中</span>' % running if running else ''
+    return ('<button type="button" class="%s" data-act="subagents" title="查看子代理（G）">'
+            '%s<span>%d 个子代理</span>%s</button>' % (cls, icon('agents'), len(subs), run_html))
+
+
+def nav_subagents(info, mode):
+    """会话左栏顶部常驻的子代理导航器：随滚随点，一键滑出右侧子代理阅读抽屉。"""
+    subs = (info or {}).get('subagents') or []
+    if not subs or mode.standalone:
+        return ''
+    running = sum(1 for a in subs if a.get('state') == 'running')
+    run_tag = '<span class="ns-run">%d 运行中</span>' % running if running else ''
+    rows = []
+    for a in subs:
+        aid = a['id']
+        url = mode.agent(aid) or ('/agent/' + quote(aid, safe=''))
+        st = a.get('state') or ''
+        dot_cls = ('sdot ' + st) if st in ('running', 'finished', 'killed') else 'sdot'
+        a_cls = ' class="run"' if st == 'running' else ''
+        meta = _sub_meta(a, include_state=True)
         meta_html = '<small>%s</small>' % esc(' · '.join(meta)) if meta else ''
         qkey = esc((a['name'] + ' ' + ' '.join(meta) + ' ' + aid[:8]).lower())
-        rows.append('<li data-q="%s"><a href="%s" data-agent="%s" title="%s"><b>%s</b>%s</a></li>' % (
-            qkey, url, esc(aid), esc(a['name']), esc(a['name']), meta_html))
-    filt = '<input type="search" class="sub-filter" placeholder="筛选 %d 个子代理…">' % len(subs) if len(subs) > 12 else ''
-    return ('<details class="files subagents"><summary>包含 %d 个子代理%s</summary>%s<ul>%s</ul></details>'
-            % (len(subs), extra, filt, ''.join(rows)))
+        rows.append('<li data-q="%s"><a href="%s" data-agent="%s"%s title="%s">'
+                    '<i class="%s"></i><span class="ns-info"><b>%s</b>%s</span></a></li>'
+                    % (qkey, url, esc(aid), a_cls, esc(a['name']), dot_cls, esc(a['name']), meta_html))
+    filt = '<input type="search" class="sub-filter" placeholder="筛选 %d 个子代理…">' % len(subs) if len(subs) > 8 else ''
+    return ('<details class="nav-subs" open><summary>%s<b>子代理</b><span class="ns-c">%d</span>%s</summary>'
+            '%s<ul class="ns-list">%s</ul></details>'
+            % (icon('agents'), len(subs), run_tag, filt, ''.join(rows)))
+
+
+def subagents_strip(info, mode):
+    """会话概览头部的紧凑横向子代理胶囊带（常驻可见，离线导出亦保留参与者概览）。"""
+    subs = (info or {}).get('subagents') or []
+    if not subs:
+        return ''
+    chips = []
+    for idx, a in enumerate(subs):
+        aid = a['id']
+        st = a.get('state') or ''
+        dot_cls = ('sdot ' + st) if st in ('running', 'finished', 'killed') else 'sdot'
+        cls_bits = ['sub-chip']
+        if st == 'running':
+            cls_bits.append('run')
+        if idx >= 8:
+            cls_bits.append('extra')
+        cls = ' '.join(cls_bits)
+        short_meta = a.get('model') or (a.get('role') if a.get('role') and a['role'] != a['name'] else '') or ''
+        meta_html = '<small>%s</small>' % esc(short_meta) if short_meta else ''
+        tip = esc(' · '.join([a['name']] + _sub_meta(a, include_state=True)))
+        if mode.standalone:
+            chips.append('<span class="%s" title="%s"><i class="%s"></i><b>%s</b>%s</span>'
+                         % (cls, tip, dot_cls, esc(a['name']), meta_html))
+        else:
+            url = mode.agent(aid) or ('/agent/' + quote(aid, safe=''))
+            chips.append('<a class="%s" href="%s" data-agent="%s" title="%s"><i class="%s"></i><b>%s</b>%s</a>'
+                         % (cls, url, esc(aid), tip, dot_cls, esc(a['name']), meta_html))
+    if len(subs) > 8:
+        chips.append('<button type="button" class="sub-more" data-act="submore" aria-expanded="false">+%d 更多</button>'
+                     % (len(subs) - 8))
+    return '<div class="sub-strip">%s</div>' % ''.join(chips)
 
 
 def agent_fragment(s, c, mode, info):
@@ -873,26 +930,33 @@ def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=
     more += '<button type="button" data-act="keys">键盘快捷键<small>按 ? 也可以打开</small></button>'
     search = ('<label class="find-in">%s<input id="fq" type="search" placeholder="搜索本会话…" '
               'title="空格分隔多个词；按 / 聚焦，Enter 下一处，Shift+Enter 上一处"></label>' % icon('search'))
+    nav_subs_html = nav_subagents(info, mode)
+    sub_pill_html = subagents_pill(info, mode)
     bar_nav = ''
     if back:
         bar_nav += '<a class="ib bar-nav" href="%s" title="%s" aria-label="%s">%s</a>' % (
             back[0], esc(back[1]), esc(back[1]), icon('back'))
     elif not mode.standalone:
         bar_nav += '<a class="ib bar-nav" href="/" title="全部会话" aria-label="全部会话">%s</a>' % icon('back')
-    if r.toc:
-        bar_nav += ('<button type="button" class="ib bar-nav" data-act="toc" title="提问目录" aria-label="提问目录">%s</button>'
-                    % icon('list'))
-    bar = ('<div class="bar">' + bar_nav + search + VIEW + '<span class="sp"></span>' + tools
+    if r.toc or nav_subs_html:
+        nav_lbl = '目录与子代理' if nav_subs_html else '提问目录'
+        bar_nav += ('<button type="button" class="ib bar-nav" data-act="toc" title="%s" aria-label="%s" '
+                    'aria-expanded="false">%s</button>' % (nav_lbl, nav_lbl, icon('list')))
+    bar = ('<div class="bar">' + bar_nav + VIEW + sub_pill_html + '<span class="sp"></span>' + search + tools
            + '<details class="menu"><summary class="ib" title="更多" aria-label="更多">' + icon('more') + '</summary><div>' + more
            + '</div></details>' + THEME_BUTTON + '</div>')
     if back:
         home = '<a class="back" href="%s">%s%s</a>' % (back[0], icon('left'), esc(back[1]))
     else:
         home = '' if mode.standalone else '<a class="back" href="/">%s全部会话</a>' % icon('left')
+    nav_ctx = ('<div class="nav-ctx"><span class="proj" title="%s"><i style="background:hsl(%d 55%% 55%%)"></i>%s</span>%s</div>'
+               % (esc(s.cwd), hue(s.proj), esc(s.proj), src_badge(src)))
     toc = ''.join(r.toc)
-    nav = ('<div class="nav-top">' + home + '<div class="navhead"><span>提问目录</span>'
+    nav = ('<div class="nav-top">' + home + nav_ctx + '</div>'
+           '<div id="nav-subs">' + nav_subs_html + '</div>'
+           '<div class="navhead"><span>提问目录</span>'
            '<button type="button" class="toc-sort" data-act="tocsort" title="切换提问目录顺序">'
-           '%s<span>正序</span></button></div></div><div class="toc">' % icon('sort') + toc + '</div>')
+           '%s<span>正序</span></button></div><div class="toc">' % icon('sort') + toc + '</div>')
     chunked = bool(live and (len(blocks) > CHUNK_BLOCKS or sum(len(b) for b in blocks) > CHUNK_BYTES))
     attrs = ' data-page="%s" data-state="/api/state?page=%s" data-sig="%s"' % (s.page, s.page, state) if live else ''
     if not mode.standalone:
@@ -901,13 +965,13 @@ def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=
         attrs += ' data-chunked="1"'
     attrs += ' data-src="%s"' % providers.get(src).key
     head_html = ''.join(['<header class="head"><div class="crumbs">', crumbs, '</div><h1>', esc(c['title']), '</h1><div class="facts">',
-                         ''.join(facts), '</div>', changed_files(c, s.cwd), subagents_panel(info, mode), '</header>'])
+                         ''.join(facts), '</div>', subagents_strip(info, mode), changed_files(c, s.cwd), '</header>'])
     # 拼接而不是 % 格式化：内嵌的样式和脚本里有 % 号
     top = ''.join([head(c['title'], mode.standalone), '<body class="session"', attrs, '>', SPRITE,
-                   '<div class="progress"></div><div class="layout"><nav>', nav, '</nav><main><div class="page">', bar])
-    return {'title': c['title'], 'sig': state, 'top': top, 'head': head_html, 'toc': toc, 'blocks': blocks, 'keys': r.keys,
-            'anchors': r.anchors, 'chunked': chunked, 'info': info or None, 'standalone': mode.standalone,
-            'turn_cache': getattr(r, 'turn_cache', None)}
+                   '<div class="progress"></div><div class="layout"><nav>', nav, '</nav><main>', bar, '<div class="page">'])
+    return {'title': c['title'], 'sig': state, 'top': top, 'head': head_html, 'toc': toc, 'nav_subs': nav_subs_html,
+            'blocks': blocks, 'keys': r.keys, 'anchors': r.anchors, 'chunked': chunked, 'info': info or None,
+            'standalone': mode.standalone, 'turn_cache': getattr(r, 'turn_cache', None)}
 
 
 def session_html(v):
@@ -972,7 +1036,14 @@ def index_row(s, c, depth, now, i, accounts):
             % (esc(ident), icon('copy'), icon('info')))
     u = c.get('usage') or {}
     spent = '<span class="spent" title="%s">%s</span>' % (esc(usage_tip(u)), cost_text(u)) if u.get('n') else ''
-    subcnt = '<span class="subcnt">%d 个子代理</span>' % len(s.agent_files) if s.agent_files else ''
+    n_ag = len(getattr(s, 'agent_ids', None) or s.agent_files)
+    n_run = getattr(s, 'running_agents', 0)
+    if n_ag:
+        ag_cls = 'badge ag run' if n_run else 'badge ag'
+        ag_tip = ('包含 %d 个子代理（%d 个运行中）' % (n_ag, n_run)) if n_run else ('包含 %d 个子代理' % n_ag)
+        subcnt = '<span class="%s" title="%s">%s%d 个子代理</span>' % (ag_cls, ag_tip, icon('agents'), n_ag)
+    else:
+        subcnt = ''
     return ('<div class="row%s%s" data-page="%s" data-p="%s" data-t="%s" data-a="%s" data-src="%s" data-acct="%s" '
             'style="--d:%d;--i:%d;--c:hsl(%d 55%% 55%%)">'
             '<a class="cover" href="/s/%s" aria-label="%s"></a>'

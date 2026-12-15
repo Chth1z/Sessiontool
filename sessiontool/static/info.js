@@ -85,11 +85,59 @@
       b.appendChild(go);
     }
 
-    let s = ST.section(b, '标识');
+    let s;
+    if (d.subagents?.length) {
+      const runN = d.subagents.filter(a => a.state === 'running').length;
+      s = ST.section(b, `子代理（${d.subagents.length}${runN ? ` · ${runN} 运行中` : ''}）`);
+      s.className = 'sub-sec';
+      const agFrom = d.is_agent && d.cli ? '?from=' + encodeURIComponent(d.cli) : '';
+      for (const ag of d.subagents) {
+        const meta = subagentMeta(ag);
+        const dotCls = 'sdot' + (ag.state ? ' ' + ag.state : '');
+        if (ST.served) {
+          const a = el('a', 'rel dsub' + (ag.state === 'running' ? ' run' : ''));
+          a.href = '/agent/' + encodeURIComponent(ag.id) + agFrom;
+          a.dataset.agent = ag.id;
+          const infoBox = el('span', 'dsub-in');
+          infoBox.appendChild(el('b', null, ag.name));
+          if (meta) infoBox.appendChild(el('small', null, meta));
+          a.append(el('i', dotCls), infoBox, ST.icon('right'));
+          s.appendChild(a);
+        } else {
+          const row = el('div', 'rel dsub');
+          const infoBox = el('span', 'dsub-in');
+          infoBox.appendChild(el('b', null, ag.name));
+          if (meta) infoBox.appendChild(el('small', null, meta));
+          row.append(el('i', dotCls), infoBox);
+          s.appendChild(row);
+        }
+      }
+    }
+
+    const rel = [
+      ...(d.owner ? [['所属会话', d.owner]] : []),
+      ...(d.parent ? [['复刻自', d.parent]] : []),
+      ...(d.children || []).map(x => ['它的复刻', x]),
+    ];
+    if (rel.length) {
+      s = ST.section(b, '相关会话');
+      for (const [label, target] of rel) {
+        if (ST.served) {
+          const a = el('a', 'rel');
+          a.href = '/s/' + target.page;
+          a.append(el('small', null, label), el('span', null, target.title));
+          s.appendChild(a);
+        } else {
+          s.appendChild(el('div', 'rel', `${label}：${target.title}`));
+        }
+      }
+    }
+
+    s = ST.section(b, '标识');
     if (d.id) s.appendChild(ST.field('应用会话 ID', d.id, { hint: '在 Claude 里提到这个会话时用它' }));
     if (d.cli) s.appendChild(ST.field(d.is_agent ? '子代理 ID' : p.idLabel, d.cli, { hint: d.is_agent ? '' : p.idHint }));
     if (d.agent_path) s.appendChild(ST.field('子代理路径', d.agent_path));
-    for (const f of d.files) if (!f.current) s.appendChild(ST.field('更早的记录 ID', f.id));
+    for (const f of d.files) if (!f.current && f.id && f.id !== d.cli) s.appendChild(ST.field('更早的记录 ID', f.id));
     if (d.resume) s.appendChild(ST.field('恢复命令', d.resume, { hint: '在终端里的项目文件夹下运行' }));
     if (d.link) s.appendChild(ST.field('应用链接', d.link));
 
@@ -140,48 +188,6 @@
         bars.appendChild(r);
       }
       s.appendChild(bars);
-    }
-
-    if (d.first_prompt) {
-      s = ST.section(b, '提问');
-      s.appendChild(ST.field('第一条', d.first_prompt, { plain: true, copy: false }));
-      if (d.last_prompt && d.last_prompt !== d.first_prompt) s.appendChild(ST.field('最近一条', d.last_prompt, { plain: true, copy: false }));
-    }
-
-    const rel = [
-      ...(d.owner ? [['所属会话', d.owner]] : []),
-      ...(d.parent ? [['复刻自', d.parent]] : []),
-      ...(d.children || []).map(x => ['它的复刻', x]),
-    ];
-    if (rel.length) {
-      s = ST.section(b, '相关会话');
-      for (const [label, target] of rel) {
-        if (ST.served) {
-          const a = el('a', 'rel');
-          a.href = '/s/' + target.page;
-          a.append(el('small', null, label), el('span', null, target.title));
-          s.appendChild(a);
-        } else {
-          s.appendChild(el('div', 'rel', `${label}：${target.title}`));
-        }
-      }
-    }
-    if (d.subagents?.length) {
-      s = ST.section(b, `子代理（${d.subagents.length}）`);
-      const agFrom = d.is_agent && d.cli ? '?from=' + encodeURIComponent(d.cli) : '';
-      for (const ag of d.subagents) {
-        const meta = subagentMeta(ag);
-        const label = meta ? `${ag.name} · ${meta}` : ag.name;
-        if (ST.served) {
-          const a = el('a', 'rel');
-          a.href = '/agent/' + encodeURIComponent(ag.id) + agFrom;
-          a.dataset.agent = ag.id;
-          a.append(el('small', null, ag.id.slice(0, 8)), el('span', null, label));
-          s.appendChild(a);
-        } else {
-          s.appendChild(el('div', 'rel', label));
-        }
-      }
     }
   };
 
@@ -339,6 +345,19 @@
   /* ================= 会话内嵌子代理阅读抽屉与筛选 ================= */
 
   let agentStack = [], agentCtrl = null, agentView = 'full', agentLiveState = '', agentLiveId = '';
+  const markActiveAgent = aid => {
+    for (const x of $$('#nav-subs a[data-agent], .sub-strip a[data-agent]')) {
+      x.classList.toggle('on', !!aid && x.dataset.agent === aid);
+    }
+  };
+  ST.onLayerClosed = kind => {
+    if (kind === 'drawer' && !$('.drawer.agent-drawer.in')) {
+      agentCtrl?.abort();
+      agentLiveId = '';
+      agentLiveState = '';
+      markActiveAgent('');
+    }
+  };
 
   const paintAgentDrawer = (b, j, aid, preserveScroll) => {
     if (!b.isConnected) return;
@@ -347,6 +366,7 @@
     const wasAtEnd = preserveScroll && (b.scrollTop + b.clientHeight >= b.scrollHeight - 80);
     agentLiveId = aid;
     agentLiveState = j.state || '';
+    markActiveAgent(aid);
     b.textContent = '';
     const h2 = b.closest('.drawer')?.querySelector('header h2');
     if (h2) h2.textContent = j.title || ('子代理：' + aid.slice(0, 8));
@@ -478,6 +498,7 @@
       agentStack = [{ id: aid, title: aid.slice(0, 8) }];
       b = ST.openLayer('drawer wide agent-drawer', '子代理');
     }
+    markActiveAgent(aid);
     loadAgentInto(b, aid, false);
   };
 
@@ -519,7 +540,7 @@
   document.addEventListener('input', e => {
     const inp = e.target;
     if (!inp?.classList?.contains('sub-filter')) return;
-    const box = inp.closest('details.subagents');
+    const box = inp.closest('details.nav-subs, details.subagents');
     if (!box) return;
     const words = ST.terms(inp.value);
     for (const li of $$('ul > li', box)) {

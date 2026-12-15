@@ -137,7 +137,7 @@ def compute(cat, src='', account='', days=0):
         'projects': [dict(t.json(), src=k[0], proj=k[1], sessions=proj_sessions[k])
                      for k, t in sorted(by_proj.items(), key=lambda kv: -kv[1].cost)[:20]],
         'top': [dict(t.json(), page=by_id[i].page, title=sums[i]['title'] if i in sums else cat.summary(by_id[i])['title'],
-                     proj=by_id[i].proj, src=by_id[i].src, agents=len(by_id[i].agent_files),
+                     proj=by_id[i].proj, src=by_id[i].src, agents=len(by_id[i].agent_ids or by_id[i].agent_files),
                      account=(cat.account(by_id[i]) or {}).get('name', ''))
                 for i, t in sorted(by_sess.items(), key=lambda kv: -kv[1].cost)[:12] if i in by_id],
         'quota': quota(cat, account, src, acct_rank) if src in ('', 'claude', 'codex') else [],

@@ -32,6 +32,7 @@ JS_CMD = re.compile(r'\bcmd\s*:\s*(?:"((?:[^"\\\n]|\\.)*)"|\'((?:[^\'\\\n]|\\.)*
 JS_TOOL = re.compile(r'\btools\.(\w+)\s*\(')
 JS_SPAWN = re.compile(r'\b(?:tools\.spawn_agent|spawn)\s*\(')
 SHELL_FLAGS = ('-lc', '-c', '-Command', '-command', '/c', '/C')
+STEM_UUID_RE = re.compile(r'(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])', re.I)
 
 
 def clean_approval(val):
@@ -60,8 +61,17 @@ def _fmt_ms(ms):
 
 
 def file_cli(path):
-    """rollout-<时间>-<线程 ID>.jsonl → 线程 ID。"""
-    return os.path.splitext(os.path.basename(path))[0][-36:]
+    """rollout-<时间>-<线程 ID>[_<分段 ID>].jsonl → 线程 ID。"""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    uuids = STEM_UUID_RE.findall(stem)
+    return uuids[0].lower() if uuids else stem[-36:]
+
+
+def init_file_ctx(ctx, path):
+    stem = os.path.splitext(os.path.basename(path))[0]
+    uuids = STEM_UUID_RE.findall(stem)
+    if len(uuids) >= 2:
+        ctx.setdefault('seg', uuids[1].lower())
 
 
 def injected(text):
@@ -262,13 +272,13 @@ def _build_usage(u, mid, model, ctx):
 
 def token_usage(p, ctx):
     """token_count 事件 → 一次回复的用量。OpenAI 的输入数里含了读、写缓存的部分，这里拆开；输出数里含推理。
-    同一次回复的事件可能记两遍：编号用会话至今的累计总数，重复的自然合并。"""
+    同一次回复的事件可能记两遍：编号用会话（或当前分页段）至今的累计总数，重复的自然合并。"""
     info = p.get('info') or {}
     last, total = info.get('last_token_usage') or {}, info.get('total_token_usage') or {}
     tot = int(total.get('total_tokens')) if isinstance(total.get('total_tokens'), (int, float)) else 0
     if not last or not tot:
         return None
-    return _build_usage(last, 'codex:%s:%d' % (ctx.get('sid') or '', tot), '', ctx)
+    return _build_usage(last, 'codex:%s:%d' % (ctx.get('seg') or ctx.get('sid') or '', tot), '', ctx)
 
 
 def usage_record(p, ctx):
@@ -278,8 +288,9 @@ def usage_record(p, ctx):
         return None
     rid = p.get('response_id')
     tot = (p.get('thread_token_usage') or {}).get('total_tokens')
+    scope = ctx.get('seg') or ctx.get('sid') or ''
     mid = ('codex:resp:' + rid) if isinstance(rid, str) and rid else (
-        'codex:%s:%d' % (ctx.get('sid') or '', int(tot) if isinstance(tot, (int, float)) else 0))
+        'codex:%s:%d' % (scope, int(tot) if isinstance(tot, (int, float)) else 0))
     model = p.get('model') if isinstance(p.get('model'), str) and p['model'] else ''
     return _build_usage(u, mid, model, ctx)
 
@@ -361,9 +372,21 @@ def parse_line(d, ctx, extra=None):
             src_val = 'subagent'
         for k, v in (('sid', p.get('id')), ('cwd', p.get('cwd')), ('version', p.get('cli_version')), ('origin', p.get('originator')),
                      ('source', src_val), ('acct', p.get('creator_account_id')), ('provider', p.get('model_provider')),
-                     ('branch', git.get('branch'))):
+                     ('branch', git.get('branch')), ('forked_from', p.get('forked_from_id')),
+                     ('history_mode', p.get('history_mode')), ('meta_ts', p.get('timestamp') or d.get('timestamp'))):
             if isinstance(v, str) and v:
                 ctx.setdefault(k, v)            # 只认第一份：分叉出来的记录会带上原线程的 session_meta
+        hb = p.get('history_base')
+        if isinstance(hb, dict) and 'history_base' not in ctx:
+            hb_clean = {}
+            if isinstance(hb.get('thread_id'), str) and hb['thread_id'].strip():
+                hb_clean['thread_id'] = hb['thread_id'].strip()
+            for hk in ('end_ordinal_exclusive', 'end_byte_offset'):
+                hv = hb.get(hk)
+                if isinstance(hv, int) and not isinstance(hv, bool) and hv >= 0:
+                    hb_clean[hk] = hv
+            if hb_clean:
+                ctx['history_base'] = hb_clean
         return [], None
     if t == 'turn_context':
         mode = (p.get('collaboration_mode') or {}).get('settings') or {}

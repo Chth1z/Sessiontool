@@ -157,7 +157,8 @@ class CodexTest(StoreCase):
         page = render.session_page(s, c, render.ServerMode(), info=info)
         self.assertIn('<b>Codex</b>', page)
         self.assertIn('<details class="fold think" open>', page)
-        self.assertIn('<main><div class="page">', page)
+        self.assertIn('<main><div class="bar">', page)
+        self.assertIn('<div class="page"><header class="head">', page)
         idx_html = self.app.index_html()
         self.assertIn('class="seg srcs"', idx_html)
         self.assertIn('class="src-all" data-s="all"', idx_html)
@@ -440,6 +441,208 @@ class CodexTest(StoreCase):
         st = stats.compute(cat, src='codex')
         self.assertEqual(len(st['quota']), 1)
         self.assertEqual((st['quota'][0]['seven_day'], st['quota'][0]['plan']), (33.0, 'Pro Lite'))
+
+    def test_codex_paginated_multi_segment_rollouts_subagent_segments_and_fork(self):
+        # 1) 复现 Codex 0.177.4 分页多段 rollout：
+        #    F1 (<tid>.jsonl) 含前两轮完整对话 + 2 次 token_usage_record，末尾 off >= cutoff 为被中断改写的第 3 轮；
+        #    F2 (<tid>_<seg_id>.jsonl) session_meta 带相同 id、history_mode='paginated'、history_base.end_byte_offset=cutoff；
+        #    同时包含一个同样分页为 2 段文件的子代理 + 一个跨线程复刻的子会话。
+        tid_main = '01a27586-4045-7bb1-9e32-f54f41fee0a1'
+        seg2_id = '01a275d6-5ef5-74e0-83a1-7f924efb67f8'
+        sub_tid = '01a275aa-1111-7000-8000-0000000000aa'
+        sub_seg2 = '01a275bb-2222-7000-8000-0000000000bb'
+        fork_tid = '01a27600-3333-7000-8000-0000000000cc'
+
+        d1 = os.path.join(self.tmp.name, 'codex', 'sessions', '2026', '12', '15')
+        d2 = os.path.join(self.tmp.name, 'codex', 'sessions', '2026', '12', '16')
+        os.makedirs(d1, exist_ok=True)
+        os.makedirs(d2, exist_ok=True)
+
+        f1_trunk = [
+            {'timestamp': '2026-12-15T17:07:42.000Z', 'type': 'session_meta',
+             'payload': {'id': tid_main, 'cwd': 'C:\\work\\paginated', 'originator': 'Codex Desktop',
+                         'cli_version': '0.177.4', 'creator_account_id': 'acct-pg'}},
+            {'timestamp': '2026-12-15T17:07:43.000Z', 'type': 'turn_context',
+             'payload': {'model': 'gpt-6.3-astra', 'effort': 'high'}},
+            {'timestamp': '2026-12-15T17:08:00.000Z', 'type': 'response_item',
+             'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '第一轮首段提问 UniqueSegOne'}]}},
+            {'timestamp': '2026-12-15T17:10:00.000Z', 'type': 'response_item',
+             'payload': {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '第一轮首段回答'}]}},
+            {'timestamp': '2026-12-15T17:10:01.000Z', 'type': 'token_usage_record',
+             'payload': {'response_id': 'resp_f1_1', 'model': 'gpt-6.3-astra',
+                         'usage': {'input_tokens': 10000, 'cached_input_tokens': 0, 'output_tokens': 1000, 'total_tokens': 11000}}},
+            {'timestamp': '2026-12-15T18:00:00.000Z', 'type': 'response_item',
+             'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '第二轮首段提问'}]}},
+            {'timestamp': '2026-12-15T18:06:00.000Z', 'type': 'response_item',
+             'payload': {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '第二轮首段回答'}]}},
+            {'timestamp': '2026-12-15T18:06:01.000Z', 'type': 'token_usage_record',
+             'payload': {'response_id': 'resp_f1_2', 'model': 'gpt-6.3-astra',
+                         'usage': {'input_tokens': 20000, 'cached_input_tokens': 10000, 'output_tokens': 2000, 'total_tokens': 22000}}},
+        ]
+        f1_tail = [
+            {'timestamp': '2026-12-15T18:31:00.000Z', 'type': 'response_item',
+             'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '被中断改写的第三轮旧问法 RewoundOldAsk'}]}},
+            {'timestamp': '2026-12-15T18:31:05.000Z', 'type': 'response_item',
+             'payload': {'type': 'reasoning', 'summary': [{'type': 'summary_text', 'text': '旧分支思考'}]}},
+            {'timestamp': '2026-12-15T18:31:10.000Z', 'type': 'event_msg',
+             'payload': {'type': 'turn_aborted', 'reason': 'interrupted'}},
+        ]
+        f1_path = os.path.join(d1, 'rollout-2026-12-15T01-07-42-%s.jsonl' % tid_main)
+        trunk_bytes = ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in f1_trunk).encode('utf-8')
+        tail_bytes = ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in f1_tail).encode('utf-8')
+        cutoff = len(trunk_bytes)
+        with open(f1_path, 'wb') as f:
+            f.write(trunk_bytes + tail_bytes)
+
+        f2_path = os.path.join(d2, 'rollout-2026-12-15T02-35-13-%s_%s.jsonl' % (tid_main, seg2_id))
+        f2_lines = [
+            {'timestamp': '2026-12-15T18:35:13.000Z', 'type': 'session_meta',
+             'payload': {'id': tid_main, 'cwd': 'C:\\work\\paginated', 'originator': 'Codex Desktop',
+                         'cli_version': '0.177.5', 'history_mode': 'paginated',
+                         'history_base': {'thread_id': tid_main, 'end_ordinal_exclusive': len(f1_trunk), 'end_byte_offset': cutoff}}},
+            {'timestamp': '2026-12-15T18:35:14.000Z', 'type': 'turn_context',
+             'payload': {'model': 'gpt-6.3-astra', 'effort': 'max'}},
+            {'timestamp': '2026-12-15T18:35:20.000Z', 'type': 'response_item',
+             'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '第三轮改写后新问法 UniqueSegTwo'}]}},
+            {'timestamp': '2026-12-15T18:40:00.000Z', 'type': 'response_item',
+             'payload': {'type': 'function_call', 'name': 'spawn_agent', 'call_id': 'sp_sub',
+                         'arguments': json.dumps({'task_name': 'auditor', 'message': '审计多段'})}},
+            {'timestamp': '2026-12-15T18:40:02.000Z', 'type': 'response_item',
+             'payload': {'type': 'function_call_output', 'call_id': 'sp_sub',
+                         'output': json.dumps({'task_name': '/root/auditor'})}},
+            {'timestamp': '2026-12-15T18:45:00.000Z', 'type': 'response_item',
+             'payload': {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '第三轮新回答完成'}]}},
+            {'timestamp': '2026-12-15T18:45:01.000Z', 'type': 'token_usage_record',
+             'payload': {'response_id': 'resp_f2_1', 'model': 'gpt-6.3-astra',
+                         'usage': {'input_tokens': 30000, 'cached_input_tokens': 20000, 'output_tokens': 3000, 'total_tokens': 33000}}},
+        ]
+        with open(f2_path, 'w', encoding='utf-8', newline='\n') as f:
+            for r in f2_lines:
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+
+        # 2) 子代理同样分为 2 段分页文件（尾部仅同文中断重试，验证空/原样重试不生成冗余旧分支，且父会话子代理计数仍为 1）
+        sub_meta = {'subagent': {'thread_spawn': {
+            'parent_thread_id': tid_main, 'depth': 1, 'agent_path': '/root/auditor', 'agent_nickname': 'Auditor'}}}
+        sf1_trunk = [
+            {'timestamp': '2026-12-15T18:40:05.000Z', 'type': 'session_meta',
+             'payload': {'id': sub_tid, 'cwd': 'C:\\work\\paginated', 'source': sub_meta}},
+            {'timestamp': '2026-12-15T18:40:06.000Z', 'type': 'turn_context',
+             'payload': {'model': 'gpt-6.2-sol', 'effort': 'high'}},
+            {'timestamp': '2026-12-15T18:40:10.000Z', 'type': 'response_item',
+             'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '子代理首段任务'}]}},
+            {'timestamp': '2026-12-15T18:41:00.000Z', 'type': 'response_item',
+             'payload': {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '子代理首段完成'}]}},
+            {'timestamp': '2026-12-15T18:41:01.000Z', 'type': 'token_usage_record',
+             'payload': {'response_id': 'resp_sub_1', 'model': 'gpt-6.2-sol',
+                         'usage': {'input_tokens': 4000, 'cached_input_tokens': 0, 'output_tokens': 400, 'total_tokens': 4400}}},
+        ]
+        sf1_retry = [
+            {'timestamp': '2026-12-15T18:41:30.000Z', 'type': 'response_item',
+             'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '子代理次段同文重试'}]}},
+            {'timestamp': '2026-12-15T18:41:31.000Z', 'type': 'event_msg',
+             'payload': {'type': 'turn_aborted', 'reason': 'interrupted'}},
+        ]
+        sf1_b = ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in sf1_trunk).encode('utf-8')
+        sf1_rb = ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in sf1_retry).encode('utf-8')
+        with open(os.path.join(d1, 'rollout-2026-12-15T02-40-05-%s.jsonl' % sub_tid), 'wb') as f:
+            f.write(sf1_b + sf1_rb)
+        with open(os.path.join(d2, 'rollout-2026-12-15T02-42-00-%s_%s.jsonl' % (sub_tid, sub_seg2)), 'w', encoding='utf-8', newline='\n') as f:
+            for r in (
+                {'timestamp': '2026-12-15T18:42:00.000Z', 'type': 'session_meta',
+                 'payload': {'id': sub_tid, 'cwd': 'C:\\work\\paginated', 'source': sub_meta, 'history_mode': 'paginated',
+                             'history_base': {'thread_id': sub_tid, 'end_byte_offset': len(sf1_b)}}},
+                {'timestamp': '2026-12-15T18:42:05.000Z', 'type': 'response_item',
+                 'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '子代理次段同文重试'}]}},
+                {'timestamp': '2026-12-15T18:43:00.000Z', 'type': 'response_item',
+                 'payload': {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '子代理次段完成'}]}},
+                {'timestamp': '2026-12-15T18:43:01.000Z', 'type': 'token_usage_record',
+                 'payload': {'response_id': 'resp_sub_2', 'model': 'gpt-6.2-sol',
+                             'usage': {'input_tokens': 5000, 'cached_input_tokens': 0, 'output_tokens': 500, 'total_tokens': 5500}}},
+            ):
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+
+        # 3) 跨线程复刻：从 tid_main 第一轮之后复刻出 fork_tid（即使父会话后来继续聊了第二、三轮，复刻点也严格截在第一轮字节边界）
+        first_turn_cut = len(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in f1_trunk[:5]).encode('utf-8'))
+        with open(os.path.join(d2, 'rollout-2026-12-15T03-00-00-%s.jsonl' % fork_tid), 'w', encoding='utf-8', newline='\n') as f:
+            for r in (
+                {'timestamp': '2026-12-15T19:00:00.000Z', 'type': 'session_meta',
+                 'payload': {'id': fork_tid, 'cwd': 'C:\\work\\paginated', 'forked_from_id': tid_main,
+                             'history_base': {'thread_id': tid_main, 'end_byte_offset': first_turn_cut}}},
+                {'timestamp': '2026-12-15T19:01:00.000Z', 'type': 'response_item',
+                 'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '复刻会话新提问'}]}},
+                {'timestamp': '2026-12-15T19:02:00.000Z', 'type': 'response_item',
+                 'payload': {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '复刻会话新回答'}]}},
+            ):
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+
+        db = os.path.join(self.tmp.name, 'codex', 'state_5.sqlite')
+        con = sqlite3.connect(db)
+        con.execute('CREATE TABLE threads(id TEXT, title TEXT, name TEXT, archived INT, rollout_path TEXT)')
+        con.execute('INSERT INTO threads VALUES(?,?,?,?,?)', (tid_main, '首问标题', '多段主会话', 0, f2_path))
+        con.commit()
+        con.close()
+
+        cat = self.open()
+        by = {s.id: s for s in cat.sessions}
+        self.assertEqual(sorted(by), sorted(['codex_' + tid_main, 'codex_' + fork_tid]))
+        s_main, s_fork = by['codex_' + tid_main], by['codex_' + fork_tid]
+        self.assertIs(s_fork.parent, s_main)
+
+        # 主会话：合并 F1 + F2，保留前两轮完整历史 + F2 第三轮，F1 尾部折叠为 1 处旧分支，子代理去重计为 1 个
+        self.assertEqual((len(s_main.files), len(s_main.agent_files), len(s_main.agent_ids)), (2, 2, 1))
+        self.assertEqual((s_main.version, s_main.effort), ('0.177.5', 'max'))
+        c_main = cat.content(s_main)
+        self.assertEqual(self.texts(c_main['items'], 'user'),
+                         ['第一轮首段提问 UniqueSegOne', '第二轮首段提问', '第三轮改写后新问法 UniqueSegTwo'])
+        self.assertEqual(self.texts(c_main['items'], 'asst'),
+                         ['第一轮首段回答', '第二轮首段回答', '第三轮新回答完成'])
+        branches = [it for it in c_main['items'] if it['kind'] == 'branch']
+        self.assertEqual(len(branches), 1)
+        self.assertEqual(self.texts(branches[0]['items'], 'user'), ['被中断改写的第三轮旧问法 RewoundOldAsk'])
+        # 用量：主会话 3 次 (resp_f1_1 + resp_f1_2 + resp_f2_1) + 子代理 2 次 (resp_sub_1 + resp_sub_2) = 5 次，零丢失
+        self.assertEqual(c_main['usage']['n'], 5)
+        info_main = cat.info(s_main)
+        self.assertEqual([(f['current']) for f in info_main['files']], [False, True])
+        self.assertEqual((info_main['agents'], len(info_main['subagents']), info_main['counts']['records']), (1, 1, 2))
+
+        # 多段子代理：合并 2 段完整对话与 2 次用量，且同文纯中断重试不生成冗余旧分支
+        ag_c = cat.agent_content(sub_tid)
+        self.assertEqual(self.texts(ag_c['items'], 'user'), ['子代理首段任务', '子代理次段同文重试'])
+        self.assertEqual(self.texts(ag_c['items'], 'asst'), ['子代理首段完成', '子代理次段完成'])
+        self.assertEqual((ag_c['n_branch'], ag_c['usage']['n'], ag_c['nfiles']), (0, 2, 2))
+        ag_info = cat.agent_info(sub_tid)
+        self.assertEqual([f['current'] for f in ag_info['files']], [False, True])
+
+        # 全文检索：首段与次段关键词均能命中主会话，且 fid 前置锚点在渲染出的 HTML 中精确存在
+        page_html = render.session_page(s_main, c_main, render.ServerMode(cat.agents, cat.agent_labels), info=info_main)
+        for kw in ('UniqueSegOne', 'UniqueSegTwo', 'RewoundOldAsk'):
+            hits = cat.search(kw)
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]['session'].id, s_main.id)
+            self.assertIn('id="%s"' % hits[0]['hits'][0]['anchor'], page_html)
+        # 新版 Agent Workspace UI 契约：顶栏 .sub-pill、左栏 #nav-subs、头部 .sub-strip 与首页 .badge.ag
+        self.assertIn('class="sub-pill"', page_html)
+        self.assertIn('id="nav-subs"><details class="nav-subs" open>', page_html)
+        self.assertIn('class="sub-strip">', page_html)
+        self.assertIn('class="badge ag"', self.app.index_html())
+
+        # 增量追加到 F2（grown 快速路径）后与冷启动结果完全一致
+        with open(f2_path, 'a', encoding='utf-8', newline='\n') as f:
+            f.write(json.dumps({'timestamp': '2026-12-15T18:50:00.000Z', 'type': 'response_item',
+                                'payload': {'type': 'message', 'role': 'user',
+                                            'content': [{'type': 'input_text', 'text': '第四轮流式追加'}]}}) + '\n')
+        self.assertTrue(cat.refresh(force=True))
+        s_after = {x.id: x for x in cat.sessions}['codex_' + tid_main]
+        self.assertEqual(len(self.texts(cat.content(s_after)['items'], 'user')), 4)
+        cold = Catalog(self.app.index)
+        cold.refresh(force=True)
+        self.assertEqual(self.texts(cold.content({x.id: x for x in cold.sessions}['codex_' + tid_main])['items'], 'user'),
+                         self.texts(cat.content(s_after)['items'], 'user'))
+
+        # 复刻会话包含父历史首轮与复刻点标记
+        c_fork = cat.content(s_fork)
+        self.assertTrue(any(it['kind'] == 'fork' for it in c_fork['items']))
+        self.assertIn('复刻会话新提问', self.texts(c_fork['items'], 'user'))
 
 
 class GeminiTest(StoreCase):
@@ -907,10 +1110,13 @@ class GeminiTest(StoreCase):
         page_named = render.session_page(s, c, render.ServerMode(cat.agents, cat.agent_labels), info=cat.info(s))
         self.assertIn('worker-1 →', page_named)
         self.assertIn('worker-2 →', page_named)
-        self.assertIn('包含 4 个子代理', page_named)
+        self.assertIn('4 个子代理', page_named)
+        self.assertIn('details class="nav-subs" open', page_named)
+        self.assertIn('class="sub-strip"', page_named)
         self.assertIn('data-agent="%s"' % w4, page_named)
         self.assertIn('并行巡检子任务 →', page_named)
         self.assertIn('4 个子代理', self.app.index_html())
+        self.assertIn('class="badge ag"', self.app.index_html())
         # 子代理页与内嵌阅读抽屉接口 /api/agent：展示模型、用量、详情抽屉、已结束标记，以及嵌套子代理 ?from= 跳转与返回
         get = self.serve()
         st_api, b_api, _ = get('/api/agent?id=' + w1)

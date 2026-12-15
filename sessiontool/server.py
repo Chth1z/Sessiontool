@@ -581,8 +581,8 @@ class Handler(BaseHTTPRequestHandler):
         i = 0
         while i < len(have) and i < total and have[i] == ks[i]:
             i += 1
-        resp = {'sig': v['sig'], 'title': v['title'], 'head': v['head'], 'toc': v['toc'], 'info': v['info'],
-                'start': i, 'count': total}
+        resp = {'sig': v['sig'], 'title': v['title'], 'head': v['head'], 'toc': v['toc'],
+                'nav_subs': v.get('nav_subs', ''), 'info': v['info'], 'start': i, 'count': total}
         if v.get('chunked') and req.get('chunked') is True and (total - i) > 16:
             raw_mounted = req.get('mounted') if isinstance(req.get('mounted'), list) else ()
             mounted = {m for m in raw_mounted if isinstance(m, int) and not isinstance(m, bool)}

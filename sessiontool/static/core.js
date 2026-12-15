@@ -390,12 +390,14 @@
       const l = modalLayer;
       modalLayer = null;
       dismissLayer(l);
+      ST.onLayerClosed?.('modal');
       return;
     }
     if (drawerLayer) {
       const l = drawerLayer;
       drawerLayer = null;
       dismissLayer(l);
+      ST.onLayerClosed?.('drawer');
     }
   };
   const openLayer = (cls, title) => {
@@ -695,7 +697,7 @@
     pad, clock, stamp, compact, money, cost, unpricedNote,
     pct, bytes, span, ago, reveal, bulk, flash, hue, acctChip, effortLabel, agentState, fetchJSON, parse,
     syncAcctSummary, toast, copyFrom, awaitImages,
-    openLayer, closeLayer, onBeforeLayer: null, hasModal: () => !!(box || modalLayer || drawerLayer),
+    openLayer, closeLayer, onBeforeLayer: null, onLayerClosed: null, hasModal: () => !!(box || modalLayer || drawerLayer),
     field, section, pairs, tiles, grid, swatch, costBar,
     refresh, setPull: fn => { pull = fn; }, onLiveChange: null,
     srcSeg: () => srcSeg, bindSrcSeg, source: () => curSource,

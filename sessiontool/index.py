@@ -15,7 +15,7 @@ import threading
 from . import providers
 from .util import file_stamp, load_json_dict
 
-SCHEMA = 17
+SCHEMA = 18
 
 DDL = """
 CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT UNIQUE, src TEXT, cli TEXT, size INT, mtime INT, off INT, guard TEXT,
@@ -296,6 +296,9 @@ class Index:
         init_ctx = getattr(prov.module, 'init_ctx', None)
         if init_ctx:
             init_ctx(ctx, cli)
+        init_file_ctx = getattr(prov.module, 'init_file_ctx', None)
+        if init_file_ctx:
+            init_file_ctx(ctx, path)
         extra = _LazyExtra(prov, path) if getattr(prov.module, 'load_extra', None) else None
         rows, s_texts, s_tools, uses, quotas, off = [], [], [], [], [], start
         last_ts = ctx.get('ts', '')
@@ -341,8 +344,8 @@ class Index:
         def emit_linear(recs, use):
             sid = ctx.get('sid')
             for i, (kind, data, text, tool) in enumerate(recs):
-                # 无内置 uuid 的来源：用字节偏移（同偏移多记录拼 _序号）和会话 ID 拼稳定且唯一的前缀锚点
-                uuid = '%08x%s-%s' % (off & 0xffffffff, '' if i == 0 else '_%d' % i, sid or fid)
+                # 无内置 uuid 的来源：前置文件编号与字节偏移（同偏移多记录拼 _序号），多段同 sid 文件零碰撞且检索锚点严格一致
+                uuid = '%x_%08x%s-%s' % (fid, off & 0xffffffff, '' if i == 0 else '_%d' % i, sid or fid)
                 add_row(uuid, ctx.get('last'), last_ts, sid, kind, data, text, tool)
                 ctx['last'] = uuid
             if use:

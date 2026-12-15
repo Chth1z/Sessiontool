@@ -215,7 +215,7 @@ def assemble(recs, links, own_ids, forked, has_branches=True, resolve_agent=None
         return out
 
     for r in recs:
-        b = dead.get(r['uuid'])
+        b = r.get('seg_branch') or dead.get(r['uuid'])
         if b != branch:
             branch = b
             if b:
@@ -317,6 +317,23 @@ def assemble(recs, links, own_ids, forked, has_branches=True, resolve_agent=None
                 n_user += 1
                 prompt['n'] = n_user
             target.append(prompt)
+    # 清理分段截断产出的空旧分支，或未产生任何回复/工具且与下一段首问完全相同的纯中断重试
+    if any(it['kind'] == 'branch' for it in items):
+        cleaned = []
+        n_it = len(items)
+        for idx, it in enumerate(items):
+            if it['kind'] == 'branch':
+                bitems = it['items']
+                if not any(x['kind'] in ('user', 'asst', 'tools', 'think', 'sent') for x in bitems):
+                    continue
+                busers = [x for x in bitems if x['kind'] == 'user']
+                if (len(busers) == 1 and not busers[0].get('imgs')
+                        and not any(x['kind'] in ('asst', 'tools', 'sent') for x in bitems)):
+                    nxt_u = next((x for x in items[idx + 1:n_it] if x['kind'] == 'user'), None)
+                    if nxt_u and nxt_u['text'] == busers[0]['text']:
+                        continue
+            cleaned.append(it)
+        items = cleaned
     return items
 
 
@@ -395,7 +412,8 @@ class Session:
     # 两种来源共有的字段：Claude 的会话不填 Codex 才有的几项，反之亦然
     DEFAULTS = dict(src='claude', parent=None, parent_id=None, unlisted=False, orphan=False, archived=False, created=0,
                     record_title=None, file_title=None, model='', effort='', permission='', turns=None, branches=(),
-                    account='', org='', store='', agent_files=(), version='', origin='', status=None)
+                    account='', org='', store='', agent_files=(), agent_ids=(), running_agents=0,
+                    version='', origin='', status=None)
 
     def __init__(self, **kw):
         self.__dict__.update(self.DEFAULTS)
@@ -431,6 +449,38 @@ def _resolve_ancestor(cid, get_parent, known):
     return anc
 
 
+def _agent_summary(ag_files, agent_meta):
+    ids = tuple(dict.fromkeys(re.sub(r'^agent-', '', a['cli']) for a in ag_files))
+    running = sum(1 for aid in ids if (agent_meta.get(aid) or {}).get('state') == 'running')
+    return ids, running
+
+
+def _segment_cutoffs(files):
+    """根据相邻后续分段 ctx.history_base.end_byte_offset 计算前一段的主干字节截断点 {file_id: cutoff}。"""
+    if len(files) < 2:
+        return {}
+    ctxs = [load_json_dict(f.get('ctx')) for f in files]
+    cutoffs = {}
+    cum_trunk = 0
+    for i in range(len(files) - 1):
+        f_cur = files[i]
+        cur_lim = f_cur['off'] or f_cur['size'] or 0
+        nxt_hb = ctxs[i + 1].get('history_base')
+        raw_cut = nxt_hb.get('end_byte_offset') if isinstance(nxt_hb, dict) else None
+        cut = None
+        if isinstance(raw_cut, int) and not isinstance(raw_cut, bool) and raw_cut >= 0:
+            if raw_cut <= cur_lim:
+                cut = raw_cut
+            elif cum_trunk > 0 and 0 <= raw_cut - cum_trunk <= cur_lim:
+                cut = raw_cut - cum_trunk
+        if cut is not None:
+            cutoffs[f_cur['id']] = cut
+            cum_trunk += cut
+        else:
+            cum_trunk += cur_lim
+    return cutoffs
+
+
 @dataclasses.dataclass(frozen=True)
 class _CatalogSnap:
     """不可变目录快照：构建完毕后一次性原子替换引用，读请求无需持锁、无并发清空竞态。"""
@@ -440,6 +490,7 @@ class _CatalogSnap:
     by_cli: dict = dataclasses.field(default_factory=dict)
     owner: dict = dataclasses.field(default_factory=dict)
     agents: dict = dataclasses.field(default_factory=dict)
+    agent_files_by_id: dict = dataclasses.field(default_factory=dict)
     agent_labels: dict = dataclasses.field(default_factory=dict)
     agent_meta: dict = dataclasses.field(default_factory=dict)
     agent_paths: dict = dataclasses.field(default_factory=dict)
@@ -553,8 +604,9 @@ class Catalog:
         gemini_meta, gemini_projs = gemini_meta or {}, gemini_projs or {}
         nonempty = self.index.nonempty_files()
         files, codex_files, gemini_files, agents_of = {}, [], [], collections.defaultdict(list)
-        agents, agent_labels, agent_meta, agent_paths = {}, {}, {}, collections.defaultdict(dict)
-        ag_reg = (agents, agent_labels, agent_meta, agent_paths)
+        agents, agent_files_by_id, agent_labels, agent_meta, agent_paths = (
+            {}, collections.defaultdict(list), {}, {}, collections.defaultdict(dict))
+        ag_reg = (agents, agent_files_by_id, agent_labels, agent_meta, agent_paths)
         for f in self.index.files():
             if f['src'] == 'codex':
                 codex_files.append(f)
@@ -563,6 +615,7 @@ class Catalog:
             elif providers.get(f['src']).is_agent_file(f['path']):  # 子代理的记录不是独立会话，按编号挂到调用它的地方
                 aid = re.sub(r'^agent-', '', f['cli'])
                 agents[aid] = f
+                agent_files_by_id[aid].append(f)
                 agents_of[os.path.basename(os.path.dirname(os.path.dirname(f['path'])))].append(f)
                 fctx = load_json_dict(f['ctx'])
                 am = agent_metas.get(aid) or {}
@@ -592,7 +645,7 @@ class Catalog:
             return key[:n]
 
         sessions_map = {}
-        self._build_claude(sessions_map, files, apps, jobs, custom_titles, agents_of, nonempty, page)
+        self._build_claude(sessions_map, files, apps, jobs, custom_titles, agents_of, nonempty, page, agent_meta)
         self._build_codex(sessions_map, codex_files, threads, agents_of, nonempty, page, ag_reg)
         self._build_gemini(sessions_map, gemini_files, gemini_meta, gemini_projs, agents_of, nonempty, page, ag_reg)
         children_of = collections.defaultdict(list)
@@ -616,11 +669,11 @@ class Catalog:
                     by_cli.setdefault(a['cli'], s)
         return _CatalogSnap(
             ver=ver, sessions=sessions_list, by_page=by_page, by_cli=by_cli, owner=owner,
-            agents=agents, agent_labels=agent_labels, agent_meta=agent_meta, agent_paths=dict(agent_paths),
-            agent_file_owner=agent_file_owner, children_of=dict(children_of), accounts=accounts,
+            agents=agents, agent_files_by_id=dict(agent_files_by_id), agent_labels=agent_labels, agent_meta=agent_meta,
+            agent_paths=dict(agent_paths), agent_file_owner=agent_file_owner, children_of=dict(children_of), accounts=accounts,
         )
 
-    def _build_claude(self, sessions, files, apps, jobs, custom_titles, agents_of, nonempty, page):
+    def _build_claude(self, sessions, files, apps, jobs, custom_titles, agents_of, nonempty, page, agent_meta):
         raw, used = {}, set()
         for sid, r in apps.items():
             ids = []
@@ -661,12 +714,14 @@ class Catalog:
             branches = [b.split('\x00')[-1] for b in r.get('writtenBranches') or [] if isinstance(b, str)]
             if not branches and fctx.get('branch'):
                 branches = [fctx['branch']]
+            ag_files = [a for i in ids for a in agents_of.get(i, ())]
+            ag_ids, ag_run = _agent_summary(ag_files, agent_meta)
             sessions[sid] = Session(
                 id=sid, page=page(re.sub(r'^(local_|file_)', '', sid).replace('-', '')), record_title=r.get('title'),
                 file_title=file_title, cwd=cwd, proj=project(cwd), archived=archived,
                 created=r.get('createdAt') or 0, parent_id=r.get('forkedFromSessionId'), cli_ids=ids, files=own,
                 unlisted=unlisted, orphan=orphan, size=sum(f['size'] for f in own),
-                agent_files=[a for i in ids for a in agents_of.get(i, ())],
+                agent_files=ag_files, agent_ids=ag_ids, running_agents=ag_run,
                 account=r.get('_account') or fctx.get('account') or '', org=r.get('_org') or own[-1]['org'] or '',
                 store=r.get('_store') or '',
                 # 以下只用于“详情”：应用或 CLI 记下的设置、版本、入口和最近状态
@@ -677,25 +732,51 @@ class Catalog:
                 status={k: str(status.get(k) or '') for k in ('status_category', 'status_detail', 'needs_action')})
 
     def _build_codex(self, sessions, codex_files, threads, agents_of, nonempty, page, ag_reg):
-        agents, agent_labels, agent_meta, agent_paths = ag_reg
-        parsed = []
-        codex_by_id = {}
-        parent_of = {}
+        agents, agent_files_by_id, agent_labels, agent_meta, agent_paths = ag_reg
+        by_tid = collections.defaultdict(list)
         for f in codex_files:
             ctx = load_json_dict(f['ctx'])
             tid = ctx.get('sid') or f['cli']
+            by_tid[tid].append((f, ctx))
+
+        grouped = []
+        codex_by_id = {}
+        parent_of = {}
+        for tid, segs in by_tid.items():
             t = threads.get(tid) or {}
-            codex_by_id[tid] = f
-            pid = t.get('_parent') or ctx.get('parent') or ''
+            rpath = str(t.get('rollout_path') or '').strip()
+            rbase = os.path.basename(rpath.replace('\\', '/')).lower() if rpath else ''
+            segs.sort(key=lambda fc: (
+                1 if (rbase and os.path.basename(fc[0]['path']).lower() == rbase) else 0,
+                1 if ((fc[1].get('history_base') or {}).get('thread_id') == tid or fc[1].get('seg')) else 0,
+                ts_us(fc[1].get('meta_ts')) if fc[1].get('meta_ts') else -1,
+                os.path.basename(fc[0]['path']).lower(),
+                fc[0]['id'],
+            ))
+            own_files = [fc[0] for fc in segs]
+            mctx = {}
+            for _f, c in segs:
+                for k, v in c.items():
+                    if v in (None, '', {}, []):
+                        continue
+                    if k in ('cwd', 'acct', 'origin', 'source', 'parent', 'agent_path', 'agent_role', 'agent_name',
+                             'forked_from', 'meta_ts'):
+                        mctx.setdefault(k, v)
+                    else:
+                        mctx[k] = v
+            codex_by_id[tid] = own_files[-1]
+            pid = t.get('_parent') or mctx.get('parent') or ''
             if pid:
                 parent_of[tid] = pid
-            parsed.append((f, ctx, tid, t))
+            grouped.append((own_files, segs, mctx, tid, t))
+
         codex_roots = []
-        for f, ctx, tid, t in parsed:
+        for own_files, segs, ctx, tid, t in grouped:
             anc = _resolve_ancestor(tid, parent_of.get, codex_by_id)
             if anc:
-                agents[tid] = f
-                agents_of[anc].append(f)
+                agents[tid] = own_files[-1]
+                agent_files_by_id[tid] = own_files
+                agents_of[anc].extend(own_files)
                 lbl = (t.get('_agent_name') or ctx.get('agent_name') or t.get('name') or '').strip()
                 if lbl:
                     agent_labels[tid] = lbl
@@ -718,31 +799,43 @@ class Catalog:
                     'ts': ctx.get('ts') or '',
                 }
             else:
-                codex_roots.append((f, ctx, tid, t))
-        for f, ctx, tid, t in codex_roots:
+                codex_roots.append((own_files, segs, ctx, tid, t))
+
+        for own_files, segs, ctx, tid, t in codex_roots:
             ag_list = agents_of.get(tid, [])
-            if f['id'] not in nonempty and not any(a['id'] in nonempty for a in ag_list):
+            if not any(f['id'] in nonempty for f in own_files) and not any(a['id'] in nonempty for a in ag_list):
                 continue
-            cwd = re.sub(r'^\\\\\?\\', '', ctx.get('cwd') or t.get('cwd') or f['cwd'] or '')     # 线程表里的带着 \\?\ 前缀
+            ag_ids, ag_run = _agent_summary(ag_list, agent_meta)
+            cwd = re.sub(r'^\\\\\?\\', '', ctx.get('cwd') or t.get('cwd')
+                         or next((f['cwd'] for f in own_files if f['cwd']), '') or '')
             h = tid.replace('-', '')
             t_name = (t.get('name') or '').strip()
             t_title = (t.get('title') or '').strip()
             clean_t = '' if (codex_mod.injected(t_title) or is_meta_cmd(t_title)) else first_line(t_title)
+            file_title = next((f['title'] for f in reversed(own_files) if f['title']), None)
             perm = codex_mod.clean_approval(t.get('approval_mode') or ctx.get('approval') or '')
             proj = project(cwd) if cwd else (t.get('_project_name') or '无文件夹')
+            fork_tid = str(t.get('forked_from_id') or ctx.get('forked_from') or '').strip()
+            if not fork_tid:
+                hb_tid = str(((segs[0][1].get('history_base') or {}).get('thread_id')) or '').strip()
+                if hb_tid and hb_tid != tid:
+                    fork_tid = hb_tid
+            parent_sid = ('codex_' + fork_tid) if fork_tid and fork_tid != tid else None
             sessions['codex_' + tid] = Session(
                 # 线程 ID 的开头是时间，挨着建的几个线程开头相同；页面编号取末尾随机的那段
-                src='codex', id='codex_' + tid, page=page(h[20:] + h[:20]),
-                record_title=t_name or f['title'] or clean_t or None, file_title=f['title'], cwd=cwd, proj=proj,
-                archived=bool(t.get('archived')) or 'archived_sessions' in f['path'], created=t.get('created_at_ms') or 0,
-                cli_ids=[tid], files=[f], size=f['size'], agent_files=ag_list,
+                src='codex', id='codex_' + tid, page=page(h[20:] + h[:20]), parent_id=parent_sid,
+                record_title=t_name or file_title or clean_t or None, file_title=file_title, cwd=cwd, proj=proj,
+                archived=bool(t.get('archived')) or all('archived_sessions' in f['path'] for f in own_files),
+                created=t.get('created_at_ms') or 0,
+                cli_ids=[tid], files=own_files, size=sum(f['size'] for f in own_files),
+                agent_files=ag_list, agent_ids=ag_ids, running_agents=ag_run,
                 account=t.get('creator_account_id') or ctx.get('acct') or '',
                 model=t.get('model') or ctx.get('model') or '', effort=t.get('reasoning_effort') or ctx.get('effort') or '',
                 permission=perm, branches=[b for b in [t.get('git_branch') or ctx.get('branch')] if b],
                 version=ctx.get('version') or t.get('cli_version') or '', origin=ctx.get('origin') or t.get('originator') or '')
 
     def _build_gemini(self, sessions, gemini_files, gemini_meta, gemini_projs, agents_of, nonempty, page, ag_reg):
-        agents, agent_labels, agent_meta, _ = ag_reg
+        agents, agent_files_by_id, agent_labels, agent_meta, _ = ag_reg
         gemini_by_id = {f['cli']: f for f in gemini_files}
         gemini_ctxs = {f['cli']: load_json_dict(f['ctx']) for f in gemini_files}
         gemini_roots = []
@@ -752,6 +845,7 @@ class Catalog:
             anc = _resolve_ancestor(cid, get_gparent, gemini_by_id)
             if anc:
                 agents[cid] = f
+                agent_files_by_id[cid].append(f)
                 agents_of[anc].append(f)
                 m = gemini_meta.get(cid) or {}
                 fctx = gemini_ctxs.get(cid) or {}
@@ -813,10 +907,11 @@ class Catalog:
             g_title = (m.get('title') or '').strip() or None
             g_status = ({'status_category': 'in_progress', 'status_detail': '', 'needs_action': ''}
                         if m.get('status') == 'CASCADE_RUN_STATUS_RUNNING' else None)
+            ag_ids, ag_run = _agent_summary(ag_list, agent_meta)
             sessions['gemini_' + cid] = Session(
                 src='gemini', id='gemini_' + cid, page=page(cid.replace('-', '')),
                 record_title=g_title, cwd=cwd, proj=proj, archived=bool(m.get('archived')),
-                cli_ids=[cid], files=[f], size=f['size'], agent_files=ag_list,
+                cli_ids=[cid], files=[f], size=f['size'], agent_files=ag_list, agent_ids=ag_ids, running_agents=ag_run,
                 model=ctx.get('model') or '', effort=ctx.get('effort') or '', origin=origin, status=g_status)
 
     def _build_accounts(self, sessions, emails, names):
@@ -1125,35 +1220,51 @@ class Catalog:
         return res
 
     def merged(self, s, depth=0):
-        """(记录, 父子关系)：父会话里更早的部分 + 自己的各份记录，去重后按真实时间排序。
+        """(记录, 父子关系)：父会话里更早的部分 + 自己的各份记录，去重后按真实时间（或分段主干/旧分支序）排序。
 
         记录文件只会追加：自己的各份记录只是变长了的话，只读新增的那些行，接在上次的结果后面；
         以 64 位紧凑摘要替代原文字符串驻留，大幅降低大对话缓存的内存占用。"""
         sig = self.signature(s, agents=False)
+        is_codex = s.src == 'codex'
+        cutoffs = _segment_cutoffs(s.files) if is_codex else None
         with self._cache_lock:
             hit = self._merged.get_lru(s.id)
             if hit and hit['sig'] == sig:
                 return hit['out'], hit['links']
             read = {f['id']: f['off'] for f in s.files}
-            grown = bool(hit and hit['read'].keys() == read.keys() and all(read[k] >= v for k, v in hit['read'].items()))
+            grown = bool(hit and hit['read'].keys() == read.keys()
+                         and hit.get('cutoffs') == cutoffs
+                         and all(read[k] >= v for k, v in hit['read'].items()))
             if grown:
                 out, links = list(hit['out']), dict(hit['links'])
                 seen_u, seen_c, prev_read = set(hit['seen_u']), set(hit['seen_c']), dict(hit['read'])
         if grown:
-            new = self._records(s.files, links, prev_read)
+            new = self._records(s.files, links, prev_read, cutoffs=cutoffs, segmented=is_codex)
         else:
             links = {}
-            own = self._records(s.files, links)
+            own = self._records(s.files, links, cutoffs=cutoffs, segmented=is_codex)
             base = []
             if s.parent and depth < 8:
                 precs, plinks = self.merged(s.parent, depth + 1)
-                first_us = min((ts_us(r['ts']) for r in own if ts_us(r['ts']) >= 0), default=-1)
-                if first_us >= 0:
-                    base = [dict(r, h=r.get('_h')) for r in precs if 0 <= ts_us(r['ts']) < first_us]
+                p_clean = [r for r in precs if not r.get('seg_branch')]
+                fork_cut = None
+                if is_codex and s.files and len(s.parent.files) == 1:
+                    hb0 = load_json_dict(s.files[0].get('ctx')).get('history_base')
+                    if isinstance(hb0, dict) and hb0.get('thread_id') in s.parent.cli_ids:
+                        rc = hb0.get('end_byte_offset')
+                        plim = s.parent.files[0]['off'] or s.parent.files[0]['size'] or 0
+                        if isinstance(rc, int) and not isinstance(rc, bool) and 0 <= rc <= plim:
+                            fork_cut = rc
+                if fork_cut is not None:
+                    base = [dict(r, h=r.get('_h'), seg_ord=-1) for r in p_clean if r['off'] < fork_cut]
+                else:
+                    first_us = min((ts_us(r['ts']) for r in own if ts_us(r['ts']) >= 0), default=-1)
+                    if first_us >= 0:
+                        base = [dict(r, h=r.get('_h'), seg_ord=-1) for r in p_clean if 0 <= ts_us(r['ts']) < first_us]
                 for u, p in plinks.items():
                     links.setdefault(u, p)
             out, seen_u, seen_c, new = [], set(), set(), base + own
-        prev_us = ts_us(out[-1]['ts']) if out else -1
+        prev_key = (out[-1].get('seg_ord', 0), ts_us(out[-1]['ts'])) if out else (-2, -1)
         need_sort = not grown
         for r in new:
             digest = r.pop('h', None) or r.get('_h')
@@ -1165,31 +1276,40 @@ class Catalog:
             seen_c.add(key)
             r['_h'] = digest
             links.setdefault(r['uuid'], r['parent'])
-            cur_us = ts_us(r['ts'])
-            if not need_sort and cur_us < prev_us:
+            cur_key = (r.get('seg_ord', 0), ts_us(r['ts']))
+            if not need_sort and cur_key < prev_key:
                 need_sort = True
-            prev_us = cur_us
+            prev_key = cur_key
             out.append(r)
         if need_sort:
-            out.sort(key=lambda r: ts_us(r['ts']))
+            out.sort(key=lambda r: (r.get('seg_ord', 0), ts_us(r['ts'])))
         with self._cache_lock:
-            self._merged.put_lru(s.id, {'sig': sig, 'read': read, 'out': out, 'links': links, 'seen_u': seen_u, 'seen_c': seen_c})
+            self._merged.put_lru(s.id, {'sig': sig, 'read': read, 'cutoffs': cutoffs, 'out': out,
+                                        'links': links, 'seen_u': seen_u, 'seen_c': seen_c})
         return out, links
 
-    def _records(self, files, links, since=None):
+    def _records(self, files, links, since=None, cutoffs=None, segmented=False):
         """各份记录里（since：{文件: 位置} 之后新增的）的记录；只起连接作用的行记进 links。"""
         out = []
-        for f in files:
-            for row in self.index.rows(f['id'], (since or {}).get(f['id'], 0)):
+        for idx, f in enumerate(files):
+            fid = f['id']
+            cut = cutoffs.get(fid) if cutoffs else None
+            for row in self.index.rows(fid, (since or {}).get(fid, 0)):
                 if row['kind'] == 'link':
                     links.setdefault(row['uuid'], row['parent'])
                 else:
                     raw = row['data'] or ''
                     raw_b = raw.encode('utf-8')
                     digest = (len(raw_b), int.from_bytes(hashlib.blake2b(raw_b, digest_size=8).digest(), 'little'))
-                    out.append({'file': row['file'], 'off': row['off'], 'uuid': row['uuid'], 'parent': row['parent'],
-                                'ts': row['ts'] or '', 'sid': row['sid'], 'kind': row['kind'], 'h': digest,
-                                'd': json.loads(raw)})
+                    is_br = cut is not None and row['off'] >= cut
+                    rec = {'file': row['file'], 'off': row['off'], 'uuid': row['uuid'], 'parent': row['parent'],
+                           'ts': row['ts'] or '', 'sid': row['sid'], 'kind': row['kind'], 'h': digest,
+                           'd': json.loads(raw)}
+                    if is_br:
+                        rec['seg_branch'] = 'seg_%d' % fid
+                    if segmented:
+                        rec['seg_ord'] = idx * 2 + (1 if is_br else 0)
+                    out.append(rec)
         return out
 
     def _path_map(self, s, snap=None):
@@ -1277,18 +1397,17 @@ class Catalog:
         link = lambda x: {'page': x.page, 'title': self.summary(x)['title']}
         prov = providers.get(s.src)
         no_app = s.unlisted or s.orphan or s.src != 'claude'
-        subagents = []
-        for a in s.agent_files:
-            aid = re.sub(r'^agent-', '', a['cli'])
-            subagents.append((aid, self._subagent_row(aid, snap)))
+        ag_ids = s.agent_ids or tuple(dict.fromkeys(re.sub(r'^agent-', '', a['cli']) for a in s.agent_files))
+        subagents = [(aid, self._subagent_row(aid, snap)) for aid in ag_ids]
         subagents.sort(key=lambda kv: (0 if kv[1].get('state') == 'running' else 1,
                                        str((snap.agent_meta.get(kv[0]) or {}).get('ts') or '')))
+        last_fid = s.files[-1]['id'] if s.files else None
         return {
             'src': s.src, 'page': s.page, 'title': c['title'], 'id': None if no_app else s.id, 'cli': current,
             'orphan': s.orphan, 'archived': s.archived, 'cwd': s.cwd, 'proj': s.proj,
             'account': snap.accounts.get(s.account), 'org': s.org, 'store': s.store, 'version': s.version, 'origin': s.origin,
-            'files': [{'id': f['cli'], 'path': f['path'], 'size': f['size'], 'current': f['cli'] == current} for f in s.files],
-            'agents': len(s.agent_files), 'subagents': [row for _, row in subagents],
+            'files': [{'id': f['cli'], 'path': f['path'], 'size': f['size'], 'current': f['id'] == last_fid} for f in s.files],
+            'agents': len(ag_ids), 'subagents': [row for _, row in subagents],
             'created': s.created or None, 'first': c['first'], 'last': c['last'],
             'model': s.model, 'model_name': pricing.model_name(s.model) if s.model else '', 'effort': s.effort,
             'permission': s.permission, 'turns': s.turns, 'branches': s.branches,
@@ -1309,9 +1428,10 @@ class Catalog:
         f = snap.agents.get(agent_id)
         if not f:
             return None
+        afs = snap.agent_files_by_id.get(agent_id) or [f]
         owner = snap.agent_file_owner.get(f['id'])
         paths_sig = tuple(sorted(self._path_map(owner, snap).items()))
-        sig = (f['id'], f['off'], pricing.signature(), paths_sig)
+        sig = (tuple((af['id'], af['off']) for af in afs), pricing.signature(), paths_sig)
         cache_key = 'agent:' + agent_id
         with self._cache_lock:
             c = self._content.get_lru(cache_key)
@@ -1319,13 +1439,14 @@ class Catalog:
             title = '子代理：' + (snap.agent_labels.get(agent_id) or c['first_prompt'][:40] or agent_id)
             return dict(c, title=title)
         prov = providers.get(f['src'])
-        recs = [{'file': r['file'], 'off': r['off'], 'uuid': r['uuid'], 'parent': r['parent'], 'ts': r['ts'] or '',
-                 'sid': r['sid'], 'kind': r['kind'], 'd': json.loads(r['data'])}
-                for r in self.index.rows(f['id']) if r['kind'] != 'link']
-        items = assemble(recs, {}, set(), False, has_branches=prov.has_branches,
+        is_codex = f['src'] == 'codex'
+        cutoffs = _segment_cutoffs(afs) if is_codex else None
+        links = {}
+        recs = self._records(afs, links, cutoffs=cutoffs, segmented=is_codex)
+        items = assemble(recs, links, set(), False, has_branches=prov.has_branches,
                          resolve_agent=self._agent_resolver(owner, snap), clean_fn=prov.clean_prompt)
-        rows = sorted(self.index.usage([f['id']]), key=lambda r: (ts_us(r['ts']), r['ts'] or ''))
-        c = {'sig': sig, 'items': items, 'nfiles': 1}
+        rows = sorted(self.index.usage([af['id'] for af in afs]), key=lambda r: (ts_us(r['ts']), r['ts'] or ''))
+        c = {'sig': sig, 'items': items, 'nfiles': len(afs)}
         c.update(stats(items))
         c['usage'] = summary(rows)
         c['spend'] = [(r['ts'], sum(pricing.row_parts(r) or ()), r['out']) for r in rows]
@@ -1348,18 +1469,19 @@ class Catalog:
         f = snap.agents.get(agent_id)
         if not f:
             return None
+        afs = snap.agent_files_by_id.get(agent_id) or [f]
         owner = snap.agent_file_owner.get(f['id'])
         am = snap.agent_meta.get(agent_id) or {}
         c = content if content is not None else (self.agent_content(agent_id) or {})
         u = c.get('usage') or {}
         model = am.get('model') or next((m['model'] for m in u.get('models') or () if m.get('model')), '')
         effort = am.get('effort') or next((e['effort'] for e in u.get('efforts') or () if e.get('effort')), '')
-        cwd = (owner.cwd if owner else '') or f['cwd'] or ''
+        cwd = (owner.cwd if owner else '') or next((af['cwd'] for af in afs if af['cwd']), '') or ''
         proj = owner.proj if owner else (project(cwd) if cwd else '子代理')
         return Session(src=f['src'], id='agent:' + agent_id, page='', cwd=cwd, proj=proj,
                        model=model, effort=effort, origin=am.get('origin') or (owner.origin if owner else ''),
                        version=am.get('version') or (owner.version if owner else ''),
-                       account=owner.account if owner else '', size=f['size'])
+                       account=owner.account if owner else '', size=sum(af['size'] for af in afs))
 
     def agent_info(self, agent_id, content=None):
         """子代理页详情抽屉用的全部信息。"""
@@ -1367,6 +1489,7 @@ class Catalog:
         f = snap.agents.get(agent_id)
         if not f:
             return None
+        afs = snap.agent_files_by_id.get(agent_id) or [f]
         c = content if content is not None else self.agent_content(agent_id)
         if not c:
             return None
@@ -1374,6 +1497,7 @@ class Catalog:
         am = snap.agent_meta.get(agent_id) or {}
         ps = self.agent_session(agent_id, content=c)
         prov = providers.get(f['src'])
+        last_fid = afs[-1]['id']
         return {
             'src': f['src'], 'page': '', 'title': c['title'], 'id': None, 'cli': agent_id,
             'is_agent': True, 'agent_state': am.get('state') or '', 'agent_role': am.get('role') or '',
@@ -1381,7 +1505,7 @@ class Catalog:
             'orphan': False, 'archived': False, 'cwd': ps.cwd, 'proj': ps.proj,
             'account': snap.accounts.get(owner.account) if owner else None, 'org': owner.org if owner else '',
             'store': owner.store if owner else '', 'version': ps.version, 'origin': ps.origin,
-            'files': [{'id': f['cli'], 'path': f['path'], 'size': f['size'], 'current': True}],
+            'files': [{'id': af['cli'], 'path': af['path'], 'size': af['size'], 'current': af['id'] == last_fid} for af in afs],
             'agents': len(c.get('child_agents') or ()),
             'subagents': [self._subagent_row(cid, snap) for cid in (c.get('child_agents') or ())],
             'created': None, 'first': c['first'], 'last': c['last'],
@@ -1389,8 +1513,8 @@ class Catalog:
             'permission': '', 'turns': None, 'branches': (), 'status': None,
             'counts': {'prompts': c['n_user'], 'replies': c['n_asst'], 'tools': c['n_tools'], 'shots': c['n_shots'],
                        'images': c['n_images'], 'sent': c['n_sent'], 'changed': len(c['changed']),
-                       'compact': c['n_compact'], 'branch': c['n_branch'], 'records': 1},
-            'tools': c['tool_counts'][:10], 'usage': c['usage'], 'size': f['size'],
+                       'compact': c['n_compact'], 'branch': c['n_branch'], 'records': len(afs)},
+            'tools': c['tool_counts'][:10], 'usage': c['usage'], 'size': ps.size,
             'first_prompt': c['first_prompt'], 'last_prompt': c['last_prompt'],
             'owner': {'page': owner.page, 'title': self.summary(owner)['title']} if owner else None,
             'parent': None, 'children': [], 'link': None,

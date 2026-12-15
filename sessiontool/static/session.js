@@ -632,6 +632,38 @@
     const curA = $('nav .toc a.on');
     if (curA) scrollTocTo(curA);
   };
+  ST.actions.subagents = () => {
+    const links = $$('#nav-subs a[data-agent], .sub-strip a[data-agent]');
+    const uniq = Array.from(new Set(links.map(a => a.dataset.agent).filter(Boolean)));
+    if (!uniq.length) return;
+    if (uniq.length === 1 && ST.openAgent) {
+      ST.openAgent(uniq[0], false);
+      return;
+    }
+    const ensureOpen = () => {
+      const ns = $('#nav-subs details.nav-subs');
+      if (ns) {
+        ns.open = true;
+        ST.flash(ns);
+        const flt = $('.sub-filter', ns) || $('a[data-agent]', ns);
+        flt?.focus?.({ preventScroll: true });
+      }
+    };
+    if (window.innerWidth <= 1020) {
+      if (!navEl?.classList.contains('open')) ST.actions.toc();
+      requestAnimationFrame(ensureOpen);
+    } else {
+      ensureOpen();
+    }
+  };
+  ST.actions.submore = b => {
+    const strip = b.closest('.sub-strip');
+    if (!strip) return;
+    const expanded = strip.classList.toggle('all');
+    const extra = $$('.sub-chip.extra', strip).length;
+    b.textContent = expanded ? '收起' : `+${extra} 更多`;
+    b.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+  };
   const syncThinkBtn = () => {
     const btn = $('[data-act="thinks"]');
     if (btn) btn.textContent = thinkFolded ? '展开全部思考' : '折叠全部思考';
@@ -976,10 +1008,16 @@
       const head = $('main .head'), nhead = ST.parse(j.head)[0];
       const filesOpen = !!$('.files:not(.subagents)[open]', head);
       const subsOpen = !!$('.files.subagents[open]', head);
+      const stripAll = !!$('.sub-strip.all', head);
       const subFilter = $('.sub-filter', head)?.value || '';
       head.replaceWith(nhead);
       if (filesOpen && $('.files:not(.subagents)', nhead)) $('.files:not(.subagents)', nhead).open = true;
       if (subsOpen && $('.files.subagents', nhead)) $('.files.subagents', nhead).open = true;
+      if (stripAll) {
+        const st = $('.sub-strip', nhead), more = $('.sub-more', nhead);
+        if (st) st.classList.add('all');
+        if (more) { more.textContent = '收起'; more.setAttribute('aria-expanded', 'true'); }
+      }
       if (subFilter) {
         const sf = $('.sub-filter', nhead);
         if (sf) { sf.value = subFilter; sf.dispatchEvent(new Event('input', { bubbles: true })); }
@@ -1009,6 +1047,47 @@
         flow.appendChild(frag);
       });
     });
+    const navSubs = $('#nav-subs');
+    if (navSubs && typeof j.nav_subs === 'string') {
+      const prevDet = $('details.nav-subs', navSubs);
+      const wasOpen = prevDet ? prevDet.open : true;
+      const prevFilt = $('.sub-filter', navSubs)?.value || '';
+      const activeAg = $('a[data-agent].on', navSubs)?.dataset.agent || '';
+      navSubs.innerHTML = j.nav_subs;
+      const newDet = $('details.nav-subs', navSubs);
+      if (newDet) newDet.open = wasOpen;
+      if (prevFilt) {
+        const nf = $('.sub-filter', navSubs);
+        if (nf) { nf.value = prevFilt; nf.dispatchEvent(new Event('input', { bubbles: true })); }
+      }
+      if (activeAg) {
+        for (const x of $$('#nav-subs a[data-agent], .sub-strip a[data-agent]')) {
+          x.classList.toggle('on', x.dataset.agent === activeAg);
+        }
+      }
+    }
+    if (j.info) {
+      const subs = j.info.subagents || [];
+      const pillBtn = $('.bar .sub-pill');
+      if (subs.length) {
+        const runN = subs.filter(a => a.state === 'running').length;
+        const btn = pillBtn || (() => {
+          const b = el('button', 'sub-pill');
+          b.type = 'button';
+          b.dataset.act = 'subagents';
+          b.title = '查看子代理（G）';
+          const vSeg = $('.bar #view');
+          if (vSeg) vSeg.after(b);
+          return b;
+        })();
+        btn.classList.toggle('run', runN > 0);
+        btn.textContent = '';
+        btn.append(ST.icon('agents'), el('span', null, `${subs.length} 个子代理`));
+        if (runN) btn.appendChild(el('span', 'sp-run', `${runN} 运行中`));
+      } else if (pillBtn) {
+        pillBtn.remove();
+      }
+    }
     if (tocEl && j.toc !== rawToc) {
       const tst = tocEl.scrollTop;
       rawToc = j.toc;
@@ -1055,7 +1134,7 @@
 
   ST.keys = [
     ['J  K', '下一条 / 上一条你的提问'], ['1  2  3', '完整 / 对话 / 结果视图'],
-    ['E', '折起或展开当前这一轮的过程'], ['I', '会话详情'],
+    ['E', '折起或展开当前这一轮的过程'], ['G', '查看子代理'], ['I', '会话详情'],
     ['Enter  Shift+Enter', '搜索时跳到下一处 / 上一处'], ['←  →', '放大图片时切换上一张 / 下一张'],
   ];
 
@@ -1118,6 +1197,7 @@
     else if (k === 'k') step(-1);
     else if (k === '/' && fq) { e.preventDefault(); fq.focus(); fq.select(); }
     else if (k === 'i' && $('#info')) ST.openInfo(page);
+    else if (k === 'g') ST.actions.subagents();
     else if (k >= '1' && k <= '3') switchView(VIEWS[k - 1]);
     else if (k === 'e' && view !== 'result') {
       const d = turnInView()?.querySelector('details.steps');
