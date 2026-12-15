@@ -10,7 +10,7 @@ import json
 import os
 import re
 
-from .util import UUID_RE, compact_line, tool_hint
+from .util import UUID_RE, compact_line, norm_plan_status, tool_hint, tool_search_text, url_domain
 
 TS_KEY = 'timestamp'
 CALLS = ('function_call', 'custom_tool_call', 'local_shell_call', 'web_search_call', 'tool_search_call', 'image_generation_call')
@@ -23,9 +23,15 @@ INJECTED_TAGS = (
     r'|local-command-(?:caveat|stdout|stderr))'
 )
 INJECTED = re.compile(r'^\s*<(' + INJECTED_TAGS + r')(?:\s[^>]*)?>.*</\1>\s*$', re.S)
+INJECTED_INLINE = re.compile(r'\s*<(' + INJECTED_TAGS + r')(?:\s[^>]*)?>.*?</\1>\s*', re.S)
 AGENTS = re.compile(r'^\s*# AGENTS\.md instructions for ')
+AGENTS_BLK = re.compile(r'^\s*# AGENTS\.md instructions for [^\n]*\n<INSTRUCTIONS>.*?</INSTRUCTIONS>\s*', re.S)
+FILES_MENTIONED_RE = re.compile(r'(?:^|\n)[ \t]*# Files mentioned by the user:.*?\n## My request(?:\s+for\s+Codex)?:\s*\n?', re.S)
+FILES_ONLY_RE = re.compile(r'^\s*# Files mentioned by the user:(?:\r?\n(?:[ \t]*[-*#].*|[ \t]+.*|))*\s*$')
+QUESTION_REPLY_RE = re.compile(r'<send_user_message_question_reply>\s*(.*?)\s*</send_user_message_question_reply>', re.S)
 APPROVED_PREFIX = re.compile(r'^\s*Approved command prefix saved:')
 IMAGE_TAG = re.compile(r'^\s*</?image\b[^>]*>\s*$')
+IMAGE_LINE_RE = re.compile(r'(?m)^[ \t]*</?image\b[^>]*>[ \t]*\r?\n?')
 PATCH_FILE_RAW = re.compile(r'\*\*\* (?:Add|Update|Delete) File: ([^\r\n]+)')
 PATCH_FILE_JS = re.compile(r'\*\*\* (?:Add|Update|Delete) File: ((?:\\(?![nrt"\'`])|[^\r\n"\'`\\])+)')
 JS_CMD = re.compile(r'\bcmd\s*:\s*(?:"((?:[^"\\\n]|\\.)*)"|\'((?:[^\'\\\n]|\\.)*)\'|`([^`\n]*)`)')
@@ -74,12 +80,83 @@ def init_file_ctx(ctx, path):
         ctx.setdefault('seg', uuids[1].lower())
 
 
+def skip_line_bytes(line):
+    """安全字节预跳过：跳过无副作用的高频 event_msg（如 item_completed）与无可读文本的纯密文 reasoning 行。"""
+    head = line[:160]
+    if b'"event_msg"' in head:
+        return (b'"token_count"' not in line
+                and b'"turn_aborted"' not in line
+                and b'"thread_settings_applied"' not in line)
+    if b'"reasoning"' in head and b'"response_item"' in head:
+        return b'"text"' not in line
+    return False
+
+
+def _format_question_reply(m):
+    raw = m.group(1).strip()
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return raw
+    items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+    pairs = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        q = str(it.get('question') or it.get('header') or it.get('id') or '').strip()
+        ans = it.get('answer')
+        if isinstance(ans, list):
+            a_str = '、'.join(str(x).strip() for x in ans if x is not None and str(x).strip())
+        else:
+            a_str = str(ans if ans is not None else '').strip()
+        if q and a_str:
+            pairs.append((q, a_str))
+        elif a_str or q:
+            pairs.append(('', a_str or q))
+    if not pairs:
+        return ''
+    if len(pairs) == 1:
+        q, a_str = pairs[0]
+        return ('%s\n%s' % (q, a_str)) if q else a_str
+    out = []
+    for q, a_str in pairs:
+        if not q:
+            out.append('- ' + a_str)
+        else:
+            sep = ' ' if q.endswith(('?', '？', ':', '：')) else '：'
+            out.append('- %s%s%s' % (q, sep, a_str))
+    return '\n'.join(out)
+
+
+def clean_prompt(s):
+    """剥离 Codex 混入用户消息的系统上下文块、@文件引导头与图片封套标签，并将结构化问答回复转为可读文本。"""
+    if not s:
+        return ''
+    if '<' not in s and '# Files mentioned by the user:' not in s and '# AGENTS.md instructions for ' not in s:
+        return s.strip()
+    if '<send_user_message_question_reply>' in s:
+        s = QUESTION_REPLY_RE.sub(_format_question_reply, s)
+    if '<' in s:
+        s = INJECTED_INLINE.sub('\n', s)
+        s = IMAGE_LINE_RE.sub('', s)
+    if '# AGENTS.md instructions for ' in s:
+        s = AGENTS_BLK.sub('', s)
+    if '# Files mentioned by the user:' in s:
+        s = FILES_MENTIONED_RE.sub('\n', s)
+        if FILES_ONLY_RE.fullmatch(s):
+            return ''
+    st = s.strip()
+    if not st or APPROVED_PREFIX.match(st):
+        return ''
+    return st
+
+
 def injected(text):
     if not text:
         return False
     s = text.lstrip()
     if s.startswith('#'):
-        return bool(AGENTS.match(s))
+        return bool(AGENTS.match(s) or FILES_ONLY_RE.fullmatch(s))
     if s.startswith('Approved command prefix saved:'):
         return True
     if not s.startswith('<'):
@@ -122,7 +199,10 @@ def call(p):
         return 'shell', {'command': a.get('command'), 'workdir': a.get('working_directory')}
     if t == 'web_search_call':
         a = p.get('action') or {}
-        return 'web_search', {'query': a.get('query') or ' '.join(a.get('queries') or []) or a.get('url') or ''}
+        inp = {'query': a.get('query') or ' '.join(a.get('queries') or []) or a.get('url') or ''}
+        if a.get('url'):
+            inp['url'] = a['url']
+        return 'web_search', inp
     return t, {k: v for k, v in p.items() if k not in ('type', 'id', 'status', 'call_id', 'encrypted_content')}
 
 
@@ -464,10 +544,16 @@ def parse_line(d, ctx, extra=None):
             return [], None
         author, recipient = str(p.get('author') or '').strip(), str(p.get('recipient') or '').strip()
         route = ('%s → %s' % (author, recipient)) if author and recipient else (author or recipient)
-        body = ('[%s]\n%s' % (route, '\n\n'.join(texts))) if route else '\n\n'.join(texts)
+        joined = '\n\n'.join(texts)
+        body = ('[%s]\n%s' % (route, joined)) if route else joined
         self_path = (ctx.get('agent_path') or '/root').strip()
         ags = ['path:' + ep for ep in dict.fromkeys((author, recipient)) if ep and ep != '/root' and ep != self_path]
         rec = {'b': [['text', body]], 'origin': 'peer'}
+        if author:
+            rec['peer_from'] = author
+        if recipient:
+            rec['peer_to'] = recipient
+        rec['peer_msg'] = compact_line(joined, 240)
         if ags:
             rec['agents'] = ags
         return [('user', rec, '', '')], None
@@ -484,6 +570,7 @@ def parse_line(d, ctx, extra=None):
         if paths:
             extra_blk['paths'] = paths
         if cid and (shown == 'spawn_agent' or (name in ('exec', 'js') and JS_SPAWN.search(code))):
+            extra_blk['rel'] = 'spawn'
             sp = ctx.setdefault('_spawns', [])
             sp.append(cid)
             if len(sp) > 32:
@@ -491,14 +578,47 @@ def parse_line(d, ctx, extra=None):
             tn = inp.get('task_name')
             if isinstance(tn, str) and tn.strip():
                 extra_blk['agent_ref'] = 'path:' + tn.strip()
-        elif shown in ('send_message', 'followup_task', 'wait_agent', 'close_agent'):
+            pmsg = compact_line(inp.get('message') or inp.get('prompt') or '', 240)
+            if pmsg:
+                extra_blk['peer_msg'] = pmsg
+        elif shown in ('send_message', 'followup_task'):
+            extra_blk['rel'] = 'peer'
+            to = inp.get('target') or inp.get('id')
+            if isinstance(to, str) and to.strip():
+                s_to = to.strip()
+                extra_blk['peer_to'] = s_to
+                if s_to != '/root':
+                    extra_blk['agent_ref'] = s_to.lower() if UUID_RE.fullmatch(s_to) else ('path:' + s_to)
+            pmsg = compact_line(inp.get('message') or '', 240)
+            if pmsg:
+                extra_blk['peer_msg'] = pmsg
+        elif shown in ('wait_agent', 'close_agent'):
+            extra_blk['rel'] = 'ctrl'
             to = inp.get('target') or inp.get('id')
             if isinstance(to, str) and to.strip() and to.strip() != '/root':
                 s_to = to.strip()
                 extra_blk['agent_ref'] = s_to.lower() if UUID_RE.fullmatch(s_to) else ('path:' + s_to)
+            elif isinstance(inp.get('ids'), list):
+                refs = [(s.lower() if UUID_RE.fullmatch(s) else ('path:' + s))
+                        for x in inp['ids'] if isinstance(x, str) and (s := x.strip()) and s != '/root']
+                if refs:
+                    extra_blk['agent_refs'] = list(dict.fromkeys(refs))
+        if shown == 'update_plan' and isinstance(inp.get('plan'), list):
+            p_items = [[compact_line(x.get('step') or x.get('title') or '', 160), norm_plan_status(x.get('status'))]
+                       for x in inp['plan'] if isinstance(x, dict) and (x.get('step') or x.get('title'))]
+            if p_items:
+                extra_blk['plan'] = {'op': 'set', 'items': p_items}
+        elif shown == 'web_search':
+            u = str(inp.get('url') or '').strip()[:500]
+            q = compact_line(inp.get('query') or '', 160)
+            dom = url_domain(u)
+            if u and (not q or q == u):
+                extra_blk['web'] = {'kind': 'fetch', 'title': dom or u[:80], 'url': u, 'domain': dom}
+            elif q:
+                extra_blk['web'] = {'kind': 'search', 'title': q, 'url': u, 'domain': dom}
         blk = ['use', cid, shown, hint, 0, extra_blk or None]
         return [('assistant', {'b': [blk], 'model': model}, '',
-                 '%s %s %s' % (shown, hint, json.dumps(inp, ensure_ascii=False)[:3000]))], None
+                 '%s %s %s' % (shown, hint, tool_search_text(inp)))], None
     if pt in OUTPUTS:
         body, error = output(p)
         if isinstance(body, list):
@@ -528,7 +648,7 @@ def parse_line(d, ctx, extra=None):
         res_blk = ['res', cid, 0, text[:300], len(text), images, error, [], agent]
         if agents:
             res_blk.append(agents)
-        return [('user', {'b': [res_blk]}, '', text[:6000])], None
+        return [('user', {'b': [res_blk]}, '', text[:2400])], None
     return [], None
 
 

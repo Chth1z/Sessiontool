@@ -197,6 +197,8 @@ class Sources:
         self._threads = _StampCache({})
         self._gemini = _StampCache({})
         self._gemini_projects = _StampCache({})
+        self._gemini_swarms = _StampCache({})
+        self._swarm_files = _FileCache()
         self._hints = _StampCache(({}, {}))
         self._plan_usage = _StampCache([])
         self._cycle = threading.local()
@@ -606,6 +608,113 @@ class Sources:
             return out
 
         return self._gemini_projects.load(files, build)
+
+    def gemini_swarms(self):
+        """Antigravity 原生 Swarm 协作元数据 {root_cid: dict}，来自 <brain>/<cid>/.system_generated/swarm/{swarm,members,plan}.json 与 board.jsonl。"""
+        entries = []
+        for d, _ in self.gemini_dirs():
+            for conv in _iter_dirs(os.path.join(d, 'brain')):
+                sdir = os.path.join(conv.path, '.system_generated', 'swarm')
+                stamps = []
+                for fn in ('swarm.json', 'members.json', 'plan.json', 'board.jsonl'):
+                    fp = os.path.join(sdir, fn)
+                    st = _file_stamp(fp)
+                    if st is not None:
+                        stamps.append((fn, fp, st))
+                if stamps:
+                    entries.append((conv.name, tuple(stamps)))
+        entries.sort(key=lambda x: x[0])
+        stamp = tuple(entries)
+
+        def _read_board(path):
+            rows = []
+            try:
+                with open(path, encoding='utf-8') as f:
+                    for idx, line in enumerate(f, 1):
+                        if not line.strip():
+                            continue
+                        try:
+                            r = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(r, dict):
+                            seq = r.get('seq')
+                            rows.append({
+                                'seq': seq if isinstance(seq, int) and not isinstance(seq, bool) else idx,
+                                'agent': str(r.get('agent') or '').strip(),
+                                'kind': str(r.get('kind') or '').strip(),
+                                'time': str(r.get('time') or '').strip(),
+                                'text': str(r.get('text') or '').strip(),
+                            })
+            except OSError:
+                pass
+            return rows
+
+        def build():
+            out, seen = {}, set()
+            for cid, stamps in entries:
+                by_fn = {}
+                for fn, fp, st in stamps:
+                    seen.add(fp)
+                    loader = _read_board if fn == 'board.jsonl' else read_json
+                    by_fn[fn] = self._swarm_files.get(fp, loader, st)
+                sw_raw = by_fn.get('swarm.json') if isinstance(by_fn.get('swarm.json'), dict) else {}
+                mem_raw = by_fn.get('members.json') if isinstance(by_fn.get('members.json'), dict) else {}
+                plan_raw = by_fn.get('plan.json') if isinstance(by_fn.get('plan.json'), dict) else {}
+                board = by_fn.get('board.jsonl') if isinstance(by_fn.get('board.jsonl'), list) else []
+                members = {}
+                m_dict = mem_raw.get('members') if isinstance(mem_raw.get('members'), dict) else {}
+                for mname, minfo in m_dict.items():
+                    if not isinstance(minfo, dict) or not mname:
+                        continue
+                    mcid = str(minfo.get('conversation_id') or '').strip()
+                    raw_model = str(minfo.get('applied_model') or minfo.get('desired_model') or minfo.get('model') or '').strip()
+                    pm, pe = gemini_mod.parse_model(raw_model)
+                    killed = (bool(minfo.get('killed'))
+                              or str(minfo.get('phase') or '').upper() == 'KILLED'
+                              or str(minfo.get('desired_state') or '').upper() == 'KILLED')
+                    wake = str(minfo.get('wake_mode') or '').lower()
+                    phase = str(minfo.get('phase') or '').upper()
+                    state = 'killed' if killed else ('waiting' if wake in ('mentions', 'all') else ('running' if phase == 'RUNNING' else ''))
+                    members[str(mname).strip()] = {
+                        'cid': mcid,
+                        'model': pm,
+                        'effort': pe,
+                        'state': state,
+                        'role': str(minfo.get('role') or '').strip(),
+                        'workspace': str(minfo.get('workspace_mode') or '').strip(),
+                    }
+                if not members and not board and not sw_raw:
+                    continue
+                goal_raw = plan_raw.get('goal') if isinstance(plan_raw.get('goal'), dict) else {}
+                goal = {'title': str(goal_raw.get('title') or '').strip(),
+                        'line': str(goal_raw.get('line') or '').strip()} if (goal_raw.get('title') or goal_raw.get('line')) else None
+                threads = []
+                for th in (plan_raw.get('threads') or ()) if isinstance(plan_raw.get('threads'), list) else ():
+                    if isinstance(th, dict):
+                        threads.append({
+                            'id': str(th.get('id') or '').strip(),
+                            'title': str(th.get('title') or '').strip(),
+                            'goal': str(th.get('goal') or '').strip(),
+                            'tasks': [str(x).strip() for x in (th.get('tasks') or ()) if isinstance(x, str) and x.strip()],
+                        })
+                tasks_raw = plan_raw.get('tasks') if isinstance(plan_raw.get('tasks'), dict) else {}
+                tasks = {str(k).strip(): str(v).strip() for k, v in tasks_raw.items() if k and isinstance(v, str) and v.strip()}
+                out[cid] = {
+                    'swarm_id': str(sw_raw.get('swarm_id') or cid).strip(),
+                    'created_at': str(sw_raw.get('created_at') or '').strip(),
+                    'title': str(mem_raw.get('title') or (goal or {}).get('title') or '').strip(),
+                    'members': members,
+                    'goal': goal,
+                    'threads': threads,
+                    'tasks': tasks,
+                    'board': board,
+                    'board_n': len(board),
+                }
+            self._swarm_files.prune(seen)
+            return out
+
+        return self._gemini_swarms.load_stamped(stamp, build)
 
     def plan_usage(self):
         """应用隔一会儿记一次各组织的额度用量：[(组织 ID, 毫秒时间, 5 小时窗口 %, 7 天窗口 %)]，按时间排好。"""

@@ -487,6 +487,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/info':
             s = app.catalog.by_page.get(arg('page'))
             return self.reply_json(app.catalog.info(s)) if s else self.not_found()
+        if path == '/api/collab':
+            app.refresh(force=fresh)
+            s = app.catalog.by_page.get(arg('page'))
+            return self.reply_json(app.catalog.collab(s)) if s else self.not_found()
         if path == '/api/chunk':
             return self._serve_chunk(app, arg)
         if path == '/api/find':
@@ -582,7 +586,7 @@ class Handler(BaseHTTPRequestHandler):
         while i < len(have) and i < total and have[i] == ks[i]:
             i += 1
         resp = {'sig': v['sig'], 'title': v['title'], 'head': v['head'], 'toc': v['toc'],
-                'nav_subs': v.get('nav_subs', ''), 'info': v['info'], 'start': i, 'count': total}
+                'info': v['info'], 'start': i, 'count': total}
         if v.get('chunked') and req.get('chunked') is True and (total - i) > 16:
             raw_mounted = req.get('mounted') if isinstance(req.get('mounted'), list) else ()
             mounted = {m for m in raw_mounted if isinstance(m, int) and not isinstance(m, bool)}

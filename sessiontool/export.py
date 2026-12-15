@@ -115,8 +115,10 @@ class StandaloneMode:
 
 def export_html(catalog, s, images=False):
     c = catalog.content(s)
+    info = catalog.info(s)
+    collab = catalog.collab(s) if info.get('collab_summary') else None
     parent = (s.parent.page, catalog.summary(s.parent)['title']) if s.parent else None
-    return render.session_page(s, c, StandaloneMode(catalog.index, catalog.sources, images), parent, info=catalog.info(s))
+    return render.session_page(s, c, StandaloneMode(catalog.index, catalog.sources, images), parent, info=info, collab=collab)
 
 
 def export_markdown(catalog, s):

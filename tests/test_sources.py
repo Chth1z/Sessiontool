@@ -342,7 +342,7 @@ class CodexTest(StoreCase):
         self.assertEqual(hints['spawn_agent'], 'inference: 跑推理检查')
         self.assertEqual(hints['send_message'], '/root/inference: 汇报进度')
         info = cat.info(s)
-        self.assertEqual(info['subagents'], [{'id': child_id, 'name': 'Hooke', 'model': 'GPT-6.2 Sol'}])
+        self.assertEqual(info['subagents'], [{'id': child_id, 'name': 'Hooke', 'model': 'GPT-6.2 Sol', 'cost': 0.00143}])
         page = render.session_page(s, c, render.ServerMode(cat.agents, cat.agent_labels), info=info)
         self.assertIn('href="/agent/%s"' % child_id, page)
         self.assertIn('查看子代理（Hooke）→', page)
@@ -620,9 +620,10 @@ class CodexTest(StoreCase):
             self.assertEqual(len(hits), 1)
             self.assertEqual(hits[0]['session'].id, s_main.id)
             self.assertIn('id="%s"' % hits[0]['hits'][0]['anchor'], page_html)
-        # 新版 Agent Workspace UI 契约：顶栏 .sub-pill、左栏 #nav-subs、头部 .sub-strip 与首页 .badge.ag
+        # 标准三栏 Agent Workspace UI 契约：顶栏 .sub-pill、右栏 #insp（工作区/协作图/详情）、头部 .sub-strip 与首页 .badge.ag
         self.assertIn('class="sub-pill"', page_html)
-        self.assertIn('id="nav-subs"><details class="nav-subs" open>', page_html)
+        self.assertIn('id="insp" aria-label="会话工作区"', page_html)
+        self.assertNotIn('id="nav-subs"', page_html)
         self.assertIn('class="sub-strip">', page_html)
         self.assertIn('class="badge ag"', self.app.index_html())
 
@@ -638,11 +639,153 @@ class CodexTest(StoreCase):
         cold.refresh(force=True)
         self.assertEqual(self.texts(cold.content({x.id: x for x in cold.sessions}['codex_' + tid_main])['items'], 'user'),
                          self.texts(cat.content(s_after)['items'], 'user'))
-
         # 复刻会话包含父历史首轮与复刻点标记
         c_fork = cat.content(s_fork)
         self.assertTrue(any(it['kind'] == 'fork' for it in c_fork['items']))
         self.assertIn('复刻会话新提问', self.texts(c_fork['items'], 'user'))
+
+    def test_codex_spawn_vs_peer_boyle_goodall_clean_prompt_plan_and_web(self):
+        root_tid = '01a28000-0000-7000-8000-000000000001'
+        boyle_tid = '01a28000-1111-7000-8000-000000000011'
+        goodall_tid = '01a28000-2222-7000-8000-000000000022'
+        jr_tid = '01a28000-3333-7000-8000-000000000033'
+        codex_dir = os.path.join(self.tmp.name, 'codex')
+        os.makedirs(codex_dir, exist_ok=True)
+        db = os.path.join(codex_dir, 'state_5.sqlite')
+        con = sqlite3.connect(db)
+        con.execute('CREATE TABLE threads(id TEXT, title TEXT, name TEXT, archived INT, model TEXT)')
+        con.execute('CREATE TABLE thread_spawn_edges(parent_thread_id TEXT, child_thread_id TEXT, status TEXT)')
+        leaked_title = (
+            '# Files mentioned by the user:\n\n- `src/app.py`\n\n## My request:\n清理标签并打磨多代理拓扑\n第二行'
+        )
+        con.execute('INSERT INTO threads VALUES(?,?,?,?,?)', (root_tid, leaked_title, '', 0, 'gpt-6.3-astra'))
+        con.executemany('INSERT INTO thread_spawn_edges VALUES(?,?,?)', [
+            (root_tid, boyle_tid, 'open'),
+            (root_tid, goodall_tid, 'open'),
+            (boyle_tid, jr_tid, 'open'),
+        ])
+        con.commit()
+        con.close()
+
+        prompt_with_files = (
+            '<codex_internal_context source="desktop">internal-meta</codex_internal_context>\n'
+            '# Files mentioned by the user:\n\n- `src/app.py`: entry\n\n'
+            '## My request:\n请让 Boyle 与 Goodall 对等协作排查'
+        )
+        q_reply = (
+            '<send_user_message_question_reply>'
+            + json.dumps([
+                {'questionItemId': 'q1', 'question': '是否启用并行模式？', 'answer': '启用'},
+                {'questionItemId': 'q2', 'question': '目标模块', 'answer': ['索引器', '渲染器']},
+            ], ensure_ascii=False)
+            + '</send_user_message_question_reply>'
+        )
+        self.rollout([
+            cx(0, 'session_meta', {'id': root_tid, 'cwd': 'C:\\work\\cxmesh'}),
+            cx(1, 'turn_context', {'model': 'gpt-6.3-astra', 'effort': 'high'}),
+            cx(2, 'response_item', {'type': 'message', 'role': 'user', 'content': [
+                {'type': 'input_text', 'text': prompt_with_files},
+                {'type': 'input_text', 'text': '<image name="shot.png">'},
+                {'type': 'input_text', 'text': '</image>'},
+            ]}),
+            # 无文本的纯密文 reasoning 与高频 item_completed 应被 skip_line_bytes 安全跳过
+            cx(3, 'response_item', {'type': 'reasoning', 'summary': [], 'encrypted_content': 'A' * 4096}),
+            cx(3, 'event_msg', {'type': 'item_completed', 'item': {'payload': 'B' * 4096}}),
+            cx(4, 'response_item', {'type': 'function_call', 'name': 'update_plan', 'call_id': 'cp1',
+                                    'arguments': json.dumps({'plan': [
+                                        {'step': '派发 Boyle 与 Goodall', 'status': 'completed'},
+                                        {'step': '汇总对等结论', 'status': 'in_progress'},
+                                    ]})}),
+            cx(4, 'response_item', {'type': 'function_call_output', 'call_id': 'cp1', 'output': 'Plan updated'}),
+            cx(5, 'response_item', {'type': 'web_search_call', 'call_id': 'cw1',
+                                    'action': {'type': 'search', 'query': 'sqlite wal bulk insert', 'url': 'https://sqlite.org/wal.html'}}),
+            cx(5, 'response_item', {'type': 'function_call', 'name': 'spawn_agent', 'call_id': 'sp_b',
+                                    'arguments': json.dumps({'task_name': '/root/models', 'message': '负责模型层'})}),
+            cx(5, 'response_item', {'type': 'function_call_output', 'call_id': 'sp_b', 'output': boyle_tid}),
+            cx(6, 'response_item', {'type': 'function_call', 'name': 'spawn_agent', 'call_id': 'sp_g',
+                                    'arguments': json.dumps({'task_name': '/root/explore', 'message': '负责检索层'})}),
+            cx(6, 'response_item', {'type': 'function_call_output', 'call_id': 'sp_g', 'output': goodall_tid}),
+            cx(8, 'response_item', {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': q_reply}]}),
+            cx(9, 'response_item', {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '全部完成'}]}),
+        ], name=root_tid)
+
+        # Boyle: 由 root 派生，自己真正派生下级 HookeJr，同时与同级 Goodall 互发 send_message / followup_task 并调用 wait_agent
+        self.rollout([
+            cx(5, 'session_meta', {'id': boyle_tid, 'cwd': 'C:\\work\\cxmesh', 'source': {'subagent': {'thread_spawn': {
+                'parent_thread_id': root_tid, 'agent_path': '/root/models', 'agent_nickname': 'Boyle', 'agent_role': 'worker'}}}}),
+            cx(6, 'turn_context', {'model': 'gpt-6.2-sol', 'effort': 'high'}),
+            cx(6, 'response_item', {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '负责模型层'}]}),
+            cx(7, 'response_item', {'type': 'function_call', 'name': 'spawn_agent', 'call_id': 'sp_jr',
+                                    'arguments': json.dumps({'task_name': '/root/models/jr', 'message': '跑回归验证'})}),
+            cx(7, 'response_item', {'type': 'function_call_output', 'call_id': 'sp_jr', 'output': jr_tid}),
+            cx(7, 'response_item', {'type': 'function_call', 'name': 'send_message', 'call_id': 'pm_1',
+                                    'arguments': json.dumps({'target': '/root/explore', 'message': 'Goodall 请同步接口字段'})}),
+            cx(7, 'response_item', {'type': 'function_call', 'name': 'followup_task', 'call_id': 'pm_2',
+                                    'arguments': json.dumps({'target': '/root/explore', 'message': '确认字段类型'})}),
+            cx(8, 'response_item', {'type': 'function_call', 'name': 'wait_agent', 'call_id': 'wt_1',
+                                    'arguments': json.dumps({'target': '/root/explore', 'timeout_ms': 5000})}),
+            cx(8, 'response_item', {'type': 'agent_message', 'author': '/root/explore', 'recipient': '/root/models',
+                                    'content': [{'type': 'text', 'text': '接口字段已确认'}]}),
+            cx(9, 'response_item', {'type': 'function_call', 'name': 'send_message', 'call_id': 'pm_root',
+                                    'arguments': json.dumps({'target': '/root', 'message': '向主控汇报完毕'})}),
+        ], name=boyle_tid)
+
+        self.rollout([
+            cx(6, 'session_meta', {'id': goodall_tid, 'cwd': 'C:\\work\\cxmesh', 'source': {'subagent': {'thread_spawn': {
+                'parent_thread_id': root_tid, 'agent_path': '/root/explore', 'agent_nickname': 'Goodall', 'agent_role': 'explorer'}}}}),
+            cx(7, 'response_item', {'type': 'agent_message', 'author': '/root/models', 'recipient': '/root/explore',
+                                    'content': [{'type': 'text', 'text': 'Goodall 请同步接口字段'}]}),
+            cx(8, 'response_item', {'type': 'function_call', 'name': 'send_message', 'call_id': 'gm_1',
+                                    'arguments': json.dumps({'target': '/root/models', 'message': '接口字段已确认'})}),
+        ], name=goodall_tid)
+
+        self.rollout([
+            cx(7, 'session_meta', {'id': jr_tid, 'cwd': 'C:\\work\\cxmesh', 'source': {'subagent': {'thread_spawn': {
+                'parent_thread_id': boyle_tid, 'agent_path': '/root/models/jr', 'agent_nickname': 'HookeJr'}}}}),
+            cx(8, 'response_item', {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '回归通过'}]}),
+        ], name=jr_tid)
+
+        cat = self.open()
+        s = {x.id: x for x in cat.sessions}['codex_' + root_tid]
+        c = cat.content(s)
+        # 1) 标题与提问均彻底剥离 # Files mentioned by the user: 与 <codex_internal_context>，且问答回复结构化可读
+        self.assertEqual(c['title'], '清理标签并打磨多代理拓扑')
+        u_texts = self.texts(c['items'], 'user')
+        self.assertEqual(u_texts[0], '请让 Boyle 与 Goodall 对等协作排查')
+        self.assertIn('- 是否启用并行模式？ 启用', u_texts[1])
+        self.assertIn('- 目标模块：索引器、渲染器', u_texts[1])
+        self.assertTrue(all('codex_internal_context' not in t and 'Files mentioned by the user' not in t
+                            and 'send_user_message_question_reply' not in t for t in u_texts))
+
+        # 2) info.plan / web_sources / subagents 层级父指针
+        info = cat.info(s)
+        self.assertEqual(info['plan']['done'], 1)
+        self.assertEqual(info['plan']['total'], 2)
+        self.assertEqual([(w['kind'], w['domain']) for w in info['web_sources']], [('search', 'sqlite.org')])
+        sub_parents = {row['id']: row.get('parent', '') for row in info['subagents']}
+        self.assertEqual(sub_parents, {boyle_tid: '', goodall_tid: '', jr_tid: boyle_tid})
+
+        # 3) Boyle 的 /api/agent：subagents 仅含真子代 HookeJr（绝不含 Goodall！），peers 含 Goodall（发 2 收 1 共 3）
+        get = self.serve()
+        ag_boyle = json.loads(get('/api/agent?id=' + boyle_tid)[1])
+        self.assertEqual([x['id'] for x in ag_boyle['subagents']], [jr_tid])
+        self.assertEqual([(p['id'], p['name'], p['sent'], p['recv'], p['total']) for p in ag_boyle['peers']],
+                         [(goodall_tid, 'Goodall', 2, 1, 3)])
+        ag_goodall = json.loads(get('/api/agent?id=' + goodall_tid)[1])
+        self.assertEqual(ag_goodall['subagents'], [])
+        self.assertEqual([(p['id'], p['name'], p['sent'], p['recv'], p['total']) for p in ag_goodall['peers']],
+                         [(boyle_tid, 'Boyle', 1, 2, 3)])
+
+        # 4) /api/collab 与离线导出 #collab
+        collab = json.loads(get('/api/collab?page=' + s.page)[1])
+        spawn_edges = {(e['from'], e['to']) for e in collab['edges'] if e['kind'] == 'spawn'}
+        self.assertEqual(spawn_edges, {('root', boyle_tid), ('root', goodall_tid), (boyle_tid, jr_tid)})
+        peer_edges = {(e['from'], e['to']): e['count'] for e in collab['edges'] if e['kind'] == 'peer'}
+        self.assertEqual(peer_edges[(boyle_tid, goodall_tid)], 2)
+        self.assertEqual(peer_edges[(goodall_tid, boyle_tid)], 1)
+        self.assertEqual(peer_edges[(boyle_tid, 'root')], 1)
+        exp = export_html(cat, s)
+        self.assertIn('<script type="application/json" id="collab">', exp)
 
 
 class GeminiTest(StoreCase):
@@ -779,7 +922,7 @@ class GeminiTest(StoreCase):
         # 详情、子代理页、独立导出、搜索与统计
         info = cat.info(s)
         self.assertEqual((info['resume'], info['link'], info['id']), ('agy --conversation ' + GID, None, None))
-        self.assertEqual(info['subagents'], [{'id': GSUB, 'name': 'research', 'model': 'Gemini 4 Hydrogen'}])
+        self.assertEqual(info['subagents'], [{'id': GSUB, 'name': 'research', 'model': 'Gemini 4 Hydrogen', 'cost': 0.001275}])
         self.assertEqual(cat.search('子代理发现关键线索'), [])          # 子代理不混进主搜索
         self.assertEqual([g['session'].src for g in cat.search('接入', src='gemini')], ['gemini'])
         st = stats.compute(cat, src='gemini')
@@ -1111,7 +1254,8 @@ class GeminiTest(StoreCase):
         self.assertIn('worker-1 →', page_named)
         self.assertIn('worker-2 →', page_named)
         self.assertIn('4 个子代理', page_named)
-        self.assertIn('details class="nav-subs" open', page_named)
+        self.assertIn('id="insp" aria-label="会话工作区"', page_named)
+        self.assertNotIn('details class="nav-subs"', page_named)
         self.assertIn('class="sub-strip"', page_named)
         self.assertIn('data-agent="%s"' % w4, page_named)
         self.assertIn('并行巡检子任务 →', page_named)
@@ -1138,6 +1282,121 @@ class GeminiTest(StoreCase):
         self.assertIn('回到子代理（worker-1）', h3)
         self.assertIn('<span class="badge">已结束</span>', h3)
         self.assertIn('Gemini 3.8 Flash', h3)
+
+    def test_antigravity_native_swarm_files_board_threads_plan_and_web(self):
+        sw_root = '99990000-0000-4000-8000-000000000001'
+        c1_cid = '99990000-1111-4000-8000-000000000011'
+        c2_cid = '99990000-2222-4000-8000-000000000022'
+        hlp_cid = '99990000-3333-4000-8000-000000000033'
+
+        self.gwrite(sw_root, [
+            {'step_index': 0, 'type': 'USER_INPUT', 'created_at': ts(1),
+             'content': '<USER_REQUEST>\n启动 Swarm 架构升级\n</USER_REQUEST>'},
+            {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'created_at': ts(2), 'model': 'gemini-4-neon-xhigh',
+             'input_tokens': 500, 'cache_read_tokens': 0, 'output_tokens': 100,
+             'tool_calls': [
+                 {'name': 'update_steps', 'args': {'steps': [
+                     {'title': '锁定契约', 'status': 'done'},
+                     {'title': '并行施工', 'status': 'in_progress'},
+                     {'title': '实机验收', 'status': 'pending'},
+                 ]}},
+                 {'name': 'search_web', 'args': {'query': 'svg dag layout bezier', 'domain': 'developer.mozilla.org'}},
+                 {'name': 'read_url_content', 'args': {'Url': 'https://developer.mozilla.org/en-US/docs/Web/SVG/Tutorial/Paths'}},
+             ]},
+            *[{'step_index': 2 + k, 'type': 'GENERIC', 'created_at': ts(3), 'content': 'ok'} for k in range(3)],
+        ])
+        for wcid in (c1_cid, c2_cid, hlp_cid):
+            self.gwrite(wcid, [
+                {'step_index': 0, 'type': 'USER_INPUT', 'created_at': ts(3), 'content': '<USER_REQUEST>\n分片任务\n</USER_REQUEST>'},
+                {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'created_at': ts(4), 'model': 'gemini-4-hydrogen-high',
+                 'input_tokens': 200, 'cache_read_tokens': 0, 'output_tokens': 50, 'content': '分片完成'},
+            ])
+
+        sw_dir = os.path.join(self.tmp.name, 'gemini', 'antigravity', 'brain', sw_root, '.system_generated', 'swarm')
+        os.makedirs(sw_dir, exist_ok=True)
+        with open(os.path.join(sw_dir, 'swarm.json'), 'w', encoding='utf-8') as f:
+            json.dump({'swarm_id': sw_root, 'backend': 'local', 'created_at': ts(1), 'version': 1}, f)
+        with open(os.path.join(sw_dir, 'members.json'), 'w', encoding='utf-8') as f:
+            json.dump({
+                'title': 'Sessiontool 三栏工作区共创',
+                'members': {
+                    'coordinator': {'conversation_id': sw_root, 'applied_model': 'Gemini 4 Neon (XHigh)',
+                                    'phase': 'RUNNING', 'desired_state': 'RUNNING', 'killed': False,
+                                    'role': 'coordinator', 'wake_mode': 'working'},
+                    'carbon-1': {'conversation_id': c1_cid, 'applied_model': 'Gemini 4 Hydrogen (High)',
+                                 'phase': 'RUNNING', 'desired_state': 'RUNNING', 'killed': False,
+                                 'role': 'worker', 'wake_mode': 'mentions'},
+                    'carbon-2': {'conversation_id': c2_cid, 'applied_model': 'Gemini 4 Hydrogen (High)',
+                                 'phase': 'RUNNING', 'desired_state': 'RUNNING', 'killed': False,
+                                 'role': 'worker', 'wake_mode': 'working'},
+                    'verifier': {'conversation_id': hlp_cid, 'applied_model': 'Gemini 3.8 Flash',
+                                 'phase': 'KILLED', 'desired_state': 'KILLED', 'killed': True,
+                                 'role': 'worker', 'wake_mode': 'working'},
+                },
+            }, f, ensure_ascii=False)
+        with open(os.path.join(sw_dir, 'plan.json'), 'w', encoding='utf-8') as f:
+            json.dump({
+                'goal': {'title': '全量架构升级', 'line': '冷重建提速与三栏工作区'},
+                'tasks': {'carbon-1': '后端引擎', 'carbon-2': '前端拓扑'},
+                'threads': [{'id': 't-core', 'title': '核心改造线', 'goal': '零冲突并行交付', 'tasks': ['carbon-1', 'carbon-2']}],
+            }, f, ensure_ascii=False)
+        board_path = os.path.join(sw_dir, 'board.jsonl')
+        with open(board_path, 'w', encoding='utf-8', newline='\n') as f:
+            for row in (
+                {'seq': 1, 'agent': 'coordinator', 'kind': 'brief', 'time': '2026-12-15 19:00:01', 'text': '@carbon-1 负责后端冷建引擎'},
+                {'seq': 2, 'agent': 'coordinator', 'kind': 'brief', 'time': '2026-12-15 19:00:02', 'text': '@carbon-2 负责前端三栏视图'},
+                {'seq': 3, 'agent': 'carbon-1', 'kind': 'brief', 'time': '2026-12-15 19:05:00', 'text': '@verifier 校验索引一致性'},
+                {'seq': 4, 'agent': 'verifier', 'kind': '', 'time': '2026-12-15 19:06:00', 'text': '@carbon-1 [done] 校验全部一致'},
+                {'seq': 5, 'agent': 'coordinator', 'kind': '', 'time': '2026-12-15 19:07:00', 'text': '@carbon 请同步最新契约'},
+            ):
+                f.write(json.dumps(row, ensure_ascii=False) + '\n')
+
+        cat = self.open()
+        # 即使没有 conversation_summaries.db，members.json 也能把全部 Swarm 成员归入主会话下而不泄露为顶层孤立会话
+        self.assertEqual(len(cat.sessions), 1)
+        s = cat.sessions[0]
+        info = cat.info(s)
+        self.assertTrue(info['collab_summary']['is_swarm'])
+        self.assertEqual(info['collab_summary']['title'], 'Sessiontool 三栏工作区共创')
+        self.assertEqual((info['plan']['done'], info['plan']['total']), (1, 3))
+        self.assertEqual([(w['kind'], w['domain']) for w in info['web_sources']],
+                         [('search', 'developer.mozilla.org'), ('fetch', 'developer.mozilla.org')])
+
+        # 顶栏胶囊展示 Swarm 图标与标识
+        page_html = render.session_page(s, cat.content(s), render.ServerMode(cat.agents, cat.agent_labels), info=info)
+        self.assertIn('#i-swarm', page_html)
+        self.assertIn('Swarm · 3', page_html)
+
+        # /api/collab：verifier 由 carbon-1 通过 brief 派生（parent == 'carbon-1'），@carbon 前缀群组提及展开到 carbon-1 / carbon-2
+        get = self.serve()
+        collab = json.loads(get('/api/collab?page=' + s.page)[1])
+        self.assertTrue(collab['is_swarm'])
+        self.assertEqual(collab['goal']['title'], '全量架构升级')
+        self.assertEqual(len(collab['threads']), 1)
+        by_mid = {m['id']: m for m in collab['members']}
+        self.assertEqual(by_mid['verifier']['parent'], 'carbon-1')
+        self.assertEqual(by_mid['verifier']['state'], 'killed')
+        self.assertEqual(by_mid['carbon-1']['state'], 'waiting')
+        peer_edges = {(e['from'], e['to']): e['count'] for e in collab['edges'] if e['kind'] == 'peer'}
+        self.assertEqual(peer_edges[('verifier', 'carbon-1')], 1)
+        self.assertEqual(peer_edges[('coordinator', 'carbon-1')], 1)
+        self.assertEqual(peer_edges[('coordinator', 'carbon-2')], 1)
+
+        # carbon-1 的子代理抽屉：subagents 仅含 verifier，peers 含 verifier（收 1 条）
+        ag_c1 = json.loads(get('/api/agent?id=' + c1_cid)[1])
+        self.assertEqual([x['id'] for x in ag_c1['subagents']], [hlp_cid])
+        self.assertEqual([(p['id'], p['name'], p['sent'], p['recv']) for p in ag_c1['peers']],
+                         [(hlp_cid, 'verifier', 0, 1)])
+
+        # board.jsonl 增量追加新消息时，会话 state 指纹自动更新以驱动实时 SSE
+        sig_before = cat.state(s)
+        with open(board_path, 'a', encoding='utf-8', newline='\n') as f:
+            f.write(json.dumps({'seq': 6, 'agent': 'carbon-1', 'kind': '', 'time': '2026-12-15 19:08:00',
+                                'text': '@coordinator [done] 全部完工'}, ensure_ascii=False) + '\n')
+        self.assertTrue(cat.refresh(force=True))
+        s_new = cat.by_page[s.page]
+        self.assertNotEqual(cat.state(s_new), sig_before)
+        self.assertEqual(cat.collab(s_new)['messages'][-1]['seq'], 6)
 
 
 class UsageTest(StoreCase):

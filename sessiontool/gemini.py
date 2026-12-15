@@ -14,7 +14,7 @@ import re
 import sqlite3
 from urllib.parse import unquote, urlsplit
 
-from .util import UUID_RE, compact_line, readonly_sqlite, tool_hint
+from .util import UUID_RE, compact_line, norm_plan_status, readonly_sqlite, tool_hint, tool_search_text, url_domain
 
 USER_REQ_TAG = re.compile(r'<(/?)USER_REQUEST>')
 USER_META = re.compile(r'\s*<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b[^>]*>.*?</\1>\s*', re.S)
@@ -600,17 +600,50 @@ def parse_line(d, ctx, gen_meta=None):
             extra_blk = {}
             if paths:
                 extra_blk['paths'] = paths
-            if name == 'send_message':
+            if name in ('invoke_subagent', 'run_workflow') or (name == 'swarm' and str(inp.get('action') or '').strip() == 'add'):
+                extra_blk['rel'] = 'spawn'
+                pmsg = compact_line(inp.get('Prompt') or inp.get('brief') or inp.get('Description') or '', 240)
+                if pmsg:
+                    extra_blk['peer_msg'] = pmsg
+            elif name == 'swarm':
+                extra_blk['rel'] = 'ctrl'
+            elif name == 'send_message':
+                extra_blk['rel'] = 'peer'
                 rcp = str(inp.get('Recipient') or '').strip()
                 if UUID_RE.fullmatch(rcp):
                     extra_blk['agent_ref'] = rcp.lower()
+                    extra_blk['peer_to'] = rcp.lower()
+                pmsg = compact_line(inp.get('Message') or '', 240)
+                if pmsg:
+                    extra_blk['peer_msg'] = pmsg
+            elif name == 'post_message':
+                extra_blk['rel'] = 'peer'
+                pmsg = compact_line(inp.get('text') or '', 240)
+                if pmsg:
+                    extra_blk['peer_msg'] = pmsg
             elif name == 'manage_subagents' and isinstance(inp.get('ConversationIds'), list):
+                extra_blk['rel'] = 'ctrl'
                 cids = [str(x).strip().lower() for x in inp['ConversationIds'] if isinstance(x, str) and UUID_RE.fullmatch(x.strip())]
                 if cids:
                     extra_blk['agent_refs'] = list(dict.fromkeys(cids))
+            if name == 'update_steps' and isinstance(inp.get('steps'), list):
+                p_items = [[compact_line(x.get('title') or '', 160), norm_plan_status(x.get('status'))]
+                           for x in inp['steps'] if isinstance(x, dict) and x.get('title')]
+                if p_items:
+                    extra_blk['plan'] = {'op': 'set', 'items': p_items}
+            elif name == 'search_web':
+                q = compact_line(inp.get('query') or inp.get('Query') or '', 160)
+                dom = str(inp.get('domain') or '').strip()
+                if q:
+                    extra_blk['web'] = {'kind': 'search', 'title': q, 'url': '', 'domain': dom}
+            elif name == 'read_url_content':
+                u = str(inp.get('Url') or inp.get('url') or '').strip()[:500]
+                if u:
+                    dom = url_domain(u)
+                    extra_blk['web'] = {'kind': 'fetch', 'title': dom or u[:80], 'url': u, 'domain': dom}
             pending.append([cid, name])
             blocks.append(['use', cid, name, hint, i, extra_blk or None])
-            tools.append('%s %s %s' % (name, hint, json.dumps(inp, ensure_ascii=False)[:3000]))
+            tools.append('%s %s %s' % (name, hint, tool_search_text(inp)))
         use = token_usage(d, ctx, step_key, gm)
         if not blocks:
             return [], use
@@ -632,7 +665,7 @@ def parse_line(d, ctx, gen_meta=None):
             res_blk = ['res', cid, 0, text[:300], len(text), img_idx, is_error, [], agent]
             if agents:
                 res_blk.append(agents)
-            return [('user', {'b': [res_blk]}, '', text[:6000])], None
+            return [('user', {'b': [res_blk]}, '', text[:2400])], None
         if text:
             return [('user', {'b': [['text', _trim_note(text)]], 'origin': 'task-notification'}, '', '')], None
         return [], None

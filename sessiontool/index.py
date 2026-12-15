@@ -5,46 +5,52 @@
 每次回复的 token 用量、额度快照与搜索正文分表存放，rec 表保持紧凑；全文搜索在支持 FTS5 trigram 时直接走倒排索引。
 各来源的格式解析委托给 providers（claude / codex / gemini），本模块只负责存储与增量调度。
 """
+import concurrent.futures
+import concurrent.futures.process
 import contextlib
 import hashlib
 import json
 import os
 import sqlite3
+import sys
 import threading
 
 from . import providers
 from .util import file_stamp, load_json_dict
 
-SCHEMA = 18
+SCHEMA = 19
+BULK_MIN_FILES = 16
+BULK_MIN_BYTES = 8 * 1024 * 1024
 
-DDL = """
-CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT UNIQUE, src TEXT, cli TEXT, size INT, mtime INT, off INT, guard TEXT,
-                   title TEXT, cwd TEXT, email TEXT, org TEXT, ctx TEXT);
-CREATE TABLE rec(id INTEGER PRIMARY KEY, file INT, off INT, uuid TEXT, parent TEXT, ts TEXT, sid TEXT,
-                 kind TEXT, data TEXT);
-CREATE INDEX rec_file ON rec(file, off);
-CREATE TABLE search_text(rec_id INTEGER PRIMARY KEY, file INT, ts TEXT, text TEXT);
-CREATE INDEX search_text_file ON search_text(file);
-CREATE INDEX search_text_ts ON search_text(ts DESC, rec_id DESC);
-CREATE TABLE search_tool(rec_id INTEGER PRIMARY KEY, file INT, ts TEXT, tool TEXT);
-CREATE INDEX search_tool_file ON search_tool(file);
-CREATE INDEX search_tool_ts ON search_tool(ts DESC, rec_id DESC);
-CREATE TABLE usage(file INT, off INT, mid TEXT, ts TEXT, sid TEXT, model TEXT, effort TEXT, speed TEXT,
-                   inp INT, out INT, cr INT, cw5 INT, cw1h INT, web INT, think INT);
-CREATE INDEX usage_file ON usage(file);
-CREATE INDEX usage_mid ON usage(mid);
-CREATE TABLE quota(file INT, ts TEXT, src TEXT, acct TEXT, fh REAL, sd REAL, extra TEXT);
-CREATE INDEX quota_file ON quota(file);
-CREATE TABLE sess_cache(id TEXT PRIMARY KEY, isig TEXT, sig TEXT, psig TEXT, data TEXT);
-CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
-"""
-FTS_STMTS = (
-    "CREATE VIRTUAL TABLE search_fts USING fts5(text, content='search_text', content_rowid='rec_id', tokenize='trigram')",
-    "CREATE TRIGGER search_text_ai AFTER INSERT ON search_text BEGIN "
+DDL_TABLES = (
+    "CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT UNIQUE, src TEXT, cli TEXT, size INT, mtime INT, off INT, guard TEXT, "
+    "title TEXT, cwd TEXT, email TEXT, org TEXT, ctx TEXT)",
+    "CREATE TABLE rec(id INTEGER PRIMARY KEY, file INT, off INT, uuid TEXT, parent TEXT, ts TEXT, sid TEXT, kind TEXT, data TEXT)",
+    "CREATE TABLE search_text(rec_id INTEGER PRIMARY KEY, file INT, ts TEXT, text TEXT)",
+    "CREATE TABLE search_tool(rec_id INTEGER PRIMARY KEY, file INT, ts TEXT, tool TEXT)",
+    "CREATE TABLE usage(file INT, off INT, mid TEXT, ts TEXT, sid TEXT, model TEXT, effort TEXT, speed TEXT, "
+    "inp INT, out INT, cr INT, cw5 INT, cw1h INT, web INT, think INT)",
+    "CREATE TABLE quota(file INT, ts TEXT, src TEXT, acct TEXT, fh REAL, sd REAL, extra TEXT)",
+    "CREATE TABLE sess_cache(id TEXT PRIMARY KEY, isig TEXT, sig TEXT, psig TEXT, data TEXT)",
+    "CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT)",
+)
+DDL_INDEXES = (
+    ('rec_file', 'CREATE INDEX IF NOT EXISTS rec_file ON rec(file, off)'),
+    ('search_text_file', 'CREATE INDEX IF NOT EXISTS search_text_file ON search_text(file)'),
+    ('search_text_ts', 'CREATE INDEX IF NOT EXISTS search_text_ts ON search_text(ts DESC, rec_id DESC)'),
+    ('search_tool_file', 'CREATE INDEX IF NOT EXISTS search_tool_file ON search_tool(file)'),
+    ('usage_file', 'CREATE INDEX IF NOT EXISTS usage_file ON usage(file)'),
+    ('usage_mid', 'CREATE INDEX IF NOT EXISTS usage_mid ON usage(mid)'),
+    ('quota_file', 'CREATE INDEX IF NOT EXISTS quota_file ON quota(file)'),
+)
+FTS_TABLE = "CREATE VIRTUAL TABLE search_fts USING fts5(text, content='search_text', content_rowid='rec_id', tokenize='trigram')"
+FTS_TRIGGERS = (
+    "CREATE TRIGGER IF NOT EXISTS search_text_ai AFTER INSERT ON search_text BEGIN "
     "INSERT INTO search_fts(rowid, text) VALUES (new.rec_id, new.text); END",
-    "CREATE TRIGGER search_text_ad AFTER DELETE ON search_text BEGIN "
+    "CREATE TRIGGER IF NOT EXISTS search_text_ad AFTER DELETE ON search_text BEGIN "
     "INSERT INTO search_fts(search_fts, rowid, text) VALUES('delete', old.rec_id, old.text); END",
 )
+FTS_STMTS = (FTS_TABLE,) + FTS_TRIGGERS
 USAGE_COLS = ('mid', 'ts', 'sid', 'model', 'effort', 'speed', 'inp', 'out', 'cr', 'cw5', 'cw1h', 'web', 'think')
 _USAGE_COLS_ALL = ','.join(USAGE_COLS)
 # 同一次回复（mid 相同）可能因流式增量或跨文件复制出现多行：优先取非零且输出最完整的一行，平局取最早文件 / 靠后偏移
@@ -70,6 +76,147 @@ class _LazyExtra:
         if self._data is None:
             self._data = self._prov.load_extra(self._path) or {}
         return self._data.get(key, default)
+
+
+def _file_guard(path, off):
+    """已读部分末尾的指纹，用来确认文件确实只是被追加。"""
+    if off <= 0:
+        return ''
+    with open(path, 'rb') as f:
+        f.seek(max(0, off - 256))
+        return hashlib.sha1(f.read(min(off, 256))).hexdigest()
+
+
+def _parse_file_chunk(fid, path, src, cli, start, ctx, meta, last_ts, is_subagent=False):
+    """解析单个记录文件 [start, EOF) 区间，返回与全局行号无关的局部批次结果（供增量同步与多进程冷建共用）。"""
+    prov = providers.get(src)
+    init_ctx = getattr(prov.module, 'init_ctx', None)
+    if init_ctx:
+        init_ctx(ctx, cli)
+    init_file_ctx = getattr(prov.module, 'init_file_ctx', None)
+    if init_file_ctx:
+        init_file_ctx(ctx, path)
+    extra = _LazyExtra(prov, path) if getattr(prov.module, 'load_extra', None) else None
+    sidechain = is_subagent or prov.is_agent_file(path)
+    raw_rows, raw_stexts, raw_stools, uses, quotas = [], [], [], [], []
+    off = start
+    local_idx = 0
+
+    def add_row(uuid, parent, ts, sid, kind, data, text, tool):
+        nonlocal local_idx
+        idx = local_idx
+        local_idx += 1
+        raw_rows.append((idx, fid, off, uuid, parent, ts, sid, kind,
+                         json.dumps(data, ensure_ascii=False) if data is not None else None))
+        if not (sidechain or ctx.get('source') == 'subagent') and kind in SEARCH_KINDS and not (isinstance(data, dict) and data.get('meta')):
+            if text:
+                raw_stexts.append((idx, fid, ts, text))
+            if tool:
+                raw_stools.append((idx, fid, ts, tool))
+
+    def used(use, sid):
+        use.setdefault('ts', last_ts)
+        use.setdefault('sid', sid or '')
+        uses.append((fid, off) + tuple(use[k] for k in USAGE_COLS))
+
+    def emit_linear(recs, use):
+        sid = ctx.get('sid')
+        for i, (kind, data, text, tool) in enumerate(recs):
+            # 无内置 uuid 的来源：前置文件编号与字节偏移（同偏移多记录拼 _序号），多段同 sid 文件零碰撞且检索锚点严格一致
+            uuid = '%x_%08x%s-%s' % (fid, off & 0xffffffff, '' if i == 0 else '_%d' % i, sid or fid)
+            add_row(uuid, ctx.get('last'), last_ts, sid, kind, data, text, tool)
+            ctx['last'] = uuid
+        if use:
+            used(use, sid)
+        q = ctx.pop('_quota', None)
+        if q:
+            ex = json.dumps(q['extra'], ensure_ascii=False, separators=(',', ':')) if q.get('extra') else None
+            quotas.append((fid, q['ts'] or last_ts, src, q.get('acct') or '', q.get('fh'), q.get('sd'), ex))
+
+    parse_line = getattr(prov.module, 'parse_line', None)
+    index_line = getattr(prov.module, 'index_line', None)
+    skip_bytes = getattr(prov.module, 'skip_line_bytes', None)
+    ts_key = getattr(prov.module, 'TS_KEY', 'timestamp')
+    json_loads = json.loads
+    with open(path, 'rb') as f:
+        if start:
+            f.seek(start)
+        while True:
+            line = f.readline()
+            if not line:
+                break
+            if skip_bytes and line.endswith(b'\n') and skip_bytes(line):
+                off += len(line)
+                continue
+            try:
+                d = json_loads(line)
+            except ValueError:
+                if not line.endswith(b'\n'):
+                    break           # 正在写入的半行，下次再读
+                off += len(line)
+                continue
+            if isinstance(d, dict):
+                if parse_line:
+                    last_ts = d.get(ts_key) or last_ts
+                    emit_linear(*parse_line(d, ctx, extra))
+                elif index_line:
+                    rec, use = index_line(d, ctx, meta, sidechain)
+                    if rec:
+                        last_ts = d.get(ts_key) or last_ts
+                        uid, parent, sid, kind, data, text, tool = rec
+                        add_row(uid, parent, last_ts, sid, kind, data, text, tool)
+                        if use:
+                            used(use, sid)
+            off += len(line)
+    prov.module.finalize_meta(ctx, meta, last_ts)
+    guard = _file_guard(path, off)
+    ctx_json = json.dumps(ctx, ensure_ascii=False) if ctx else None
+    return off, guard, meta, ctx_json, raw_rows, raw_stexts, raw_stools, uses, quotas
+
+
+def _worker_parse_batch(batch):
+    """顶层可序列化多进程工作函数：批量解析一组文件并返回可直接入库的元组。"""
+    out = []
+    for fid, path, src, fsize, fmtime, is_sub in batch:
+        prov = providers.get(src)
+        cli = prov.file_cli(path)
+        meta = {'title': None, 'cwd': None, 'email': None, 'org': None}
+        ctx = {}
+        off, guard, meta, ctx_json, raw_rows, raw_stexts, raw_stools, uses, quotas = _parse_file_chunk(
+            fid, path, src, cli, 0, ctx, meta, '', is_subagent=is_sub)
+        file_row = (fid, path, src, cli, fsize, fmtime, off, guard,
+                    meta['title'], meta['cwd'], meta['email'], meta['org'], ctx_json)
+        out.append((fid, path, fsize, file_row, raw_rows, raw_stexts, raw_stools, uses, quotas))
+    return out
+
+
+def _can_use_process_pool():
+    """仅当主模块具备可被 Windows spawn 安全重导入的模块名或真实脚本路径时启用多进程池，避免 REPL / stdin / notebook 报错。"""
+    main_mod = sys.modules.get('__main__')
+    spec = getattr(main_mod, '__spec__', None)
+    if spec is not None and getattr(spec, 'name', None):
+        return True
+    main_file = getattr(main_mod, '__file__', None)
+    return bool(isinstance(main_file, str) and main_file and not main_file.startswith('<') and os.path.isfile(main_file))
+
+
+def _build_lpt_batches(tasks):
+    """按文件体积降序（LPT）切分并行任务包：大文件独占任务包防长尾拖慢，小文件打包摊薄 IPC 开销。"""
+    ordered = sorted(tasks, key=lambda x: x[3], reverse=True)
+    batches, cur, cur_bytes = [], [], 0
+    for item in ordered:
+        fsize = item[3]
+        if fsize >= 4 * 1024 * 1024:
+            batches.append([item])
+        else:
+            cur.append(item)
+            cur_bytes += fsize
+            if len(cur) >= 24 or cur_bytes >= 8 * 1024 * 1024:
+                batches.append(cur)
+                cur, cur_bytes = [], 0
+    if cur:
+        batches.append(cur)
+    return batches
 
 
 @contextlib.contextmanager
@@ -133,7 +280,9 @@ class Index:
                 'DROP TABLE IF EXISTS meta',
             ):
                 con.execute(stmt)
-            for stmt in (s.strip() for s in DDL.split(';') if s.strip()):
+            for stmt in DDL_TABLES:
+                con.execute(stmt)
+            for _name, stmt in DDL_INDEXES:
                 con.execute(stmt)
             self.has_fts = False
             try:
@@ -144,10 +293,13 @@ class Index:
                 self.has_fts = False
             con.execute("INSERT INTO meta VALUES('schema', ?)", (str(SCHEMA),))
             con.execute("INSERT INTO meta VALUES('fts', ?)", ('1' if self.has_fts else '0',))
-        # 升级或重建后尝试启用增量回收并紧缩空闲页；若有其他进程正持读连接则安全跳过 VACUUM
+        # 升级或重建后切换至 16KB 大页（消除长记录行的溢出页链表碎片）、启用增量回收并恢复 WAL
         with contextlib.suppress(sqlite3.OperationalError):
+            con.execute('PRAGMA journal_mode=DELETE')
+            con.execute('PRAGMA page_size=16384')
             con.execute('PRAGMA auto_vacuum=INCREMENTAL')
             con.execute('VACUUM')
+            con.execute('PRAGMA journal_mode=WAL')
         self._stamps = {}
         self._db_stamp = self._cur_db_stamp()
         self.epoch += 1
@@ -165,6 +317,7 @@ class Index:
         if con is None:
             con = sqlite3.connect(self.path, timeout=60, isolation_level=None)
             con.row_factory = sqlite3.Row
+            con.execute('PRAGMA page_size=16384')
             con.execute('PRAGMA journal_mode=WAL')
             con.execute('PRAGMA synchronous=NORMAL')
             con.execute('PRAGMA cache_size=-32000')
@@ -194,18 +347,157 @@ class Index:
 
     # ---------- 同步 ----------
 
-    @staticmethod
-    def _guard(path, off):
-        """已读部分末尾的指纹，用来确认文件确实只是被追加。"""
-        if off <= 0:
-            return ''
-        with open(path, 'rb') as f:
-            f.seek(max(0, off - 256))
-            return hashlib.sha1(f.read(min(off, 256))).hexdigest()
+    _guard = staticmethod(_file_guard)
 
     def _load_stamps(self, con):
         return {r['path']: (r['id'], r['size'], r['mtime'], r['off'])
                 for r in con.execute('SELECT id, path, size, mtime, off FROM files')}
+
+    def _subagent_paths(self, disk):
+        """识别父会话确定存在于磁盘上的 Codex / Gemini 子代理路径，免除向永不检索的子代理行写入全文索引表。"""
+        by_src = {'codex': {}, 'gemini': {}}
+        for p, src, _sz, _mt in disk:
+            if src in by_src:
+                by_src[src].setdefault(providers.get(src).file_cli(p), []).append(p)
+        subs = set()
+        if by_src['codex']:
+            cx_clis = set(by_src['codex'])
+            for tid, row in self.sources.codex_threads().items():
+                pid = (row or {}).get('_parent')
+                if pid and pid != tid and pid in cx_clis:
+                    subs.update(by_src['codex'].get(tid, ()))
+        if by_src['gemini']:
+            gm_clis = set(by_src['gemini'])
+            for cid, row in self.sources.gemini_summaries().items():
+                pid = (row or {}).get('parent_conversation_id')
+                if pid and pid != cid and pid in gm_clis:
+                    subs.update(by_src['gemini'].get(cid, ()))
+            for rcid, sw in self.sources.gemini_swarms().items():
+                if rcid in gm_clis:
+                    for minfo in (sw.get('members') or {}).values():
+                        mcid = minfo.get('cid')
+                        if mcid and mcid != rcid:
+                            subs.update(by_src['gemini'].get(mcid, ()))
+        return subs
+
+    def _bulk_cold_sync(self, con, todo, progress=None, sub_paths=frozenset()):
+        """空库全量冷构建快速路径：多进程解析与 SQLite 批量入库流水线并行 + 延迟建二级索引与 FTS5 一次性 rebuild。"""
+        total_files = len(todo)
+        total_bytes = sum(fsize for _p, _src, fsize, _fmtime, _k in todo)
+        tasks = [(fid, p, src, fsize, fmtime, p in sub_paths) for fid, (p, src, fsize, fmtime, _k) in enumerate(todo, 1)]
+        batches = _build_lpt_batches(tasks)
+        usage_sql = 'INSERT INTO usage(file,off,%s) VALUES(?,?%s)' % (','.join(USAGE_COLS), ',?' * len(USAGE_COLS))
+
+        # 空库冷建且无外部并发连接时临时切至 MEMORY 日志与大页缓存，免除 1GB+ 的 WAL 双写开销；结束后严格恢复 WAL
+        switched_journal = False
+        con.execute('PRAGMA synchronous=OFF')
+        con.execute('PRAGMA cache_size=-262144')
+        with contextlib.suppress(sqlite3.OperationalError):
+            con.execute('PRAGMA locking_mode=EXCLUSIVE')
+            jmode = (con.execute('PRAGMA journal_mode=MEMORY').fetchone() or ('',))[0]
+            switched_journal = str(jmode).lower() == 'memory'
+
+        try:
+            # 先在独立短事务中擦除 schema 标记：即便在 MEMORY/synchronous=OFF 期间遭遇硬杀进程，下次启动也会可靠识别并重建
+            with _write_tx(con):
+                con.execute("DELETE FROM meta WHERE k='schema'")
+            with _write_tx(con):
+                con.execute('DROP TRIGGER IF EXISTS search_text_ai')
+                con.execute('DROP TRIGGER IF EXISTS search_text_ad')
+                for idx_name, _stmt in DDL_INDEXES:
+                    con.execute('DROP INDEX IF EXISTS ' + idx_name)
+
+                f_rows, r_rows, st_rows, tl_rows, u_rows, q_rows = [], [], [], [], [], []
+                next_id = 1
+                done_files = 0
+
+                def flush_bulk():
+                    if f_rows:
+                        con.executemany(
+                            'INSERT INTO files(id,path,src,cli,size,mtime,off,guard,title,cwd,email,org,ctx) '
+                            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', f_rows)
+                        del f_rows[:]
+                    if r_rows:
+                        con.executemany('INSERT INTO rec(id,file,off,uuid,parent,ts,sid,kind,data) VALUES(?,?,?,?,?,?,?,?,?)', r_rows)
+                        del r_rows[:]
+                    if st_rows:
+                        con.executemany('INSERT INTO search_text(rec_id,file,ts,text) VALUES(?,?,?,?)', st_rows)
+                        del st_rows[:]
+                    if tl_rows:
+                        con.executemany('INSERT INTO search_tool(rec_id,file,ts,tool) VALUES(?,?,?,?)', tl_rows)
+                        del tl_rows[:]
+                    if u_rows:
+                        con.executemany(usage_sql, u_rows)
+                        del u_rows[:]
+                    if q_rows:
+                        con.executemany('INSERT INTO quota(file,ts,src,acct,fh,sd,extra) VALUES(?,?,?,?,?,?,?)', q_rows)
+                        del q_rows[:]
+
+                def ingest_item(item):
+                    nonlocal next_id, done_files
+                    _fid, p, fsize, file_row, raw_rows, raw_stexts, raw_stools, uses, quotas = item
+                    base = next_id
+                    next_id += len(raw_rows)
+                    f_rows.append(file_row)
+                    if raw_rows:
+                        r_rows.extend((base + lidx, rf, roff, ruuid, rpar, rts, rsid, rkind, rdata)
+                                      for lidx, rf, roff, ruuid, rpar, rts, rsid, rkind, rdata in raw_rows)
+                    if raw_stexts:
+                        st_rows.extend((base + lidx, sf, sts, stxt) for lidx, sf, sts, stxt in raw_stexts)
+                    if raw_stools:
+                        tl_rows.extend((base + lidx, tf, tts, ttool) for lidx, tf, tts, ttool in raw_stools)
+                    if uses:
+                        u_rows.extend(uses)
+                    if quotas:
+                        q_rows.extend(quotas)
+                    if len(r_rows) + len(u_rows) >= 20000:
+                        flush_bulk()
+                    done_files += 1
+                    if progress:
+                        progress(done_files, total_files, p, fsize)
+
+                use_pool = (total_bytes >= 8 * 1024 * 1024 and len(batches) >= 2
+                            and (os.cpu_count() or 1) >= 2 and _can_use_process_pool())
+                if use_pool:
+                    workers = min(os.cpu_count() or 4, 12, len(batches))
+                    done_fids = set()
+                    try:
+                        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+                            futs = [pool.submit(_worker_parse_batch, b) for b in batches]
+                            for fut in concurrent.futures.as_completed(futs):
+                                for item in fut.result():
+                                    done_fids.add(item[0])
+                                    ingest_item(item)
+                    except (OSError, RuntimeError, concurrent.futures.process.BrokenProcessPool):
+                        for b in batches:
+                            rem = [x for x in b if x[0] not in done_fids]
+                            if rem:
+                                for item in _worker_parse_batch(rem):
+                                    done_fids.add(item[0])
+                                    ingest_item(item)
+                else:
+                    for b in batches:
+                        for item in _worker_parse_batch(b):
+                            ingest_item(item)
+                flush_bulk()
+
+                for _name, stmt in DDL_INDEXES:
+                    con.execute(stmt)
+                if self.has_fts:
+                    con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
+                    for stmt in FTS_TRIGGERS:
+                        con.execute(stmt)
+                con.execute("INSERT OR REPLACE INTO meta VALUES('schema', ?)", (str(SCHEMA),))
+        finally:
+            with contextlib.suppress(sqlite3.Error):
+                if switched_journal:
+                    con.execute('PRAGMA locking_mode=NORMAL')
+                    con.execute('PRAGMA journal_mode=WAL')
+                else:
+                    con.execute('PRAGMA locking_mode=NORMAL')
+                    con.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone()
+                con.execute('PRAGMA synchronous=NORMAL')
+                con.execute('PRAGMA cache_size=-32000')
 
     def sync(self, progress=None):
         """让索引与磁盘一致，返回有变化的文件数。磁盘与数据库均未变动时零 SQL 直接返回。"""
@@ -237,8 +529,18 @@ class Index:
                     return 1
                 return 0
 
+            if not stamps and len(disk) >= BULK_MIN_FILES and sum(sz for _p, _s, sz, _m in disk) >= BULK_MIN_BYTES:
+                sub_paths = self._subagent_paths(disk)
+                todo = [(p, src, fsize, fmtime, None) for p, src, fsize, fmtime in disk]
+                self._bulk_cold_sync(con, todo, progress, sub_paths=sub_paths)
+                self._stamps = self._load_stamps(con)
+                self._db_stamp = self._cur_db_stamp()
+                self.epoch += 1
+                return len(todo)
+
             freed = False
             n_changed = 0
+            sub_paths = None
             with _write_tx(con):
                 known = {r['path']: r for r in con.execute('SELECT * FROM files')}
                 todo = []
@@ -248,11 +550,14 @@ class Index:
                         todo.append((p, src, fsize, fmtime, k))
                 n_changed = len(todo) + len(known)
                 if n_changed:
+                    if todo:
+                        sub_paths = self._subagent_paths(disk)
                     next_id = con.execute('SELECT COALESCE(MAX(id), 0) FROM rec').fetchone()[0] + 1
                     for i, (p, src, fsize, fmtime, k) in enumerate(todo, 1):
                         if progress:
                             progress(i, len(todo), p, fsize - (k['off'] if k else 0))
-                        next_id, did_reset = self._parse(con, p, src, fsize, fmtime, k, next_id)
+                        next_id, did_reset = self._parse(con, p, src, fsize, fmtime, k, next_id,
+                                                         is_subagent=(p in sub_paths))
                         freed = freed or did_reset
                         if i % 32 == 0 and i < len(todo):
                             con.execute('COMMIT')
@@ -273,7 +578,7 @@ class Index:
                 self.epoch += 1
             return n_changed or (1 if ext_changed else 0)
 
-    def _parse(self, con, path, src, fsize, fmtime, known, next_id):
+    def _parse(self, con, path, src, fsize, fmtime, known, next_id, is_subagent=False):
         prov = providers.get(src)
         start, ctx, did_reset = 0, {}, False
         meta = {'title': None, 'cwd': None, 'email': None, 'org': None}
@@ -293,104 +598,31 @@ class Index:
             cli = prov.file_cli(path)
             fid = con.execute('INSERT INTO files(path, src, cli, size, mtime, off, guard) VALUES(?,?,?,0,0,0,?)',
                               (path, src, cli, '')).lastrowid
-        init_ctx = getattr(prov.module, 'init_ctx', None)
-        if init_ctx:
-            init_ctx(ctx, cli)
-        init_file_ctx = getattr(prov.module, 'init_file_ctx', None)
-        if init_file_ctx:
-            init_file_ctx(ctx, path)
-        extra = _LazyExtra(prov, path) if getattr(prov.module, 'load_extra', None) else None
-        rows, s_texts, s_tools, uses, quotas, off = [], [], [], [], [], start
         last_ts = ctx.get('ts', '')
         if not last_ts and known and start:
             row = con.execute('SELECT ts FROM rec WHERE file=? ORDER BY off DESC LIMIT 1', (fid,)).fetchone()
             last_ts = row[0] if row else ''
-        sidechain = prov.is_agent_file(path)
-
-        def flush():
-            if rows:
-                con.executemany('INSERT INTO rec(id,file,off,uuid,parent,ts,sid,kind,data) VALUES(?,?,?,?,?,?,?,?,?)', rows)
-                del rows[:]
-            if s_texts:
-                con.executemany('INSERT INTO search_text(rec_id,file,ts,text) VALUES(?,?,?,?)', s_texts)
-                del s_texts[:]
-            if s_tools:
-                con.executemany('INSERT INTO search_tool(rec_id,file,ts,tool) VALUES(?,?,?,?)', s_tools)
-                del s_tools[:]
-            if uses:
-                con.executemany('INSERT INTO usage(file,off,%s) VALUES(?,?%s)' % (','.join(USAGE_COLS), ',?' * len(USAGE_COLS)), uses)
-                del uses[:]
-            if quotas:
-                con.executemany('INSERT INTO quota(file,ts,src,acct,fh,sd,extra) VALUES(?,?,?,?,?,?,?)', quotas)
-                del quotas[:]
-
-        def add_row(uuid, parent, ts, sid, kind, data, text, tool):
-            nonlocal next_id
-            rid = next_id
-            next_id += 1
-            rows.append((rid, fid, off, uuid, parent, ts, sid, kind,
-                         json.dumps(data, ensure_ascii=False) if data is not None else None))
-            if not sidechain and kind in SEARCH_KINDS and not (isinstance(data, dict) and data.get('meta')):
-                if text:
-                    s_texts.append((rid, fid, ts, text))
-                if tool:
-                    s_tools.append((rid, fid, ts, tool))
-
-        def used(use, sid):
-            use.setdefault('ts', last_ts)
-            use.setdefault('sid', sid or '')
-            uses.append((fid, off) + tuple(use[k] for k in USAGE_COLS))
-
-        def emit_linear(recs, use):
-            sid = ctx.get('sid')
-            for i, (kind, data, text, tool) in enumerate(recs):
-                # 无内置 uuid 的来源：前置文件编号与字节偏移（同偏移多记录拼 _序号），多段同 sid 文件零碰撞且检索锚点严格一致
-                uuid = '%x_%08x%s-%s' % (fid, off & 0xffffffff, '' if i == 0 else '_%d' % i, sid or fid)
-                add_row(uuid, ctx.get('last'), last_ts, sid, kind, data, text, tool)
-                ctx['last'] = uuid
-            if use:
-                used(use, sid)
-            q = ctx.pop('_quota', None)
-            if q:
-                ex = json.dumps(q['extra'], ensure_ascii=False, separators=(',', ':')) if q.get('extra') else None
-                quotas.append((fid, q['ts'] or last_ts, src, q.get('acct') or '', q.get('fh'), q.get('sd'), ex))
-
-        parse_line = getattr(prov.module, 'parse_line', None)
-        index_line = getattr(prov.module, 'index_line', None)
-        ts_key = getattr(prov.module, 'TS_KEY', 'timestamp')
-        with open(path, 'rb') as f:
-            f.seek(start)
-            while True:
-                line = f.readline()
-                if not line:
-                    break
-                try:
-                    d = json.loads(line)
-                except ValueError:
-                    if not line.endswith(b'\n'):
-                        break           # 正在写入的半行，下次再读
-                    off += len(line)
-                    continue
-                if isinstance(d, dict):
-                    if parse_line:
-                        last_ts = d.get(ts_key) or last_ts
-                        emit_linear(*parse_line(d, ctx, extra))
-                    elif index_line:
-                        rec, use = index_line(d, ctx, meta, sidechain)
-                        if rec:
-                            last_ts = d.get(ts_key) or last_ts
-                            uid, parent, sid, kind, data, text, tool = rec
-                            add_row(uid, parent, last_ts, sid, kind, data, text, tool)
-                            if use:
-                                used(use, sid)
-                off += len(line)
-                if len(rows) + len(uses) >= 2000:
-                    flush()
-        flush()
-        prov.module.finalize_meta(ctx, meta, last_ts)
+        off, guard, meta, ctx_json, raw_rows, raw_stexts, raw_stools, uses, quotas = _parse_file_chunk(
+            fid, path, src, cli, start, ctx, meta, last_ts, is_subagent=is_subagent)
+        base = next_id
+        next_id += len(raw_rows)
+        if raw_rows:
+            rows = [(base + lidx, rf, roff, ruuid, rpar, rts, rsid, rkind, rdata)
+                    for lidx, rf, roff, ruuid, rpar, rts, rsid, rkind, rdata in raw_rows]
+            con.executemany('INSERT INTO rec(id,file,off,uuid,parent,ts,sid,kind,data) VALUES(?,?,?,?,?,?,?,?,?)', rows)
+        if raw_stexts:
+            s_texts = [(base + lidx, sf, sts, stxt) for lidx, sf, sts, stxt in raw_stexts]
+            con.executemany('INSERT INTO search_text(rec_id,file,ts,text) VALUES(?,?,?,?)', s_texts)
+        if raw_stools:
+            s_tools = [(base + lidx, tf, tts, ttool) for lidx, tf, tts, ttool in raw_stools]
+            con.executemany('INSERT INTO search_tool(rec_id,file,ts,tool) VALUES(?,?,?,?)', s_tools)
+        if uses:
+            con.executemany('INSERT INTO usage(file,off,%s) VALUES(?,?%s)' % (','.join(USAGE_COLS), ',?' * len(USAGE_COLS)), uses)
+        if quotas:
+            con.executemany('INSERT INTO quota(file,ts,src,acct,fh,sd,extra) VALUES(?,?,?,?,?,?,?)', quotas)
         con.execute('UPDATE files SET size=?, mtime=?, off=?, guard=?, title=?, cwd=?, email=?, org=?, ctx=? WHERE id=?',
-                    (fsize, fmtime, off, self._guard(path, off), meta['title'], meta['cwd'],
-                     meta['email'], meta['org'], json.dumps(ctx, ensure_ascii=False) if ctx else None, fid))
+                    (fsize, fmtime, off, guard, meta['title'], meta['cwd'],
+                     meta['email'], meta['org'], ctx_json, fid))
         return next_id, did_reset
 
     # ---------- 读取 ----------

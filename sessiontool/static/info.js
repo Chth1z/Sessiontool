@@ -20,7 +20,17 @@
     antigravity: 'Antigravity 应用', 'antigravity-cli': '命令行（Antigravity CLI）',
   };
 
-  const subagentMeta = ag => [ag.model, ST.agentState(ag.state)].filter(Boolean).join(' · ');
+  const subagentMeta = ag => {
+    const bits = [];
+    if (ag.role && ag.role !== ag.name) bits.push(ag.role);
+    if (ag.model) bits.push(ag.model);
+    if (typeof ag.cost === 'number' && ag.cost > 0) bits.push(ST.money(ag.cost));
+    const st = ST.agentState(ag.state);
+    if (st) bits.push(st);
+    return bits.join(' · ');
+  };
+  const agentHue = name => ST.hue(name || 'agent');
+  const dotClass = st => 'sdot' + (st && ['running', 'finished', 'killed', 'waiting'].includes(st) ? ' ' + st : '');
 
   const usageSection = (b, u, agents) => {
     let s = ST.section(b, '费用与用量');
@@ -56,21 +66,23 @@
     }
   };
 
-  const fillInfo = (b, d) => {
+  const fillInfo = (b, d, opt = {}) => {
     const p = ST.SRC[d.src] || ST.SRC.claude;
     const isSession = ST.body.classList.contains('session');
-    const t = el('div', 'dtitle'), tags = el('div', 'dtags');
-    tags.appendChild(el('span', 'badge', d.proj));
-    if (d.account) tags.appendChild(ST.acctChip(d.account));
-    tags.appendChild(el('span', 'badge ' + p.badge, p.name));
-    if (d.is_agent) tags.appendChild(el('span', 'badge', '子代理'));
-    const stLbl = ST.agentState(d.agent_state);
-    if (stLbl) tags.appendChild(el('span', 'badge', stLbl));
-    if (d.parent) tags.appendChild(el('span', 'badge', '复刻'));
-    if (d.archived) tags.appendChild(el('span', 'badge', '已归档'));
-    if (d.orphan && !d.is_agent) tags.appendChild(el('span', 'badge', '不在应用列表中'));
-    t.append(el('strong', null, d.title), tags);
-    b.appendChild(t);
+    if (!opt.docked) {
+      const t = el('div', 'dtitle'), tags = el('div', 'dtags');
+      tags.appendChild(el('span', 'badge', d.proj));
+      if (d.account) tags.appendChild(ST.acctChip(d.account));
+      tags.appendChild(el('span', 'badge ' + p.badge, p.name));
+      if (d.is_agent) tags.appendChild(el('span', 'badge', '子代理'));
+      const stLbl = ST.agentState(d.agent_state);
+      if (stLbl) tags.appendChild(el('span', 'badge', stLbl));
+      if (d.parent) tags.appendChild(el('span', 'badge', '复刻'));
+      if (d.archived) tags.appendChild(el('span', 'badge', '已归档'));
+      if (d.orphan && !d.is_agent) tags.appendChild(el('span', 'badge', '不在应用列表中'));
+      t.append(el('strong', null, d.title), tags);
+      b.appendChild(t);
+    }
 
     if (d.status) {
       const sb = el('div', 'statusbox');
@@ -86,14 +98,14 @@
     }
 
     let s;
-    if (d.subagents?.length) {
+    if (d.subagents?.length && !opt.docked) {
       const runN = d.subagents.filter(a => a.state === 'running').length;
       s = ST.section(b, `子代理（${d.subagents.length}${runN ? ` · ${runN} 运行中` : ''}）`);
       s.className = 'sub-sec';
       const agFrom = d.is_agent && d.cli ? '?from=' + encodeURIComponent(d.cli) : '';
       for (const ag of d.subagents) {
         const meta = subagentMeta(ag);
-        const dotCls = 'sdot' + (ag.state ? ' ' + ag.state : '');
+        const dotCls = dotClass(ag.state);
         if (ST.served) {
           const a = el('a', 'rel dsub' + (ag.state === 'running' ? ' run' : ''));
           a.href = '/agent/' + encodeURIComponent(ag.id) + agFrom;
@@ -111,6 +123,26 @@
           row.append(el('i', dotCls), infoBox);
           s.appendChild(row);
         }
+      }
+    }
+    if (d.peers?.length && !opt.docked) {
+      s = ST.section(b, `协作通信（${d.peers.length}）`);
+      s.className = 'sub-sec';
+      const agFrom = d.is_agent && d.cli ? '?from=' + encodeURIComponent(d.cli) : '';
+      for (const pr of d.peers) {
+        const cntTxt = pr.sent && pr.recv ? `发 ${pr.sent} · 收 ${pr.recv}` : `往来 ${pr.total || pr.sent || pr.recv || 1} 条`;
+        const meta = [pr.model, cntTxt].filter(Boolean).join(' · ');
+        const a = el(ST.served ? 'a' : 'div', 'rel dsub');
+        if (ST.served) {
+          a.href = '/agent/' + encodeURIComponent(pr.id) + agFrom;
+          a.dataset.agent = pr.id;
+        }
+        const infoBox = el('span', 'dsub-in');
+        infoBox.appendChild(el('b', null, pr.name));
+        if (meta) infoBox.appendChild(el('small', null, meta));
+        a.append(el('i', dotClass(pr.state)), infoBox);
+        if (ST.served) a.appendChild(ST.icon('right'));
+        s.appendChild(a);
       }
     }
 
@@ -346,7 +378,7 @@
 
   let agentStack = [], agentCtrl = null, agentView = 'full', agentLiveState = '', agentLiveId = '';
   const markActiveAgent = aid => {
-    for (const x of $$('#nav-subs a[data-agent], .sub-strip a[data-agent]')) {
+    for (const x of $$('#insp a[data-agent], .sub-strip a[data-agent]')) {
       x.classList.toggle('on', !!aid && x.dataset.agent === aid);
     }
   };
@@ -446,18 +478,37 @@
     }
     if (j.subagents?.length) {
       const subBox = el('details', 'files subagents ag-subs'), ul = el('ul');
+      subBox.open = true;
       subBox.appendChild(el('summary', null, `下级子代理（${j.subagents.length}）`));
       for (const ag of j.subagents) {
         const li = el('li'), a = el('a'), meta = subagentMeta(ag);
         a.href = `/agent/${encodeURIComponent(ag.id)}?from=${encodeURIComponent(aid)}`;
         a.dataset.agent = ag.id;
-        a.appendChild(el('b', null, ag.name));
+        a.append(el('i', dotClass(ag.state)), el('b', null, ag.name));
         if (meta) a.appendChild(el('small', null, meta));
         li.appendChild(a);
         ul.appendChild(li);
       }
       subBox.appendChild(ul);
       b.appendChild(subBox);
+    }
+    if (j.peers?.length) {
+      const peerBox = el('div', 'ag-peers');
+      peerBox.appendChild(el('span', 'ag-peers-lbl', `协作通信（${j.peers.length}）`));
+      const row = el('div', 'ag-peers-row');
+      for (const pr of j.peers) {
+        const a = el('a', 'peer-chip' + (pr.state === 'running' ? ' run' : ''));
+        a.href = `/agent/${encodeURIComponent(pr.id)}?from=${encodeURIComponent(aid)}`;
+        a.dataset.agent = pr.id;
+        const cnt = pr.sent && pr.recv ? `发${pr.sent}/收${pr.recv}` : `${pr.total || pr.sent || pr.recv || 1}次`;
+        a.title = [pr.name, pr.model, cnt].filter(Boolean).join(' · ');
+        const dot = el('i', dotClass(pr.state));
+        dot.style.setProperty('--ah', agentHue(pr.name));
+        a.append(dot, el('b', null, pr.name), el('small', null, cnt));
+        row.appendChild(a);
+      }
+      peerBox.appendChild(row);
+      b.appendChild(peerBox);
     }
 
     flow.innerHTML = j.html || '<p class="empty">暂无对话记录。</p>';
@@ -540,7 +591,7 @@
   document.addEventListener('input', e => {
     const inp = e.target;
     if (!inp?.classList?.contains('sub-filter')) return;
-    const box = inp.closest('details.nav-subs, details.subagents');
+    const box = inp.closest('.icard, details.nav-subs, details.subagents');
     if (!box) return;
     const words = ST.terms(inp.value);
     for (const li of $$('ul > li', box)) {
@@ -549,7 +600,577 @@
     }
   });
 
+  /* ================= 右侧工作区面板与交互式 Swarm / 协作拓扑图 ================= */
+
+  const PLAN_ICON = { done: '✓', in_progress: '●', failed: '✕', pending: '○' };
+  const PLAN_CLS = { done: 'done', in_progress: 'prog', failed: 'fail', pending: 'pend' };
+
+  const renderWorkspace = (host, d) => {
+    host.textContent = '';
+    const subs = d.subagents || [], cs = d.collab_summary, plan = d.plan, changed = d.changed || [], webs = d.web_sources || [];
+    let cards = 0;
+
+    if (subs.length || cs) {
+      cards++;
+      const card = el('section', 'icard ic-ag');
+      const hd = el('div', 'ic-h');
+      const titleWrap = el('div', 'ic-t');
+      titleWrap.append(ST.icon(cs?.is_swarm ? 'swarm' : 'agents'), el('h3', null, cs?.is_swarm ? 'Swarm 协作' : '子代理'));
+      const runN = subs.filter(a => a.state === 'running').length;
+      const stat = el('span', 'ic-stat' + (runN ? ' run' : ''));
+      const dots = el('span', 'ag-dots');
+      for (const a of subs.slice(0, 5)) {
+        const dt = el('i');
+        dt.style.background = `hsl(${agentHue(a.name)} 58% 54%)`;
+        dots.appendChild(dt);
+      }
+      stat.append(dots, document.createTextNode(runN ? `${runN} 运行中 · 共 ${subs.length}` : `${subs.length} 个`));
+      hd.append(titleWrap, stat);
+      card.appendChild(hd);
+
+      if (cs?.title) card.appendChild(el('div', 'ic-sub', cs.title));
+      if (cs && (cs.is_swarm || cs.edges > 0 || cs.messages > 0 || subs.length >= 2)) {
+        const actRow = el('div', 'ic-acts');
+        const bGraph = el('button', 'ic-btn primary');
+        bGraph.type = 'button';
+        bGraph.dataset.act = 'swarm';
+        bGraph.append(ST.icon('swarm'), el('span', null, cs.messages ? `协作拓扑 & 留言板（${cs.messages}）` : '查看协作拓扑图'));
+        const bWide = ibtn('open', '全屏打开协作全景图', 'sm');
+        bWide.dataset.act = 'swarm';
+        bWide.dataset.wide = '1';
+        actRow.append(bGraph, bWide);
+        card.appendChild(actRow);
+      }
+      if (subs.length > 8) {
+        const flt = el('input', 'sub-filter');
+        flt.type = 'search';
+        flt.placeholder = `筛选 ${subs.length} 个子代理…`;
+        card.appendChild(flt);
+      }
+      const subIdSet = new Set(subs.map(a => a.id));
+      const ul = el('ul', 'ag-list');
+      for (const a of subs) {
+        const li = el('li', a.parent && subIdSet.has(a.parent) ? 'child-ag' : null);
+        const meta = subagentMeta(a);
+        li.dataset.q = `${a.name} ${meta} ${a.id.slice(0, 8)}`.toLowerCase();
+        const item = el(ST.served ? 'a' : 'div', 'ag-row' + (a.state === 'running' ? ' run' : '') + (agentLiveId === a.id ? ' on' : ''));
+        if (ST.served) {
+          item.href = '/agent/' + encodeURIComponent(a.id);
+          item.dataset.agent = a.id;
+        }
+        const dot = el('i', dotClass(a.state));
+        if (!a.state || a.state === 'waiting') dot.style.background = `hsl(${agentHue(a.name)} 55% 55%)`;
+        const infoBox = el('span', 'ns-info');
+        infoBox.appendChild(el('b', null, a.name));
+        if (meta) infoBox.appendChild(el('small', null, meta));
+        item.append(dot, infoBox);
+        if (ST.served) item.appendChild(ST.icon('right'));
+        li.appendChild(item);
+        ul.appendChild(li);
+      }
+      card.appendChild(ul);
+      host.appendChild(card);
+    }
+
+    if (d.peers?.length) {
+      cards++;
+      const card = el('section', 'icard ic-peers');
+      const hd = el('div', 'ic-h');
+      const titleWrap = el('div', 'ic-t');
+      titleWrap.append(ST.icon('swarm'), el('h3', null, '协作通信'), el('span', 'ic-cnt', String(d.peers.length)));
+      hd.appendChild(titleWrap);
+      const row = el('div', 'ag-peers-row');
+      const agFrom = d.is_agent && d.cli ? '?from=' + encodeURIComponent(d.cli) : '';
+      for (const pr of d.peers) {
+        const a = el(ST.served ? 'a' : 'span', 'peer-chip' + (pr.state === 'running' ? ' run' : ''));
+        if (ST.served) {
+          a.href = '/agent/' + encodeURIComponent(pr.id) + agFrom;
+          a.dataset.agent = pr.id;
+        }
+        const cnt = pr.sent && pr.recv ? `发${pr.sent}/收${pr.recv}` : `${pr.total || pr.sent || pr.recv || 1}次`;
+        a.append(el('i', dotClass(pr.state)), el('b', null, pr.name), el('small', null, cnt));
+        row.appendChild(a);
+      }
+      card.append(hd, row);
+      host.appendChild(card);
+    }
+
+    if (plan?.items?.length) {
+      cards++;
+      const done = plan.done || 0, total = plan.total || plan.items.length;
+      const pctN = total ? Math.round(done / total * 100) : 0;
+      const card = el('section', 'icard ic-plan');
+      const hd = el('div', 'ic-h');
+      const titleWrap = el('div', 'ic-t');
+      titleWrap.append(ST.icon('list'), el('h3', null, plan.title || '任务进度'), el('span', 'ic-cnt', `${done}/${total}`));
+      hd.append(titleWrap, el('span', 'plan-pct' + (pctN >= 100 ? ' ok' : ''), `${pctN}%`));
+      const bar = el('div', 'pbar'), fill = el('i', pctN >= 100 ? 'ok' : null);
+      fill.style.width = `${pctN}%`;
+      bar.appendChild(fill);
+      const ul = el('ul', 'plan-list');
+      for (const it of plan.items) {
+        const st = PLAN_CLS[it.status] || 'pend';
+        const li = el('li', 'pl-' + st);
+        li.append(el('i', 'pl-ic', PLAN_ICON[it.status] || '○'), el('span', null, it.title));
+        ul.appendChild(li);
+      }
+      card.append(hd, bar, ul);
+      host.appendChild(card);
+    }
+
+    if (changed.length) {
+      cards++;
+      const card = el('section', 'icard ic-files');
+      const hd = el('div', 'ic-h');
+      const titleWrap = el('div', 'ic-t');
+      titleWrap.append(el('h3', null, '更改'), el('span', 'ic-cnt', `${changed.length} 个文件`));
+      hd.appendChild(titleWrap);
+      const ul = el('ul', 'ch-list');
+      for (const f of changed) {
+        const li = el('li');
+        const a = el('a');
+        a.href = '#' + f.anchor;
+        a.title = f.path;
+        const left = el('span', 'ch-name');
+        left.appendChild(el('b', null, f.name));
+        if (f.folder) left.appendChild(el('small', null, f.folder));
+        a.appendChild(left);
+        if (f.count > 1) a.appendChild(el('span', 'ch-n', `×${f.count}`));
+        li.appendChild(a);
+        ul.appendChild(li);
+      }
+      card.append(hd, ul);
+      host.appendChild(card);
+    }
+
+    if (webs.length) {
+      cards++;
+      const card = el('section', 'icard ic-web');
+      const hd = el('div', 'ic-h');
+      const titleWrap = el('div', 'ic-t');
+      titleWrap.append(ST.icon('search'), el('h3', null, '来源'), el('span', 'ic-cnt', String(webs.length)));
+      hd.appendChild(titleWrap);
+      const ul = el('ul', 'web-list');
+      for (const w of webs) {
+        const li = el('li');
+        const a = el('a');
+        a.href = w.anchor ? '#' + w.anchor : (w.url || '#');
+        if (!w.anchor && w.url) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+        a.title = w.url || w.title;
+        a.append(el('span', 'web-k', w.kind === 'fetch' ? '网页' : '搜索'), el('b', null, w.title || w.domain || w.url));
+        if (w.domain && w.domain !== w.title) a.appendChild(el('small', null, w.domain));
+        li.appendChild(a);
+        ul.appendChild(li);
+      }
+      card.append(hd, ul);
+      host.appendChild(card);
+    }
+
+    if (!cards) {
+      const card = el('section', 'icard ic-empty');
+      card.append(el('p', null, '本次会话暂无子代理、计划清单、文件更改或网页搜索记录。'));
+      const c = d.counts || {};
+      ST.tiles(card, [['提问', c.prompts || 0], ['答复', c.replies || 0], ['工具', c.tools || 0]]);
+      const goDet = el('button', 'ic-btn');
+      goDet.type = 'button';
+      goDet.dataset.act = 'info';
+      goDet.textContent = '查看完整详情与费用';
+      card.appendChild(goDet);
+      host.appendChild(card);
+    }
+  };
+
+  /* ---- 交互式 Swarm / 多代理 SVG 协作拓扑图 ---- */
+  const renderTopologySVG = (collab, opt = {}) => {
+    const members = collab.members || [], edges = collab.edges || [];
+    const compact = !!opt.compact;
+    const byId = new Map(members.map(m => [m.id, m]));
+    // 计算层级：根节点 level 0，按 spawn 边（或 member.parent）向下展开
+    const level = new Map();
+    const roots = members.filter(m => m.is_root || !m.parent || !byId.has(m.parent));
+    const q = [];
+    for (const r of (roots.length ? roots : members.slice(0, 1))) { level.set(r.id, 0); q.push(r.id); }
+    const childMap = new Map();
+    for (const m of members) {
+      if (m.parent && byId.has(m.parent) && m.parent !== m.id) {
+        if (!childMap.has(m.parent)) childMap.set(m.parent, []);
+        childMap.get(m.parent).push(m.id);
+      }
+    }
+    for (const e of edges) {
+      if (e.kind === 'spawn' && byId.has(e.from) && byId.has(e.to) && e.from !== e.to) {
+        if (!childMap.has(e.from)) childMap.set(e.from, []);
+        if (!childMap.get(e.from).includes(e.to)) childMap.get(e.from).push(e.to);
+      }
+    }
+    while (q.length) {
+      const cur = q.shift(), lv = level.get(cur);
+      for (const ch of (childMap.get(cur) || [])) {
+        if (!level.has(ch)) { level.set(ch, lv + 1); q.push(ch); }
+      }
+    }
+    for (const m of members) if (!level.has(m.id)) level.set(m.id, 1);
+
+    const rows = [];
+    const maxPerRow = compact ? 3 : 5;
+    const byLv = new Map();
+    for (const m of members) {
+      const lv = level.get(m.id);
+      if (!byLv.has(lv)) byLv.set(lv, []);
+      byLv.get(lv).push(m);
+    }
+    for (const lv of Array.from(byLv.keys()).sort((a, b) => a - b)) {
+      const arr = byLv.get(lv);
+      for (let i = 0; i < arr.length; i += maxPerRow) rows.push(arr.slice(i, i + maxPerRow));
+    }
+
+    const nodeW = compact ? 84 : 138, nodeH = compact ? 38 : 48;
+    const gapX = compact ? 14 : 26, gapY = compact ? 44 : 58;
+    const maxCols = Math.max(1, ...rows.map(r => r.length));
+    const W = Math.max(compact ? 276 : 560, maxCols * nodeW + (maxCols - 1) * gapX + 36);
+    const H = Math.max(130, rows.length * nodeH + Math.max(0, rows.length - 1) * gapY + 36);
+
+    const pos = new Map();
+    rows.forEach((row, rIdx) => {
+      const rowW = row.length * nodeW + (row.length - 1) * gapX;
+      const x0 = (W - rowW) / 2;
+      const y = 18 + rIdx * (nodeH + gapY);
+      row.forEach((m, cIdx) => pos.set(m.id, { x: x0 + cIdx * (nodeW + gapX), y, cx: x0 + cIdx * (nodeW + gapX) + nodeW / 2, cy: y + nodeH / 2 }));
+    });
+
+    const svgEl = ST.svg('svg', { class: 'sw-svg', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': '代理协作拓扑图' });
+    const defs = ST.svg('defs');
+    const mkArrow = (id, cls) => {
+      const mk = ST.svg('marker', { id, viewBox: '0 0 10 10', refX: 8, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' });
+      mk.appendChild(ST.svg('path', { d: 'M1 1.5L9 5L1 8.5Z', class: cls }));
+      return mk;
+    };
+    const uid = Math.random().toString(36).slice(2, 7);
+    defs.append(mkArrow(`as-${uid}`, 'arr-spawn'), mkArrow(`ap-${uid}`, 'arr-peer'));
+    svgEl.appendChild(defs);
+
+    const edgeG = ST.svg('g', { class: 'g-edges' });
+    const peerPair = new Map();
+    for (const e of edges) {
+      if (e.kind !== 'peer') continue;
+      const k = [e.from, e.to].sort().join('\0');
+      peerPair.set(k, (peerPair.get(k) || 0) + 1);
+    }
+    const peerSeen = new Map();
+    for (const e of edges) {
+      const a = pos.get(e.from), b = pos.get(e.to);
+      if (!a || !b || e.from === e.to) continue;
+      const isSpawn = e.kind === 'spawn';
+      let dStr, lx, ly;
+      if (isSpawn) {
+        const x1 = a.cx, y1 = a.y + nodeH, x2 = b.cx, y2 = b.y;
+        const my = (y1 + y2) / 2;
+        dStr = `M${x1},${y1} C${x1},${my} ${x2},${my} ${x2},${y2 - 2}`;
+      } else {
+        const pairKey = [e.from, e.to].sort().join('\0');
+        const idx = peerSeen.get(pairKey) || 0;
+        peerSeen.set(pairKey, idx + 1);
+        const dx = b.cx - a.cx, dy = b.cy - a.cy, dist = Math.hypot(dx, dy) || 1;
+        const nx = -dy / dist, ny = dx / dist;
+        const bend = (Math.abs(dy) < 10 ? 22 : 16) * (idx % 2 === 0 ? 1 : -1) * (1 + Math.floor(idx / 2) * 0.6);
+        const sx = a.cx + (dx / dist) * (nodeW * 0.36), sy = a.cy + (dy / dist) * (nodeH * 0.48);
+        const ex = b.cx - (dx / dist) * (nodeW * 0.36), ey = b.cy - (dy / dist) * (nodeH * 0.48);
+        const cx = (sx + ex) / 2 + nx * bend, cy = (sy + ey) / 2 + ny * bend;
+        dStr = `M${sx.toFixed(1)},${sy.toFixed(1)} Q${cx.toFixed(1)},${cy.toFixed(1)} ${ex.toFixed(1)},${ey.toFixed(1)}`;
+        lx = 0.25 * sx + 0.5 * cx + 0.25 * ex;
+        ly = 0.25 * sy + 0.5 * cy + 0.25 * ey;
+      }
+      const path = ST.svg('path', {
+        d: dStr,
+        class: isSpawn ? 'g-spawn' : 'g-peer',
+        'data-from': e.from,
+        'data-to': e.to,
+        'marker-end': `url(#${isSpawn ? 'as' : 'ap'}-${uid})`,
+      });
+      edgeG.appendChild(path);
+      if (!isSpawn && e.count > 0 && lx != null) {
+        const bg = ST.svg('g', { class: 'g-badge', 'data-from': e.from, 'data-to': e.to });
+        const txt = String(e.count);
+        const bw = Math.max(16, txt.length * 7 + 8);
+        bg.append(
+          ST.svg('rect', { x: lx - bw / 2, y: ly - 8, width: bw, height: 16, rx: 8 }),
+          ST.svg('text', { x: lx, y: ly + 3.5, 'text-anchor': 'middle' }, txt),
+        );
+        edgeG.appendChild(bg);
+      }
+    }
+    svgEl.appendChild(edgeG);
+
+    const nodeG = ST.svg('g', { class: 'g-nodes' });
+    for (const m of members) {
+      const p = pos.get(m.id);
+      if (!p) continue;
+      const hue = agentHue(m.name);
+      const g = ST.svg('g', {
+        class: 'g-node' + (m.is_root ? ' root' : '') + (opt.selected === m.id ? ' sel' : '') + (m.state === 'running' ? ' run' : ''),
+        'data-mid': m.id,
+        style: `--nh:${hue}`,
+      });
+      g.appendChild(ST.svg('rect', { x: p.x, y: p.y, width: nodeW, height: nodeH, rx: 10 }));
+      g.appendChild(ST.svg('circle', { cx: p.x + 12, cy: p.y + (compact ? 14 : 17), r: 3.5, class: 'ndot ' + (m.state || '') }));
+      const maxCh = compact ? 9 : 15;
+      const lbl = m.name.length > maxCh ? m.name.slice(0, maxCh - 1) + '…' : m.name;
+      g.appendChild(ST.svg('text', { x: p.x + 21, y: p.y + (compact ? 18 : 21), class: 'nname' }, lbl));
+      const sub = m.model || m.role || (m.is_root ? '主控' : '');
+      if (sub) {
+        const maxSub = compact ? 11 : 18;
+        const sl = sub.length > maxSub ? sub.slice(0, maxSub - 1) + '…' : sub;
+        g.appendChild(ST.svg('text', { x: p.x + 11, y: p.y + (compact ? 31 : 38), class: 'nsub' }, sl));
+      }
+      const title = ST.svg('title', null, [m.name, m.role, m.model, ST.agentState(m.state), m.cost ? ST.money(m.cost) : ''].filter(Boolean).join(' · '));
+      g.appendChild(title);
+      g.onclick = () => opt.onSelect?.(m);
+      g.ondblclick = () => { if (m.aid && ST.served) openAgent(m.aid, false); };
+      nodeG.appendChild(g);
+    }
+    svgEl.appendChild(nodeG);
+    return svgEl;
+  };
+
+  const formatBoardText = text => {
+    const frag = document.createDocumentFragment();
+    const s = String(text || '');
+    const re = /(@[a-zA-Z0-9_-]+)/g;
+    let last = 0, m;
+    while ((m = re.exec(s))) {
+      if (m.index > last) frag.appendChild(document.createTextNode(s.slice(last, m.index)));
+      frag.appendChild(el('span', 'mention', m[1]));
+      last = m.index + m[0].length;
+    }
+    if (last < s.length) frag.appendChild(document.createTextNode(s.slice(last)));
+    return frag;
+  };
+
+  const renderCollabView = (host, collab, opt = {}) => {
+    host.textContent = '';
+    const compact = !!opt.compact;
+    const members = collab?.members || [], edges = collab?.edges || [], msgs = collab?.messages || [], threads = collab?.threads || [];
+    if (!members.length && !msgs.length) {
+      host.appendChild(el('p', 'empty', '当前会话暂无多代理协作记录。'));
+      return;
+    }
+    const nameOf = new Map(members.map(m => [m.id, m.name]));
+    const aidOf = new Map(members.map(m => [m.id, m.aid]));
+    let selected = opt.selected || '';
+    let showAllNodes = false;
+    const nodeCap = compact ? 15 : 35;
+
+    // 超大 Swarm（如 200+ 历史成员）默认聚焦核心节点（主控 + 运行/待命 + 有对等通信/高频发帖的成员），可一键展开全部
+    const peerDeg = new Map(), msgCnt = new Map();
+    for (const e of edges) {
+      if (e.kind === 'peer') {
+        peerDeg.set(e.from, (peerDeg.get(e.from) || 0) + (e.count || 1));
+        peerDeg.set(e.to, (peerDeg.get(e.to) || 0) + (e.count || 1));
+      }
+    }
+    for (const msg of msgs) {
+      msgCnt.set(msg.from, (msgCnt.get(msg.from) || 0) + 1);
+      for (const t of (msg.to || [])) msgCnt.set(t, (msgCnt.get(t) || 0) + 1);
+    }
+    const scoreOf = m => (m.is_root ? 1e6 : 0) + (m.state === 'running' ? 1e5 : 0) + (m.state === 'waiting' ? 5e4 : 0)
+      + (peerDeg.get(m.id) || 0) * 100 + (msgCnt.get(m.id) || 0) * 10 + (m.state !== 'killed' ? 5 : 0);
+
+    const top = el('div', 'sw-head');
+    const titleBox = el('div', 'sw-ht');
+    titleBox.appendChild(el('b', null, collab.title || (collab.is_swarm ? 'Swarm 协作网络' : '多代理协作网络')));
+    if (collab.goal?.line || collab.goal?.title) {
+      titleBox.appendChild(el('small', null, collab.goal.line || collab.goal.title));
+    }
+    top.appendChild(titleBox);
+    if (compact) {
+      const expandBtn = el('button', 'ic-btn sm');
+      expandBtn.type = 'button';
+      expandBtn.dataset.act = 'swarm';
+      expandBtn.dataset.wide = '1';
+      expandBtn.append(ST.icon('open'), el('span', null, '全屏'));
+      top.appendChild(expandBtn);
+    }
+    host.appendChild(top);
+
+    const legend = el('div', 'sw-leg');
+    legend.append(
+      el('span', 'leg-spawn', '实线：派生子代理'),
+      el('span', 'leg-peer', '虚线：对等通信（数字为次数）'),
+    );
+    const graphCapBar = el('div', 'sw-cap');
+    const graphBox = el('div', 'sw-graph');
+    const boardHost = el('div', 'sw-feed');
+
+    const paintDynamic = () => {
+      let gCollab = collab;
+      graphCapBar.textContent = '';
+      graphCapBar.hidden = members.length <= nodeCap;
+      if (members.length > nodeCap) {
+        if (!showAllNodes) {
+          const picked = new Set(
+            [...members].sort((a, b) => scoreOf(b) - scoreOf(a)).slice(0, nodeCap).map(m => m.id),
+          );
+          if (selected) {
+            picked.add(selected);
+            const sm = members.find(x => x.id === selected);
+            if (sm?.parent) picked.add(sm.parent);
+          }
+          const visMembers = members.filter(m => picked.has(m.id));
+          const visEdges = edges.filter(e => picked.has(e.from) && picked.has(e.to));
+          gCollab = { ...collab, members: visMembers, edges: visEdges };
+          graphCapBar.appendChild(el('span', null, `共 ${members.length} 个成员，拓扑聚焦核心 ${visMembers.length} 个`));
+          const btn = el('button', 'ic-btn sm', '显示全部节点');
+          btn.type = 'button';
+          btn.onclick = () => { showAllNodes = true; paintDynamic(); };
+          graphCapBar.appendChild(btn);
+        } else {
+          graphCapBar.appendChild(el('span', null, `已展开全部 ${members.length} 个成员`));
+          const btn = el('button', 'ic-btn sm', `收起至核心 ${nodeCap} 个`);
+          btn.type = 'button';
+          btn.onclick = () => { showAllNodes = false; paintDynamic(); };
+          graphCapBar.appendChild(btn);
+        }
+      }
+      graphBox.textContent = '';
+      graphBox.appendChild(renderTopologySVG(gCollab, {
+        compact,
+        selected,
+        onSelect: m => {
+          selected = selected === m.id ? '' : m.id;
+          paintDynamic();
+        },
+      }));
+      // 高亮选中节点关联边
+      if (selected) {
+        for (const p of $$('.g-edges path, .g-edges .g-badge', graphBox)) {
+          const hit = p.dataset.from === selected || p.dataset.to === selected;
+          p.classList.toggle('dim', !hit);
+          p.classList.toggle('hot', hit);
+        }
+      }
+
+      boardHost.textContent = '';
+      if (selected) {
+        const m = members.find(x => x.id === selected);
+        if (m) {
+          const selBar = el('div', 'sw-sel');
+          selBar.appendChild(el('span', null, `已筛：${m.name}${m.model ? ' · ' + m.model : ''}`));
+          const acts = el('span', 'sw-sel-a');
+          if (m.aid && ST.served) {
+            const openBtn = el('button', 'ic-btn sm primary', '打开对话');
+            openBtn.type = 'button';
+            openBtn.onclick = () => openAgent(m.aid, false);
+            acts.appendChild(openBtn);
+          }
+          const clr = el('button', 'ic-btn sm', '清除筛选');
+          clr.type = 'button';
+          clr.onclick = () => { selected = ''; paintDynamic(); };
+          acts.appendChild(clr);
+          selBar.appendChild(acts);
+          boardHost.appendChild(selBar);
+        }
+      }
+
+      if (threads.length) {
+        const thBox = el('div', 'sw-threads');
+        thBox.appendChild(el('div', 'sw-sec-h', `协作线程（${threads.length}）`));
+        for (const th of threads) {
+          const card = el('div', 'sw-th');
+          card.appendChild(el('b', null, th.title || th.id));
+          if (th.goal) card.appendChild(el('p', null, th.goal));
+          if (th.tasks?.length) {
+            const tags = el('div', 'sw-tags');
+            for (const tk of th.tasks) {
+              const b = el('button', 'sw-tag' + (selected === tk ? ' on' : ''), nameOf.get(tk) || tk);
+              b.type = 'button';
+              b.onclick = () => { selected = selected === tk ? '' : tk; paintDynamic(); };
+              tags.appendChild(b);
+            }
+            card.appendChild(tags);
+          }
+          thBox.appendChild(card);
+        }
+        boardHost.appendChild(thBox);
+      }
+
+      const shown = selected
+        ? msgs.filter(msg => msg.from === selected || (msg.to || []).includes(selected))
+        : msgs;
+      const feedHead = el('div', 'sw-sec-h', `${collab.is_swarm ? 'Swarm 留言板' : '代理通信记录'}（${shown.length}${selected ? '/' + msgs.length : ''}）`);
+      boardHost.appendChild(feedHead);
+
+      if (!shown.length) {
+        boardHost.appendChild(el('p', 'sw-none', selected ? '该成员暂无直接通信记录。' : '暂无通信记录。'));
+        return;
+      }
+      const list = el('div', 'sw-board');
+      const limit = compact ? 40 : 200;
+      const slice = shown.length > limit ? shown.slice(-limit) : shown;
+      if (shown.length > limit) {
+        list.appendChild(el('div', 'sw-trim', `仅展示最近 ${limit} 条（共 ${shown.length} 条）`));
+      }
+      for (const msg of slice) {
+        const row = el('article', 'sw-msg' + (msg.kind === 'spawn' ? ' spawn' : ''));
+        const mh = el('header');
+        const fromName = nameOf.get(msg.from) || msg.from;
+        const fromAid = aidOf.get(msg.from);
+        const who = el(fromAid && ST.served ? 'a' : 'span', 'sw-who');
+        who.style.setProperty('--mh', agentHue(fromName));
+        if (fromAid && ST.served) {
+          who.href = '/agent/' + encodeURIComponent(fromAid);
+          who.dataset.agent = fromAid;
+        }
+        who.append(el('i'), el('b', null, fromName));
+        mh.appendChild(who);
+        if (msg.to?.length) {
+          mh.appendChild(el('span', 'sw-to', '→ ' + msg.to.map(x => nameOf.get(x) || x).join(', ')));
+        }
+        if (msg.seq) mh.appendChild(el('span', 'sw-seq', `#${msg.seq}`));
+        if (msg.time) mh.appendChild(el('time', null, String(msg.time).slice(5, 19)));
+        row.appendChild(mh);
+        const bodyDiv = el('div', 'sw-txt');
+        const txt = compact && (msg.text || '').length > 260 ? msg.text.slice(0, 260) + '…' : (msg.text || '');
+        bodyDiv.appendChild(formatBoardText(txt));
+        row.appendChild(bodyDiv);
+        list.appendChild(row);
+      }
+      boardHost.appendChild(list);
+    };
+
+    host.append(graphCapBar, graphBox, legend, boardHost);
+    paintDynamic();
+  };
+
+  let collabCache = { sig: '', data: null };
+  const loadCollab = async (page, sig, force) => {
+    const emb = $('#collab');
+    if (emb && (!ST.served || !page)) {
+      try { return JSON.parse(emb.textContent); } catch { return null; }
+    }
+    if (!force && collabCache.data && collabCache.sig === sig) return collabCache.data;
+    const data = await ST.fetchJSON('/api/collab?page=' + encodeURIComponent(page));
+    collabCache = { sig, data };
+    return data;
+  };
+  const openSwarm = async page => {
+    const b = ST.openLayer('drawer wide swarm-drawer', '协作拓扑图 & 留言板');
+    b.appendChild(el('div', 'shimmer'));
+    try {
+      const data = await loadCollab(page || ST.body.dataset.page, ST.body.dataset.sig || '', false);
+      if (!b.isConnected) return;
+      renderCollabView(b, data, { compact: false });
+    } catch {
+      if (b.isConnected) b.textContent = '读取协作数据失败：本地服务没有响应。';
+    }
+  };
+
   ST.hydrate = hydrate;
+  ST.fillInfo = fillInfo;
   ST.openInfo = openInfo;
   ST.openAgent = openAgent;
+  ST.renderWorkspace = renderWorkspace;
+  ST.renderCollabView = renderCollabView;
+  ST.loadCollab = loadCollab;
+  ST.openSwarm = openSwarm;
+  ST.clearCollabCache = () => { collabCache = { sig: '', data: null }; };
 })();

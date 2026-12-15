@@ -6,10 +6,63 @@ import os
 import re
 import sqlite3
 from datetime import datetime
+from urllib.parse import urlsplit
 from urllib.request import pathname2url
 
 HINT_KEYS = ('description', 'file_path', 'command', 'cmd', 'pattern', 'query', 'url', 'skill', 'prompt', 'path')
 UUID_RE = re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b', re.I)
+
+
+def norm_plan_status(raw):
+    """统一三家计划/任务工具的状态枚举：done / in_progress / failed / pending。"""
+    s = str(raw or '').strip().lower()
+    if s in ('done', 'completed', 'complete', 'finished', 'skipped', 'succeeded', 'resolved'):
+        return 'done'
+    if s in ('in_progress', 'in-progress', 'active', 'running', 'doing', 'working', 'started'):
+        return 'in_progress'
+    if s in ('failed', 'error', 'cancelled', 'canceled', 'blocked', 'aborted'):
+        return 'failed'
+    return 'pending'
+
+
+def url_domain(url):
+    """提取 URL 的简短域名（去掉 www. 前缀），无效返回空串。"""
+    if not isinstance(url, str) or not url.strip():
+        return ''
+    try:
+        host = (urlsplit(url.strip()).netloc or '').strip().lower()
+    except ValueError:
+        return ''
+    if ':' in host and not host.startswith('['):
+        host = host.split(':', 1)[0]
+    return host[4:] if host.startswith('www.') else host
+
+
+def tool_search_text(inp, limit=2000):
+    """深度优先提取工具入参的前 limit 字符可检索文本：在拷贝超长字符串前就地切片并早停，免除大文件 JSON 序列化开销。"""
+    if inp is None:
+        return ''
+    if isinstance(inp, str):
+        return inp[:limit]
+    parts, total = [], 0
+    stack = [inp]
+    while stack and total < limit:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            items = list(cur.items())
+            for k, v in reversed(items):
+                stack.append(v)
+                stack.append(str(k))
+        elif isinstance(cur, (list, tuple)):
+            for v in reversed(cur):
+                stack.append(v)
+        elif cur is not None:
+            s = cur if isinstance(cur, str) else str(cur)
+            if s:
+                chunk = s[:limit - total]
+                parts.append(chunk)
+                total += len(chunk) + 1
+    return ' '.join(parts)[:limit]
 
 
 def compact_line(s, lim=120):

@@ -1421,6 +1421,128 @@ class Milestone2And3Test(Case):
         self.assertIn('Codex', msg)
         self.assertIn('Gemini', msg)
 
+    def test_bulk_cold_sync_byte_preskip_fts_triggers_and_claude_workspace_primitives(self):
+        from sessiontool import index as index_mod
+
+        hook = lambda uuid, parent, n: {'type': 'system', 'subtype': 'stop_hook_summary', 'uuid': uuid, 'parentUuid': parent,
+                                        'timestamp': ts(n), 'sessionId': 'bulk0001'}
+        big_blob = {'type': 'api-request-blob', 'payload': 'X' * 4096}
+        big_snap = {'type': 'file-history-snapshot', 'files': {'a.py': 'Y' * 4096}}
+        # 1) Claude 会话：混入超 512B 无 uuid 快照行（测试 skip_line_bytes）+ 带 uuid 的 hook 分叉连接行（不得误跳！）
+        #    + TaskCreate / TaskUpdate 计划清单 + WebSearch / WebFetch 来源 + Agent(spawn) vs SendMessage(peer)
+        t_uses = [
+            {'type': 'tool_use', 'id': 'tc1', 'name': 'TaskCreate', 'input': {'subject': '完成架构审计'}},
+            {'type': 'tool_use', 'id': 'tc2', 'name': 'TaskCreate', 'input': {'subject': '实现批量冷建'}},
+            {'type': 'tool_use', 'id': 'tc3', 'name': 'TaskCreate', 'input': {'subject': '废弃临时项'}},
+            {'type': 'tool_use', 'id': 'tu1', 'name': 'TaskUpdate', 'input': {'taskId': '1', 'status': 'completed'}},
+            {'type': 'tool_use', 'id': 'tu2', 'name': 'TaskUpdate', 'input': {'taskId': '2', 'status': 'in_progress'}},
+            {'type': 'tool_use', 'id': 'tu3', 'name': 'TaskUpdate', 'input': {'taskId': '3', 'status': 'deleted'}},
+            {'type': 'tool_use', 'id': 'ws1', 'name': 'WebSearch', 'input': {'query': 'sqlite fts5 trigram rebuild', 'allowed_domains': ['sqlite.org']}},
+            {'type': 'tool_use', 'id': 'wf1', 'name': 'WebFetch', 'input': {'url': 'https://www.sqlite.org/fts5.html', 'prompt': 'FTS5 external content'}},
+            {'type': 'tool_use', 'id': 'ed1', 'name': 'Edit', 'input': {'file_path': 'C:/work/proj/src/engine.py', 'old_string': '1', 'new_string': '2' + ('Z' * 5000)}},
+            {'type': 'tool_use', 'id': 'ag1', 'name': 'Agent', 'input': {'description': '后端专家', 'prompt': '实现冷构建'}},
+            {'type': 'tool_use', 'id': 'ag2', 'name': 'Agent', 'input': {'description': '审稿专家', 'prompt': '交叉审查'}},
+        ]
+        self.write('bulk0001', [
+            big_blob,
+            user('u1', None, '启动全量改造 BulkColdKeyword', 1, 'bulk0001'),
+            asst('a1', 'u1', '收到', 2, 'bulk0001'),
+            hook('hk1', 'a1', 3),
+            big_snap,
+            user('u_old', 'hk1', '挂在 hook 上的旧分支提问', 4, 'bulk0001'),
+            asst('a_old', 'u_old', '旧分支回答', 5, 'bulk0001'),
+            user('u2', 'a1', '直接挂在 a1 上的新分支提问', 6, 'bulk0001'),
+            asst('a2', 'u2', t_uses, 7, 'bulk0001'),
+            user('r_tc1', 'a2', [{'type': 'tool_result', 'tool_use_id': 'tc1', 'content': 'Task #1 created'}], 8, 'bulk0001'),
+            user('r_tc2', 'r_tc1', [{'type': 'tool_result', 'tool_use_id': 'tc2', 'content': 'Task #2 created'}], 8, 'bulk0001'),
+            user('r_tc3', 'r_tc2', [{'type': 'tool_result', 'tool_use_id': 'tc3', 'content': 'Task #3 created'}], 8, 'bulk0001'),
+            user('r_ag1', 'r_tc3', [{'type': 'tool_result', 'tool_use_id': 'ag1', 'content': 'done 1'}], 9, 'bulk0001',
+                 toolUseResult={'agentId': 'subA'}),
+            user('r_ag2', 'r_ag1', [{'type': 'tool_result', 'tool_use_id': 'ag2', 'content': 'done 2'}], 9, 'bulk0001',
+                 toolUseResult={'agentId': 'subB'}),
+            asst('a3', 'r_ag2', '全部就绪', 10, 'bulk0001'),
+        ])
+        sub_dir = os.path.join(self.proj, 'bulk0001', 'subagents')
+        os.makedirs(sub_dir, exist_ok=True)
+        # subA 给对等伙伴 subB 发 SendMessage（peer 边，不得误标为 subA 的下级子代理！）
+        with open(os.path.join(sub_dir, 'agent-subA.jsonl'), 'w', encoding='utf-8', newline='\n') as f:
+            for r in (
+                {'type': 'agent-name', 'agentName': '后端专家'},
+                user('sa1', None, '实现冷构建', 7, 'bulk0001', isSidechain=True),
+                asst('sa2', 'sa1', [{'type': 'tool_use', 'id': 'sm1', 'name': 'SendMessage',
+                                     'input': {'to': '审稿专家', 'summary': '请审阅冷建补丁'}}], 8, 'bulk0001', isSidechain=True),
+                asst('sa3', 'sa2', '后端完工', 9, 'bulk0001', isSidechain=True),
+            ):
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+        with open(os.path.join(sub_dir, 'agent-subB.jsonl'), 'w', encoding='utf-8', newline='\n') as f:
+            for r in (
+                {'type': 'agent-name', 'agentName': '审稿专家'},
+                user('sb1', None, '交叉审查', 7, 'bulk0001', isSidechain=True),
+                asst('sb2', 'sb1', '审查通过', 9, 'bulk0001', isSidechain=True),
+            ):
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+        self.write('bulk0002', [
+            user('x1', None, '第二个文件 TodoWrite 测试', 1, 'bulk0002'),
+            asst('x2', 'x1', [{'type': 'tool_use', 'id': 'td1', 'name': 'TodoWrite', 'input': {'todos': [
+                {'content': '步骤甲', 'status': 'completed'},
+                {'content': '步骤乙', 'status': 'pending'},
+            ]}}], 2, 'bulk0002'),
+        ])
+
+        old_min_f, old_min_b = index_mod.BULK_MIN_FILES, index_mod.BULK_MIN_BYTES
+        index_mod.BULK_MIN_FILES, index_mod.BULK_MIN_BYTES = 2, 0
+        try:
+            cat = self.open()
+        finally:
+            index_mod.BULK_MIN_FILES, index_mod.BULK_MIN_BYTES = old_min_f, old_min_b
+
+        # 验证 PRAGMA synchronous 已安全恢复为 NORMAL (1)
+        sync_mode = self.app.index.con().execute('PRAGMA synchronous').fetchone()[0]
+        self.assertEqual(sync_mode, 1)
+
+        by = {s.id: s for s in cat.sessions}
+        s1, c1 = by['file_bulk0001'], cat.content(by['file_bulk0001'])
+        # 带 uuid 的 hook 分叉连接未被字节预跳破坏
+        self.assertEqual(c1['n_branch'], 1)
+        self.assertEqual(self.texts(c1['items'], 'user'), ['启动全量改造 BulkColdKeyword', '直接挂在 a1 上的新分支提问'])
+
+        # 批量冷建后 FTS5 检索与 tool_search_text 工具检索均可命中
+        self.assertEqual(len(cat.search('BulkColdKeyword')), 1)
+        self.assertEqual(len(cat.search('engine.py', tools=True)), 1)
+
+        # 批量冷建之后执行增量追加：FTS5 触发器 search_text_ai 必须自动生效
+        self.write('bulk0002', [asst('x3', 'x2', '增量触发器命中 IncrementalTriggerHit', 3, 'bulk0002')], mode='a')
+        self.assertTrue(cat.refresh(force=True))
+        self.assertEqual(len(cat.search('IncrementalTriggerHit')), 1)
+
+        # 验证 info 新增契约：plan（TaskCreate+TaskUpdate 含 deleted 剔除）、web_sources、changed、collab_summary
+        by = {s.id: s for s in cat.sessions}
+        info1 = cat.info(by['file_bulk0001'])
+        self.assertEqual(info1['plan'], {
+            'title': '任务进度', 'done': 1, 'total': 2,
+            'items': [{'title': '完成架构审计', 'status': 'done'}, {'title': '实现批量冷建', 'status': 'in_progress'}],
+        })
+        self.assertEqual([(w['kind'], w['domain']) for w in info1['web_sources']],
+                         [('search', 'sqlite.org'), ('fetch', 'sqlite.org')])
+        self.assertTrue(all(w['anchor'].startswith('t-') for w in info1['web_sources']))
+        self.assertEqual([(ch['name'], ch['folder'], ch['count']) for ch in info1['changed']],
+                         [('engine.py', 'src', 1)])
+        self.assertTrue(info1['changed'][0]['anchor'].startswith('t-'))
+        self.assertEqual(info1['collab_summary']['members'], 3)
+
+        info2 = cat.info(by['file_bulk0002'])
+        self.assertEqual(info2['plan']['done'], 1)
+        self.assertEqual(info2['plan']['total'], 2)
+
+        # 验证 subA 的 /api/agent 严格区分 subagents（空）与 peers（含 subB 审稿专家，发 1 收 0）
+        get = self.serve()
+        ag_a = json.loads(get('/api/agent?id=subA')[1])
+        self.assertEqual(ag_a['subagents'], [])
+        self.assertEqual([(p['id'], p['name'], p['sent'], p['recv'], p['total']) for p in ag_a['peers']],
+                         [('subB', '审稿专家', 1, 0, 1)])
+        collab1 = json.loads(get('/api/collab?page=' + by['file_bulk0001'].page)[1])
+        self.assertIn({'from': 'subA', 'to': 'subB', 'kind': 'peer', 'count': 1}, collab1['edges'])
+
 
 class MarkdownTest(unittest.TestCase):
     def test_html_in_messages_is_escaped(self):

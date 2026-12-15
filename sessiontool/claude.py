@@ -9,9 +9,22 @@ import json
 import os
 import re
 
-from .util import compact_line, flatten_result, is_base64_image, tool_hint
+from .util import compact_line, flatten_result, is_base64_image, norm_plan_status, tool_hint, tool_search_text, url_domain
 
 TS_KEY = 'timestamp'
+_SKIP_BLOB_TYPES = (
+    b'"api-request-blob"', b'"api-request-shape"', b'"api-request"',
+    b'"file-history-snapshot"', b'"prompt_snapshot"', b'"hook_success"',
+    b'"skill_listing"', b'"last-prompt"', b'"queue-operation"',
+)
+
+
+def skip_line_bytes(line):
+    """安全字节预跳过：仅跳过完全不含 uuid 且无元信息副作用的巨型请求快照行，100% 保持 parentUuid 回退分叉链完整。"""
+    if len(line) <= 512 or b'"uuid"' in line:
+        return False
+    head, tail = line[:180], line[-180:]
+    return any(tok in head or tok in tail for tok in _SKIP_BLOB_TYPES)
 LOCAL_IMAGE = re.compile(r'\[Image: source: ([^\]\r\n]+\.(?:png|jpe?g|gif|webp))\]', re.I)
 EMAIL = re.compile(r'([\w.+-]+@[\w-]+(?:\.[\w-]+)+)')
 EDIT_TOOLS = ('Edit', 'Write', 'MultiEdit', 'NotebookEdit')
@@ -215,13 +228,79 @@ def parse_record(d, sidechain=False):
                 inp = b.get('input')
                 name = b.get('name') or '?'
                 hint = describe_tool(name, inp)
-                extra = None
-                if name == 'SendUserFile' and isinstance(inp, dict):
-                    # 发给你的文件：记下路径，页面上直接列出来，图片还能显示
-                    files = [f for f in inp.get('files') or [] if isinstance(f, str)]
-                    extra = {'files': files, 'caption': str(inp.get('caption') or '')[:500]}
-                blocks.append(['use', b.get('id'), name, hint, i, extra])
-                tools.append('%s %s %s' % (name, hint, json.dumps(inp, ensure_ascii=False)[:3000]))
+                extra_blk = {}
+                if isinstance(inp, dict):
+                    if name == 'SendUserFile':
+                        # 发给你的文件：记下路径，页面上直接列出来，图片还能显示
+                        files = [f for f in inp.get('files') or [] if isinstance(f, str)]
+                        extra_blk['files'] = files
+                        extra_blk['caption'] = str(inp.get('caption') or '')[:500]
+                    elif name in ('Agent', 'Task'):
+                        extra_blk['rel'] = 'spawn'
+                        pmsg = compact_line(inp.get('description') or inp.get('prompt') or '', 240)
+                        if pmsg:
+                            extra_blk['peer_msg'] = pmsg
+                    elif name in ('SendMessage', 'SubagentHandback'):
+                        extra_blk['rel'] = 'peer'
+                        to = str(inp.get('to') or inp.get('recipient') or '').strip()
+                        if to:
+                            extra_blk['peer_to'] = to
+                            extra_blk['agent_ref'] = to if re.fullmatch(r'[0-9a-f-]{6,36}', to, re.I) else ('name:' + to)
+                        pmsg = compact_line(inp.get('summary') or inp.get('message') or inp.get('content') or '', 240)
+                        if pmsg:
+                            extra_blk['peer_msg'] = pmsg
+                    elif name in ('TaskOutput', 'TaskStop'):
+                        extra_blk['rel'] = 'ctrl'
+                    if name == 'TodoWrite' and isinstance(inp.get('todos'), list):
+                        p_items = [[compact_line(x.get('content') or x.get('title') or x.get('activeForm') or '', 160),
+                                    norm_plan_status(x.get('status'))]
+                                   for x in inp['todos']
+                                   if isinstance(x, dict) and (x.get('content') or x.get('title') or x.get('activeForm'))]
+                        if p_items:
+                            extra_blk['plan'] = {'op': 'set', 'items': p_items}
+                    elif name in ('mcp__ccd_turn__update_plan', 'update_plan'):
+                        raw_items = inp.get('items')
+                        if isinstance(raw_items, list) and raw_items:
+                            p_items = []
+                            for x in raw_items:
+                                if isinstance(x, str) and x.strip():
+                                    p_items.append([compact_line(x, 160), 'pending'])
+                                elif isinstance(x, dict):
+                                    lbl = compact_line(x.get('title') or x.get('step') or x.get('label') or '', 160)
+                                    if lbl:
+                                        p_items.append([lbl, norm_plan_status(x.get('status'))])
+                            if p_items:
+                                extra_blk['plan'] = {'op': 'set', 'title': compact_line(inp.get('scope') or '', 80), 'items': p_items}
+                        elif inp.get('done') or inp.get('start') or inp.get('advance'):
+                            extra_blk['plan'] = {
+                                'op': 'step',
+                                'done': inp.get('done'),
+                                'start': compact_line(inp.get('start') or inp.get('advance') or '', 160),
+                            }
+                    elif name == 'TaskCreate':
+                        subj = compact_line(inp.get('subject') or inp.get('title') or inp.get('activeForm') or inp.get('description') or '', 160)
+                        if subj:
+                            extra_blk['plan'] = {'op': 'add', 'title': subj}
+                    elif name == 'TaskUpdate':
+                        tid = str(inp.get('taskId') if inp.get('taskId') is not None else (inp.get('id') or '')).strip()
+                        raw_st = str(inp.get('status') or '').strip().lower()
+                        subj = compact_line(inp.get('subject') or inp.get('title') or '', 160)
+                        if tid or subj:
+                            st_val = 'deleted' if raw_st in ('deleted', 'removed') else (norm_plan_status(raw_st) if raw_st else '')
+                            extra_blk['plan'] = {'op': 'upd', 'id': tid, 'status': st_val, 'title': subj}
+                    elif name == 'WebSearch':
+                        q = compact_line(inp.get('query') or '', 160)
+                        doms = ', '.join(str(x).strip() for x in (inp.get('allowed_domains') or ())[:2] if x)
+                        if q:
+                            extra_blk['web'] = {'kind': 'search', 'title': q, 'url': '', 'domain': doms}
+                    elif name == 'WebFetch':
+                        u = str(inp.get('url') or '').strip()[:500]
+                        if u:
+                            dom = url_domain(u)
+                            extra_blk['web'] = {'kind': 'fetch', 'title': compact_line(inp.get('prompt') or '', 100) or dom or u[:80],
+                                                'url': u, 'domain': dom}
+                blocks.append(['use', b.get('id'), name, hint, i, extra_blk or None])
+                tools.append('%s %s %s' % (name, hint, tool_search_text(inp)))
             elif bt == 'tool_result':
                 text, images = flatten_result(b.get('content'))
                 local = LOCAL_IMAGE.findall(text)[:20]
@@ -229,7 +308,7 @@ def parse_record(d, sidechain=False):
                 agent = result.get('agentId') if isinstance(result, dict) else None
                 blocks.append(['res', b.get('tool_use_id'), i, text[:300], len(text), images,
                                bool(b.get('is_error')), local, agent if isinstance(agent, str) else None])
-                tools.append(text[:6000])
+                tools.append(text[:2400])
         if not blocks:
             return link
         data = {'b': blocks}

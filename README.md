@@ -70,7 +70,7 @@ pip install -e .
 
 - **左栏**：左右分栏各自独立滚动。顶栏右侧通过横向滑块切换页面（会话 / 统计），下方切换来源（Claude / Codex / Gemini 并列，右侧带独立的“全部”按钮，存在多种来源时出现）；会话页左栏上方为账号下拉菜单，中部为项目列表，选项置底；统计页左栏展示当前范围的用量摘要与趣味换算（如《万叶集》倍数等）。
 - **会话列表**：右侧按最近活动分组，复刻的会话缩进在原会话下面。每行显示最近一条有内容的提问、账号、费用；鼠标移上去右下角有“复制 ID”和“详情”。
-- **会话页**：采用标准 Agent 工作区布局——左栏常驻子代理导航区（运行中脉冲指示、筛选与一键打开右侧阅读抽屉）与提问目录（支持正序 / 倒序切换；半屏窄窗下通过顶栏按钮滑出左栏抽屉）；右侧为全宽吸顶顶栏（视图切换、子代理快捷胶囊、页内搜索、实时状态与操作区）与居中阅读画布，顶部展示紧凑子代理胶囊带。你是蓝色头像和气泡，Claude 是赭色头像、Codex 是绿色、Gemini 是靛紫色；一条竖线把提问、过程和答复串成一轮；思考过程支持折叠单行预览与批量折起/展开；详情抽屉将子代理置顶呈现，抽屉与弹窗采用双层并存栈。
+- **会话页**：采用标准三栏 Agent Workspace 布局——左栏（`276px`）专注全高提问目录（支持正序 / 倒序切换）；中栏为全宽 52px 吸顶顶栏（视图切换、子代理/Swarm 快捷胶囊、页内搜索、实时状态与右侧面板开关）与居中阅读画布；右栏（`320px`，按 `]` 随时展开/收起）整合**工作区**（子代理/Swarm 协作、任务进度条、文件更改、网页来源）、**交互式协作拓扑图 & 留言板**（严格区分实线派生父子树与虚线对等通信，1:1 适配 Antigravity Swarm / Codex 多代理 / Claude Teams）与**会话详情**。思考过程支持折叠单行预览与批量折起/展开；抽屉与弹窗采用双层并存栈。
 - **统计页**：最上面一行是筛选，下面的数字、图和表都按它来；图上悬停看每一天、每一格的数字。
 - **记住状态**：从会话回到列表时，筛选、搜索词和滚动位置都还在；再次打开一个会话时直接回到上次阅读到的精确位置。
 - **图片**：点击放大后可以用 ← → 在整页的图片之间切换。
@@ -91,7 +91,8 @@ pip install -e .
 | `C` | 列表页：复制选中会话的 ID |
 | `1` `2` `3` | 会话页：完整 / 对话 / 结果视图 |
 | `E` | 会话页：折起或展开当前这一轮的过程 |
-| `G` | 会话页：查看或直开子代理 |
+| `G` | 会话页：打开子代理或协作拓扑图 |
+| `]` | 会话页：展开或收起右侧工作区面板 |
 | `Esc` | 关闭浮层、清空搜索 |
 
 ## 命令行
@@ -123,7 +124,7 @@ python -m sessiontool reindex              # 在线重建索引（无需停止�
     Codex 登录的账号（`~/.codex/auth.json` 里只解开身份令牌中写着邮箱的那段，不读、不用任何令牌）；
     Gemini（Antigravity）登录的账号（`Antigravity/app_storage.json` 中的 `agy.onboarding.lastLoginUsername` 或 `~/.gemini/antigravity-cli/cli.log`）
   - Codex：`~/.codex/sessions/**/rollout-*.jsonl`、`~/.codex/archived_sessions`，标题、归档与子代理关系取自 `~/.codex/state_*.sqlite`（只读打开）
-  - Gemini（Antigravity）：`~/.gemini/antigravity/brain/*/.system_generated/logs/transcript_full.jsonl` 及 `~/.gemini/antigravity-cli` 下同结构记录；标题、工作区、归档与子代理归属取自 `conversation_summaries.db`，项目名取自 `~/.gemini/config/projects/*.json`，各步骤的精确模型、用量与思考 token 取自 `conversations/*.db`（均只读打开）
+  - Gemini（Antigravity）：`~/.gemini/antigravity/brain/*/.system_generated/logs/transcript_full.jsonl`、同目录 `.system_generated/swarm/{swarm,members,plan}.json` 与 `board.jsonl`（Swarm 协作元数据与消息板）及 `~/.gemini/antigravity-cli` 下同结构记录；标题、工作区、归档与子代理归属取自 `conversation_summaries.db`，项目名取自 `~/.gemini/config/projects/*.json`，各步骤的精确模型、用量与思考 token 取自 `conversations/*.db`（均只读打开）
 - **写入的位置**：只有索引 `~/.sessiontool/index.db`（可用环境变量 `SESSIONTOOL_HOME` 改位置）。
   索引只存文字、位置和用量，图片和工具的完整输出留在原记录里按需读取，所以索引远小于记录本身。删掉它不影响任何记录，下次启动会重建。
 - 导出的文件包含对话内容，注意存放位置。

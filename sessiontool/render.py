@@ -225,6 +225,9 @@ ICONS = {
     'list': '<path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01" stroke-width="2"/>',
     'agents': '<circle cx="9" cy="7.5" r="3"/><path d="M3.5 19c0-2.9 2.5-5 5.5-5s5.5 2.1 5.5 5"/>'
               '<circle cx="17" cy="9" r="2.4"/><path d="M16 14.3c2.5.3 4.5 2 4.5 4.7"/>',
+    'swarm': '<circle cx="12" cy="5.5" r="2.5"/><circle cx="6" cy="17.5" r="2.5"/><circle cx="18" cy="17.5" r="2.5"/>'
+             '<path d="M10.8 7.7l-3.6 7.6M13.2 7.7l3.6 7.6M8.5 17.5h7"/>',
+    'panel': '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M15 4.5v15"/>',
     'table': '<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 10h17M3.5 15h17M10 10v9.5"/>',
     'sort': '<path d="M7 4v16M7 20l-3.5-3.5M7 20l3.5-3.5M17 20V4M17 4l-3.5 3.5M17 4l3.5 3.5"/>',
     'chev': '<path d="M6 9l6 6 6-6"/>',
@@ -746,41 +749,39 @@ def _sub_meta(a, include_state=True):
 
 
 def subagents_pill(info, mode):
-    """会话工作区顶栏的醒目子代理状态胶囊（按 G 或点击可直达子代理抽屉/导航）。"""
+    """会话工作区顶栏的子代理 / Swarm 状态胶囊（按 G 或点击可直达右侧工作区 / 协作图）。"""
     subs = (info or {}).get('subagents') or []
-    if not subs or mode.standalone:
+    cs = (info or {}).get('collab_summary')
+    if (not subs and not cs) or mode.standalone:
         return ''
+    is_swarm = bool(cs and cs.get('is_swarm'))
     running = sum(1 for a in subs if a.get('state') == 'running')
     cls = 'sub-pill run' if running else 'sub-pill'
+    ic = icon('swarm') if is_swarm else icon('agents')
+    lbl = ('Swarm · %d' % len(subs)) if is_swarm else ('%d 个子代理' % len(subs))
     run_html = '<span class="sp-run">%d 运行中</span>' % running if running else ''
-    return ('<button type="button" class="%s" data-act="subagents" title="查看子代理（G）">'
-            '%s<span>%d 个子代理</span>%s</button>' % (cls, icon('agents'), len(subs), run_html))
+    return ('<button type="button" class="%s" data-act="subagents" title="查看子代理与协作（G）">'
+            '%s<span>%s</span>%s</button>' % (cls, ic, lbl, run_html))
 
 
-def nav_subagents(info, mode):
-    """会话左栏顶部常驻的子代理导航器：随滚随点，一键滑出右侧子代理阅读抽屉。"""
-    subs = (info or {}).get('subagents') or []
-    if not subs or mode.standalone:
+def inspector_aside(info):
+    """会话页右侧可折叠三标签工作区检查器（工作区 / 协作图 / 详情）。"""
+    if not info:
         return ''
-    running = sum(1 for a in subs if a.get('state') == 'running')
-    run_tag = '<span class="ns-run">%d 运行中</span>' % running if running else ''
-    rows = []
-    for a in subs:
-        aid = a['id']
-        url = mode.agent(aid) or ('/agent/' + quote(aid, safe=''))
-        st = a.get('state') or ''
-        dot_cls = ('sdot ' + st) if st in ('running', 'finished', 'killed') else 'sdot'
-        a_cls = ' class="run"' if st == 'running' else ''
-        meta = _sub_meta(a, include_state=True)
-        meta_html = '<small>%s</small>' % esc(' · '.join(meta)) if meta else ''
-        qkey = esc((a['name'] + ' ' + ' '.join(meta) + ' ' + aid[:8]).lower())
-        rows.append('<li data-q="%s"><a href="%s" data-agent="%s"%s title="%s">'
-                    '<i class="%s"></i><span class="ns-info"><b>%s</b>%s</span></a></li>'
-                    % (qkey, url, esc(aid), a_cls, esc(a['name']), dot_cls, esc(a['name']), meta_html))
-    filt = '<input type="search" class="sub-filter" placeholder="筛选 %d 个子代理…">' % len(subs) if len(subs) > 8 else ''
-    return ('<details class="nav-subs" open><summary>%s<b>子代理</b><span class="ns-c">%d</span>%s</summary>'
-            '%s<ul class="ns-list">%s</ul></details>'
-            % (icon('agents'), len(subs), run_tag, filt, ''.join(rows)))
+    has_collab = '' if info.get('collab_summary') else ' hidden'
+    return (
+        '<aside class="insp" id="insp" aria-label="会话工作区">'
+        '<div class="insp-head">'
+        '<div class="insp-tabs" role="tablist">'
+        '<button type="button" role="tab" data-it="ws" class="on">工作区</button>'
+        '<button type="button" role="tab" data-it="collab"%s>协作图</button>'
+        '<button type="button" role="tab" data-it="info">详情</button>'
+        '</div>'
+        '<button type="button" class="ib sm" data-act="panel" title="收起右侧面板（]）" aria-label="收起右侧面板">%s</button>'
+        '</div>'
+        '<div class="insp-body" id="insp-body"></div>'
+        '</aside>' % (has_collab, icon('x'))
+    )
 
 
 def subagents_strip(info, mode):
@@ -830,6 +831,7 @@ def agent_fragment(s, c, mode, info):
         'counts': info['counts'], 'usage': u,
         'cost_text': cost_text(u) if u.get('n') else '', 'usage_tip': usage_tip(u) if u.get('n') else '',
         'subagents': info.get('subagents') or [],
+        'peers': info.get('peers') or [],
         'changed_html': changed_files(c, s.cwd),
         'html': '\n'.join(blocks),
         'url': '/agent/' + quote(info['cli'], safe=''),
@@ -869,7 +871,7 @@ def usage_tip(u):
         u['n'], num(u['tokens']), rate, extra)
 
 
-def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=None):
+def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=None, collab=None):
     """会话页的各部分，整页由 session_html 拼起来。服务把变了的块单独发给已经打开的页面，所以分开存放。
 
     parent: (页面编号, 标题)，仅复刻的会话有。state: 内容指纹，页面据此实时更新。
@@ -917,6 +919,7 @@ def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=
     tools = ''
     if info:
         tools += ibutton('info', '会话详情（I）', ' data-act="info"')
+        tools += ibutton('panel', '右侧工作区面板（]）', ' data-act="panel" aria-expanded="false"')
     if live:
         tools = LIVE + ibutton('refresh', '立刻重读磁盘（R）', ' data-act="refresh"') + tools
         if info.get('link'):
@@ -930,7 +933,6 @@ def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=
     more += '<button type="button" data-act="keys">键盘快捷键<small>按 ? 也可以打开</small></button>'
     search = ('<label class="find-in">%s<input id="fq" type="search" placeholder="搜索本会话…" '
               'title="空格分隔多个词；按 / 聚焦，Enter 下一处，Shift+Enter 上一处"></label>' % icon('search'))
-    nav_subs_html = nav_subagents(info, mode)
     sub_pill_html = subagents_pill(info, mode)
     bar_nav = ''
     if back:
@@ -938,10 +940,9 @@ def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=
             back[0], esc(back[1]), esc(back[1]), icon('back'))
     elif not mode.standalone:
         bar_nav += '<a class="ib bar-nav" href="/" title="全部会话" aria-label="全部会话">%s</a>' % icon('back')
-    if r.toc or nav_subs_html:
-        nav_lbl = '目录与子代理' if nav_subs_html else '提问目录'
-        bar_nav += ('<button type="button" class="ib bar-nav" data-act="toc" title="%s" aria-label="%s" '
-                    'aria-expanded="false">%s</button>' % (nav_lbl, nav_lbl, icon('list')))
+    if r.toc:
+        bar_nav += ('<button type="button" class="ib bar-nav" data-act="toc" title="提问目录" aria-label="提问目录" '
+                    'aria-expanded="false">%s</button>' % icon('list'))
     bar = ('<div class="bar">' + bar_nav + VIEW + sub_pill_html + '<span class="sp"></span>' + search + tools
            + '<details class="menu"><summary class="ib" title="更多" aria-label="更多">' + icon('more') + '</summary><div>' + more
            + '</div></details>' + THEME_BUTTON + '</div>')
@@ -953,7 +954,6 @@ def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=
                % (esc(s.cwd), hue(s.proj), esc(s.proj), src_badge(src)))
     toc = ''.join(r.toc)
     nav = ('<div class="nav-top">' + home + nav_ctx + '</div>'
-           '<div id="nav-subs">' + nav_subs_html + '</div>'
            '<div class="navhead"><span>提问目录</span>'
            '<button type="button" class="toc-sort" data-act="tocsort" title="切换提问目录顺序">'
            '%s<span>正序</span></button></div><div class="toc">' % icon('sort') + toc + '</div>')
@@ -969,9 +969,9 @@ def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=
     # 拼接而不是 % 格式化：内嵌的样式和脚本里有 % 号
     top = ''.join([head(c['title'], mode.standalone), '<body class="session"', attrs, '>', SPRITE,
                    '<div class="progress"></div><div class="layout"><nav>', nav, '</nav><main>', bar, '<div class="page">'])
-    return {'title': c['title'], 'sig': state, 'top': top, 'head': head_html, 'toc': toc, 'nav_subs': nav_subs_html,
+    return {'title': c['title'], 'sig': state, 'top': top, 'head': head_html, 'toc': toc,
             'blocks': blocks, 'keys': r.keys, 'anchors': r.anchors, 'chunked': chunked, 'info': info or None,
-            'standalone': mode.standalone, 'turn_cache': getattr(r, 'turn_cache', None)}
+            'collab': collab or None, 'standalone': mode.standalone, 'turn_cache': getattr(r, 'turn_cache', None)}
 
 
 def session_html(v):
@@ -988,12 +988,15 @@ def session_html(v):
         flow_html = '\n'.join(parts)
     else:
         flow_html = '\n'.join(v['blocks'])
-    return ''.join([v['top'], v['head'], '<div id="flow">', flow_html, '</div></div></main></div>',
-                    embed('info', v['info']) if v['info'] else '', scripts('session', v['standalone']), '</body></html>'])
+    insp_html = inspector_aside(v.get('info'))
+    return ''.join([v['top'], v['head'], '<div id="flow">', flow_html, '</div></div></main>', insp_html, '</div>',
+                    embed('info', v['info']) if v['info'] else '',
+                    embed('collab', v['collab']) if v.get('collab') else '',
+                    scripts('session', v['standalone']), '</body></html>'])
 
 
-def session_page(s, c, mode, parent=None, state='', back=None, info=None):
-    return session_html(session_view(s, c, mode, parent, state, back, info))
+def session_page(s, c, mode, parent=None, state='', back=None, info=None, collab=None):
+    return session_html(session_view(s, c, mode, parent, state, back, info, collab=collab))
 
 # ---------- 索引页、统计页 ----------
 

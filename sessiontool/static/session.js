@@ -602,7 +602,105 @@
     else if (ar.bottom > tr.bottom - 28) tocEl.scrollTop += ar.bottom - (tr.bottom - 28);
   };
 
-  ST.actions.info = () => ST.openInfo(page);
+  const inspEl = $('#insp'), inspBody = $('#insp-body');
+  let inspTab = 'ws', inspOpen = false, inspScrim = null, inspUser = ST.store('insp');
+  const isWide = () => window.innerWidth >= 1240;
+  const readInfo = () => {
+    const node = $('#info');
+    if (!node) return null;
+    try { return JSON.parse(node.textContent); } catch { return null; }
+  };
+  const hasWorkspaceItems = d => !!(d && (d.subagents?.length || d.collab_summary || d.plan?.items?.length || d.changed?.length || d.web_sources?.length));
+  const closeInspScrim = () => {
+    if (!inspScrim) return;
+    const s = inspScrim;
+    inspScrim = null;
+    s.classList.remove('in');
+    setTimeout(() => s.remove(), 200);
+  };
+  const paintInspector = () => {
+    if (!inspEl || !inspBody) return;
+    const d = readInfo();
+    const collabTab = $('[data-it="collab"]', inspEl);
+    if (collabTab) collabTab.hidden = !d?.collab_summary;
+    if (inspTab === 'collab' && !d?.collab_summary) inspTab = 'ws';
+    for (const b of $$('[data-it]', inspEl)) {
+      const on = b.dataset.it === inspTab;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    }
+    if (!inspOpen || !d) return;
+    const prevTop = inspBody.scrollTop;
+    const prevFilt = $('.sub-filter', inspBody)?.value || '';
+    if (inspTab === 'ws') {
+      ST.renderWorkspace?.(inspBody, d);
+      if (prevFilt) {
+        const nf = $('.sub-filter', inspBody);
+        if (nf) { nf.value = prevFilt; nf.dispatchEvent(new Event('input', { bubbles: true })); }
+      }
+      inspBody.scrollTop = prevTop;
+    } else if (inspTab === 'info') {
+      inspBody.textContent = '';
+      ST.fillInfo?.(inspBody, d, { docked: true });
+      inspBody.scrollTop = prevTop;
+    } else if (inspTab === 'collab') {
+      inspBody.textContent = '';
+      inspBody.appendChild(el('div', 'shimmer'));
+      ST.loadCollab?.(page, body.dataset.sig || '').then(data => {
+        if (inspTab === 'collab' && inspOpen) ST.renderCollabView?.(inspBody, data, { compact: true });
+      }).catch(() => {
+        if (inspTab === 'collab' && inspOpen) inspBody.textContent = '读取协作数据失败：本地服务没有响应。';
+      });
+    }
+  };
+  const setInspector = (open, userSet) => {
+    if (!inspEl) return;
+    inspOpen = !!open;
+    if (userSet && isWide()) {
+      inspUser = inspOpen ? '1' : '0';
+      ST.store('insp', inspUser);
+    }
+    body.classList.toggle('insp-open', inspOpen);
+    body.classList.toggle('insp-docked', inspOpen && isWide());
+    const btn = $('.bar [data-act="panel"]');
+    if (btn) {
+      btn.classList.toggle('on', inspOpen);
+      btn.setAttribute('aria-expanded', inspOpen ? 'true' : 'false');
+    }
+    if (inspOpen && !isWide()) {
+      closeNavDrawer();
+      if (!inspScrim) {
+        inspScrim = el('div', 'insp-scrim');
+        inspScrim.onclick = () => setInspector(false, false);
+        body.appendChild(inspScrim);
+        requestAnimationFrame(() => inspScrim?.classList.add('in'));
+      }
+    } else {
+      closeInspScrim();
+    }
+    if (inspOpen) paintInspector();
+    syncProgress();
+  };
+  if (inspEl) {
+    inspEl.addEventListener('click', e => {
+      const tb = e.target.closest?.('[data-it]');
+      if (tb) {
+        inspTab = tb.dataset.it;
+        paintInspector();
+        return;
+      }
+      const anc = e.target.closest?.('a[href^="#"]');
+      if (anc && !isWide()) setInspector(false, false);
+    });
+  }
+
+  ST.actions.panel = () => setInspector(!inspOpen, true);
+  ST.actions.info = () => {
+    if (!inspEl) { ST.openInfo(page); return; }
+    if (inspOpen && inspTab === 'info') { setInspector(false, true); return; }
+    inspTab = 'info';
+    setInspector(true, false);
+  };
   let navScrim = null;
   const syncTocBtn = open => {
     const b = $('[data-act="toc"]');
@@ -619,10 +717,14 @@
       setTimeout(() => s.remove(), 200);
     }
   };
-  ST.onBeforeLayer = closeNavDrawer;
+  ST.onBeforeLayer = () => {
+    closeNavDrawer();
+    if (!isWide() && inspOpen) setInspector(false, false);
+  };
   ST.actions.toc = () => {
     if (!navEl) return;
     if (navEl.classList.contains('open')) { closeNavDrawer(); return; }
+    if (!isWide() && inspOpen) setInspector(false, false);
     navScrim = el('div', 'nav-scrim');
     navScrim.onclick = closeNavDrawer;
     body.appendChild(navScrim);
@@ -633,28 +735,27 @@
     if (curA) scrollTocTo(curA);
   };
   ST.actions.subagents = () => {
-    const links = $$('#nav-subs a[data-agent], .sub-strip a[data-agent]');
-    const uniq = Array.from(new Set(links.map(a => a.dataset.agent).filter(Boolean)));
-    if (!uniq.length) return;
-    if (uniq.length === 1 && ST.openAgent) {
-      ST.openAgent(uniq[0], false);
+    const d = readInfo();
+    const subs = d?.subagents || [];
+    if (!subs.length && !d?.collab_summary) return;
+    if (subs.length === 1 && !d?.collab_summary?.is_swarm && ST.openAgent) {
+      ST.openAgent(subs[0].id, false);
       return;
     }
-    const ensureOpen = () => {
-      const ns = $('#nav-subs details.nav-subs');
-      if (ns) {
-        ns.open = true;
-        ST.flash(ns);
-        const flt = $('.sub-filter', ns) || $('a[data-agent]', ns);
-        flt?.focus?.({ preventScroll: true });
-      }
-    };
-    if (window.innerWidth <= 1020) {
-      if (!navEl?.classList.contains('open')) ST.actions.toc();
-      requestAnimationFrame(ensureOpen);
-    } else {
-      ensureOpen();
+    if (inspEl) {
+      inspTab = (inspOpen && inspTab === 'ws' && d?.collab_summary) ? 'collab' : 'ws';
+      setInspector(true, false);
+      const card = $('.ic-ag', inspBody);
+      if (card) ST.flash(card);
     }
+  };
+  ST.actions.swarm = b => {
+    if (b?.dataset?.wide === '1' || !inspEl) {
+      ST.openSwarm?.(page);
+      return;
+    }
+    inspTab = 'collab';
+    setInspector(true, false);
   };
   ST.actions.submore = b => {
     const strip = b.closest('.sub-strip');
@@ -1047,42 +1148,25 @@
         flow.appendChild(frag);
       });
     });
-    const navSubs = $('#nav-subs');
-    if (navSubs && typeof j.nav_subs === 'string') {
-      const prevDet = $('details.nav-subs', navSubs);
-      const wasOpen = prevDet ? prevDet.open : true;
-      const prevFilt = $('.sub-filter', navSubs)?.value || '';
-      const activeAg = $('a[data-agent].on', navSubs)?.dataset.agent || '';
-      navSubs.innerHTML = j.nav_subs;
-      const newDet = $('details.nav-subs', navSubs);
-      if (newDet) newDet.open = wasOpen;
-      if (prevFilt) {
-        const nf = $('.sub-filter', navSubs);
-        if (nf) { nf.value = prevFilt; nf.dispatchEvent(new Event('input', { bubbles: true })); }
-      }
-      if (activeAg) {
-        for (const x of $$('#nav-subs a[data-agent], .sub-strip a[data-agent]')) {
-          x.classList.toggle('on', x.dataset.agent === activeAg);
-        }
-      }
-    }
+    if ($('#info') && j.info) $('#info').textContent = JSON.stringify(j.info);
+    ST.clearCollabCache?.();
     if (j.info) {
-      const subs = j.info.subagents || [];
+      const subs = j.info.subagents || [], cs = j.info.collab_summary;
       const pillBtn = $('.bar .sub-pill');
-      if (subs.length) {
+      if (subs.length || cs) {
         const runN = subs.filter(a => a.state === 'running').length;
         const btn = pillBtn || (() => {
           const b = el('button', 'sub-pill');
           b.type = 'button';
           b.dataset.act = 'subagents';
-          b.title = '查看子代理（G）';
+          b.title = '查看子代理与协作（G）';
           const vSeg = $('.bar #view');
           if (vSeg) vSeg.after(b);
           return b;
         })();
         btn.classList.toggle('run', runN > 0);
         btn.textContent = '';
-        btn.append(ST.icon('agents'), el('span', null, `${subs.length} 个子代理`));
+        btn.append(ST.icon(cs?.is_swarm ? 'swarm' : 'agents'), el('span', null, cs?.is_swarm ? `Swarm · ${subs.length}` : `${subs.length} 个子代理`));
         if (runN) btn.appendChild(el('span', 'sp-run', `${runN} 运行中`));
       } else if (pillBtn) {
         pillBtn.remove();
@@ -1094,9 +1178,9 @@
       renderToc();
       tocEl.scrollTop = tst;
     }
-    if ($('#info') && j.info) $('#info').textContent = JSON.stringify(j.info);
     body.dataset.sig = j.sig;
     document.title = j.title;
+    paintInspector();
     collect();
     spy(false, false);
     if (activeQ) highlight(activeQ, null, true);
@@ -1134,7 +1218,7 @@
 
   ST.keys = [
     ['J  K', '下一条 / 上一条你的提问'], ['1  2  3', '完整 / 对话 / 结果视图'],
-    ['E', '折起或展开当前这一轮的过程'], ['G', '查看子代理'], ['I', '会话详情'],
+    ['E', '折起或展开当前这一轮的过程'], ['G', '子代理与协作图'], [']', '展开或收起右侧工作区面板'], ['I', '会话详情'],
     ['Enter  Shift+Enter', '搜索时跳到下一处 / 上一处'], ['←  →', '放大图片时切换上一张 / 下一张'],
   ];
 
@@ -1147,6 +1231,12 @@
   syncThinkBtn();
   renderToc();
   collect();
+  if (inspEl) {
+    const d0 = readInfo();
+    const shouldOpen = isWide() && (inspUser === '1' || (inspUser == null && hasWorkspaceItems(d0)));
+    setInspector(shouldOpen, false);
+    if (!shouldOpen) paintInspector();
+  }
 
   const fq = $('#fq'), target = jump(false);
   let q0 = '';
@@ -1180,6 +1270,15 @@
   });
   window.addEventListener('resize', ST.debounce(() => {
     if (window.innerWidth > 1020) closeNavDrawer();
+    if (inspEl) {
+      if (isWide()) {
+        closeInspScrim();
+        body.classList.toggle('insp-docked', inspOpen);
+      } else {
+        body.classList.remove('insp-docked');
+        if (inspOpen) setInspector(false, false);
+      }
+    }
     syncProgress();
     if (isChunked) syncWindow();
   }, 120));
@@ -1191,13 +1290,18 @@
       if (e.key === 'Escape') closeNavDrawer();
       return;
     }
+    if (inspOpen && !isWide() && e.key === 'Escape' && !ST.hasModal()) {
+      setInspector(false, false);
+      return;
+    }
     if (ST.hasModal() || ST.typing(e) || e.ctrlKey || e.metaKey || e.altKey) return;
     const k = e.key;
     if (k === 'j') step(1);
     else if (k === 'k') step(-1);
     else if (k === '/' && fq) { e.preventDefault(); fq.focus(); fq.select(); }
-    else if (k === 'i' && $('#info')) ST.openInfo(page);
+    else if (k === 'i' && $('#info')) ST.actions.info();
     else if (k === 'g') ST.actions.subagents();
+    else if (k === ']' && inspEl) ST.actions.panel();
     else if (k >= '1' && k <= '3') switchView(VIEWS[k - 1]);
     else if (k === 'e' && view !== 'result') {
       const d = turnInView()?.querySelector('details.steps');

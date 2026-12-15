@@ -200,7 +200,7 @@
     }
     return effort;
   };
-  const agentState = state => (state === 'running' ? '运行中' : (state === 'killed' || state === 'finished') ? '已结束' : '');
+  const agentState = state => (state === 'running' ? '运行中' : state === 'waiting' ? '待命' : (state === 'killed' || state === 'finished') ? '已结束' : '');
   const fetchJSON = async (url, opt) => {
     const r = await fetch(url, opt);
     if (!r.ok) throw new Error('HTTP ' + r.status);
