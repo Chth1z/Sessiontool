@@ -487,27 +487,78 @@ def _extract_plan_and_web(items):
                             task_idx[tid] = len(plan_items)
                         plan_items.append([new_t, st_val or 'pending'])
                 elif op == 'step':
+                    def parse_step_ref(val):
+                        if val is None or isinstance(val, bool):
+                            return 'ignore', None
+                        if isinstance(val, int):
+                            return 'idx', val - 1
+                        if isinstance(val, str):
+                            s = val.strip()
+                            if not s or s.lower() in ('true', 'false'):
+                                return 'ignore', None
+                            num_s = s[1:] if (s.startswith('#') and len(s) > 1) else s
+                            if num_s.isdigit():
+                                return 'idx', int(num_s) - 1
+                            return 'title', s
+                        return 'ignore', None
+
+                    def apply_step_status(ref_val, status_val):
+                        kind, val = parse_step_ref(ref_val)
+                        if kind == 'idx':
+                            if 0 <= val < len(plan_items) and plan_items[val] is not None:
+                                plan_items[val][1] = status_val
+                        elif kind == 'title':
+                            hit = next((e for e in plan_items if e and e[0].lower() == val.lower()), None)
+                            if hit:
+                                hit[1] = status_val
+                            else:
+                                plan_items.append([val, status_val])
+
                     done_raw = p.get('done')
-                    done_list = done_raw if isinstance(done_raw, list) else ([done_raw] if done_raw else [])
+                    done_list = done_raw if isinstance(done_raw, list) else ([done_raw] if done_raw is not None else [])
+                    has_explicit_done = False
                     for dv in done_list:
-                        ds = str(dv or '').strip()
-                        if not ds:
-                            continue
-                        hit = next((e for e in plan_items if e and e[0].lower() == ds.lower()), None)
-                        if hit:
-                            hit[1] = 'done'
-                        else:
-                            plan_items.append([ds, 'done'])
-                    st_raw = str(p.get('start') or '').strip()
-                    if st_raw:
-                        for e in plan_items:
-                            if e and e[1] == 'in_progress' and not done_list:
+                        k_d, _ = parse_step_ref(dv)
+                        if k_d != 'ignore':
+                            has_explicit_done = True
+                            apply_step_status(dv, 'done')
+
+                    adv_raw = p.get('advance')
+                    if adv_raw is True or (isinstance(adv_raw, str) and adv_raw.strip().lower() == 'true'):
+                        last_i = -1
+                        for idx_i, e in enumerate(plan_items):
+                            if e and e[1] == 'in_progress':
                                 e[1] = 'done'
-                        hit = next((e for e in plan_items if e and e[0].lower() == st_raw.lower()), None)
-                        if hit:
-                            hit[1] = 'in_progress'
-                        else:
-                            plan_items.append([st_raw, 'in_progress'])
+                                last_i = idx_i
+                        start_scan = last_i + 1 if last_i >= 0 else 0
+                        picked = False
+                        for idx_i in range(start_scan, len(plan_items)):
+                            e = plan_items[idx_i]
+                            if e and e[1] == 'pending':
+                                e[1] = 'in_progress'
+                                picked = True
+                                break
+                        if not picked and start_scan > 0:
+                            for idx_i in range(0, start_scan):
+                                e = plan_items[idx_i]
+                                if e and e[1] == 'pending':
+                                    e[1] = 'in_progress'
+                                    break
+                    elif isinstance(adv_raw, str) and adv_raw.strip():
+                        if not has_explicit_done:
+                            for e in plan_items:
+                                if e and e[1] == 'in_progress':
+                                    e[1] = 'done'
+                        apply_step_status(adv_raw, 'in_progress')
+
+                    st_raw = p.get('start')
+                    k_s, _ = parse_step_ref(st_raw)
+                    if k_s != 'ignore':
+                        if k_s == 'title' and not has_explicit_done and not adv_raw:
+                            for e in plan_items:
+                                if e and e[1] == 'in_progress':
+                                    e[1] = 'done'
+                        apply_step_status(st_raw, 'in_progress')
             w = t.get('web')
             if isinstance(w, dict) and len(webs) < 60:
                 wkey = (w.get('kind') or 'search', (w.get('url') or w.get('title') or '').lower())

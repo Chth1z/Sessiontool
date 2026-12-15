@@ -1585,6 +1585,75 @@ class Milestone2And3Test(Case):
         self.assertIsNotNone(cat._collab.get(s.id))
         self.assertEqual(len(cb['members']), 3)
 
+    def test_ccd_update_plan_content_items_1based_indices_and_advance_true(self):
+        # 1) 真实 Claude Desktop mcp__ccd_turn__update_plan 完整推进序列：
+        #    items[].content + done:[1,2]/start:3 + 并行 start:4 + done:[3,4] + advance:True（含越界序号容错）
+        self.write('plan0001', [
+            user('u1', None, '执行多步重构计划', 1, 'plan0001'),
+            asst('a1', 'u1', [
+                {'type': 'tool_use', 'id': 'p1', 'name': 'mcp__ccd_turn__update_plan', 'input': {
+                    'scope': '索引器重构',
+                    'items': [
+                        {'content': '审计现有表结构', 'status': 'in_progress'},
+                        {'content': '设计紧凑编码', 'status': 'pending'},
+                        {'content': '实现并行解析', 'status': 'pending'},
+                        {'content': '编写契约测试', 'status': 'pending'},
+                        {'content': '压测冷启动耗时', 'status': 'pending'},
+                        {'content': '更新文档说明', 'status': 'pending'},
+                    ],
+                }},
+                {'type': 'tool_use', 'id': 'p2', 'name': 'mcp__ccd_turn__update_plan',
+                 'input': {'done': [1, 2], 'start': 3}},
+                {'type': 'tool_use', 'id': 'p3', 'name': 'mcp__ccd_turn__update_plan',
+                 'input': {'start': 4}},
+                {'type': 'tool_use', 'id': 'p4', 'name': 'mcp__ccd_turn__update_plan',
+                 'input': {'done': '[3, 4]', 'start': '5'}},
+                {'type': 'tool_use', 'id': 'p5', 'name': 'mcp__ccd_turn__update_plan',
+                 'input': {'advance': True}},
+                {'type': 'tool_use', 'id': 'p6', 'name': 'mcp__ccd_turn__update_plan',
+                 'input': {'done': [99]}},
+            ], 2, 'plan0001'),
+        ])
+        # 2) 无前置 items 的残缺片段：孤立数字序号与 advance:True 绝不生成 "1"/"2"/"True" 脏标题
+        self.write('plan0002', [
+            user('u1', None, '中途接续无初始 items', 1, 'plan0002'),
+            asst('a1', 'u1', [
+                {'type': 'tool_use', 'id': 'q1', 'name': 'mcp__ccd_turn__update_plan',
+                 'input': {'done': [1, 2], 'start': 3}},
+                {'type': 'tool_use', 'id': 'q2', 'name': 'mcp__ccd_turn__update_plan',
+                 'input': {'advance': True}},
+            ], 2, 'plan0002'),
+        ])
+
+        cat = self.open()
+        by = {s.id: s for s in cat.sessions}
+        c1 = cat.content(by['file_plan0001'])
+        hints = [t['hint'] for it in c1['items'] if it['kind'] == 'tools' for t in it['tools']]
+        self.assertEqual(hints, [
+            '索引器重构',
+            '完成 #1, #2 · 开始 #3',
+            '开始 #4',
+            '完成 #3, #4 · 开始 #5',
+            '推进下一步',
+            '完成 #99',
+        ])
+        info1 = cat.info(by['file_plan0001'])
+        self.assertEqual(info1['plan'], {
+            'title': '索引器重构',
+            'done': 5,
+            'total': 6,
+            'items': [
+                {'title': '审计现有表结构', 'status': 'done'},
+                {'title': '设计紧凑编码', 'status': 'done'},
+                {'title': '实现并行解析', 'status': 'done'},
+                {'title': '编写契约测试', 'status': 'done'},
+                {'title': '压测冷启动耗时', 'status': 'done'},
+                {'title': '更新文档说明', 'status': 'in_progress'},
+            ],
+        })
+        info2 = cat.info(by['file_plan0002'])
+        self.assertIsNone(info2['plan'])
+
 
 class MarkdownTest(unittest.TestCase):
     def test_html_in_messages_is_escaped(self):

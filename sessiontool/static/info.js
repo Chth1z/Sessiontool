@@ -33,8 +33,8 @@
   const dotClass = st => 'sdot' + (st && ['running', 'finished', 'killed', 'waiting'].includes(st) ? ' ' + st : '');
   const dirCountsFrag = (sent, recv, total) => {
     const f = document.createDocumentFragment();
-    if (sent > 0) f.appendChild(el('span', 'd-out', `↑${sent}`));
-    if (recv > 0) f.appendChild(el('span', 'd-in', `↓${recv}`));
+    if (sent > 0) f.appendChild(el('span', 'd-out', `发${sent}`));
+    if (recv > 0) f.appendChild(el('span', 'd-in', `收${recv}`));
     if (!(sent > 0) && !(recv > 0)) f.appendChild(el('span', 'd-mut', `${total || 1}次`));
     return f;
   };
@@ -835,6 +835,67 @@
     const u = 1 - t;
     return [u * u * sx + 2 * u * t * cx + t * t * ex, u * u * sy + 2 * u * t * cy + t * t * ey];
   };
+  const quadAngle = (sx, sy, cx, cy, ex, ey, t) => {
+    const u = 1 - t;
+    const tx = 2 * u * (cx - sx) + 2 * t * (ex - cx);
+    const ty = 2 * u * (cy - sy) + 2 * t * (ey - cy);
+    return Math.atan2(ty, tx) * 180 / Math.PI;
+  };
+  const layoutLabelGrp = (grp, lx, ly, deg, opts = {}) => {
+    const compact = !!opts.compact;
+    const h = compact ? 15 : 17;
+    const bg = grp.firstChild, txtEl = grp.childNodes[1], arrEl = grp.childNodes[2];
+    grp.setAttribute('transform', `translate(${lx.toFixed(1)},${ly.toFixed(1)})`);
+    txtEl.textContent = '';
+    if (opts.dual) {
+      const { outN, inN } = opts.dual;
+      if (outN > 0) txtEl.appendChild(ST.svg('tspan', { class: 'lbl-out' }, `发${outN}`));
+      if (outN > 0 && inN > 0) txtEl.appendChild(ST.svg('tspan', { class: 'lbl-sep' }, '/'));
+      if (inN > 0) txtEl.appendChild(ST.svg('tspan', { class: 'lbl-in' }, `收${inN}`));
+      const plain = `${outN > 0 ? '发' + outN : ''}${outN > 0 && inN > 0 ? '/' : ''}${inN > 0 ? '收' + inN : ''}`;
+      const totW = Math.max(30, Math.round(textWidthEst(plain, compact ? 5.6 : 6.4) + 12));
+      bg.setAttribute('x', (-totW / 2).toFixed(1));
+      bg.setAttribute('y', (-h / 2).toFixed(1));
+      bg.setAttribute('width', totW);
+      bg.setAttribute('height', h);
+      bg.setAttribute('rx', (h / 2).toFixed(1));
+      txtEl.setAttribute('x', '0');
+      txtEl.setAttribute('y', compact ? '3.1' : '3.6');
+      arrEl.setAttribute('display', 'none');
+      return;
+    }
+    const labelStr = String(opts.text ?? grp.dataset.cnt ?? '');
+    txtEl.textContent = labelStr;
+    const showArr = opts.showArr !== false && grp.dataset.bidir !== '1';
+    const numW = Math.max(12, labelStr.length * (compact ? 6.0 : 6.9));
+    if (!showArr) {
+      const totW = Math.round(numW + (compact ? 10 : 12));
+      bg.setAttribute('x', (-totW / 2).toFixed(1));
+      bg.setAttribute('y', (-h / 2).toFixed(1));
+      bg.setAttribute('width', totW);
+      bg.setAttribute('height', h);
+      bg.setAttribute('rx', (h / 2).toFixed(1));
+      txtEl.setAttribute('x', '0');
+      txtEl.setAttribute('y', compact ? '3.1' : '3.6');
+      arrEl.setAttribute('display', 'none');
+      return;
+    }
+    const padX = compact ? 4.5 : 5.5, arrW = compact ? 8 : 9.5;
+    const totW = Math.round(numW + arrW + padX * 2 + 2);
+    bg.setAttribute('x', (-totW / 2).toFixed(1));
+    bg.setAttribute('y', (-h / 2).toFixed(1));
+    bg.setAttribute('width', totW);
+    bg.setAttribute('height', h);
+    bg.setAttribute('rx', (h / 2).toFixed(1));
+    const rad = deg * Math.PI / 180;
+    const ptsLeft = Math.cos(rad) < -0.25;
+    const ax = ptsLeft ? (-totW / 2 + padX + 3.5) : (totW / 2 - padX - 3.5);
+    const tx = ptsLeft ? (totW / 2 - padX - numW / 2) : (-totW / 2 + padX + numW / 2);
+    txtEl.setAttribute('x', tx.toFixed(1));
+    txtEl.setAttribute('y', compact ? '3.1' : '3.6');
+    arrEl.removeAttribute('display');
+    arrEl.setAttribute('transform', `translate(${ax.toFixed(1)},0) rotate(${deg.toFixed(1)})`);
+  };
 
   const renderTopologySVG = (collab, opt = {}) => {
     const members = collab.members || [], edges = collab.edges || [];
@@ -865,8 +926,8 @@
       if (hasTraffic && (s > 0 || r > 0)) {
         const parts = [];
         if (m.is_root) parts.push('主控');
-        if (s > 0) parts.push(`↑${s}`);
-        if (r > 0) parts.push(`↓${r}`);
+        if (s > 0) parts.push(`发${s}`);
+        if (r > 0) parts.push(`收${r}`);
         return parts.join(' · ');
       }
       if (!sharedModel && m.model) return m.model;
@@ -992,21 +1053,22 @@
     const defs = ST.svg('defs');
     const mkArrow = (id, cls, sz) => {
       const mk = ST.svg('marker', {
-        id, viewBox: '0 0 10 10', refX: 8.4, refY: 5,
+        id, viewBox: '0 0 12 12', refX: 9.8, refY: 6,
         markerWidth: sz, markerHeight: sz, markerUnits: 'userSpaceOnUse', orient: 'auto-start-reverse',
       });
-      mk.appendChild(ST.svg('path', { d: 'M1 1.7L9.2 5L1 8.3Z', class: cls }));
+      mk.appendChild(ST.svg('path', { d: 'M1 1.6L11 6L1 10.4L3.5 6Z', class: cls }));
       return mk;
     };
     defs.append(
-      mkArrow(`as-${uid}`, 'arr-spawn', compact ? 6 : 7.5),
-      mkArrow(`ap-${uid}`, 'arr-peer', compact ? 6.5 : 8.5),
-      mkArrow(`ao-${uid}`, 'arr-out', compact ? 7.2 : 9.2),
-      mkArrow(`ai-${uid}`, 'arr-in', compact ? 7.2 : 9.2),
+      mkArrow(`as-${uid}`, 'arr-spawn', compact ? 7 : 8.5),
+      mkArrow(`ap-${uid}`, 'arr-peer', compact ? 8 : 10.5),
+      mkArrow(`ao-${uid}`, 'arr-out', compact ? 9 : 12),
+      mkArrow(`ai-${uid}`, 'arr-in', compact ? 9 : 12),
     );
     svgEl.appendChild(defs);
 
     const edgeG = ST.svg('g', { class: 'g-edges' });
+    const flowG = ST.svg('g', { class: 'g-flows' });
     const hitG = ST.svg('g', { class: 'g-hits' });
     const lblG = ST.svg('g', { class: 'g-labels' });
 
@@ -1091,8 +1153,8 @@
       for (const item of drawList) {
         const a = pos.get(item.from), b = pos.get(item.to);
         if (!a || !b) continue;
-        const srcPad = item.bidir ? (compact ? 5.5 : 7) : (compact ? 3 : 4);
-        const dstPad = compact ? 5.5 : 7.5;
+        const srcPad = item.bidir ? (compact ? 6.5 : 8.5) : (compact ? 3 : 4);
+        const dstPad = compact ? 6.5 : 9;
         const [sx, sy] = clipToBox(a, b.cx, b.cy, srcPad);
         const [ex, ey] = clipToBox(b, a.cx, a.cy, dstPad);
         const dx = ex - sx, dy = ey - sy, dist = Math.hypot(dx, dy) || 1;
@@ -1100,7 +1162,7 @@
         let cx = (sx + ex) / 2, cy = (sy + ey) / 2;
         if (item.isBidirPair) {
           const rnx = dy / dist, rny = -dx / dist;
-          const bend = Math.min(compact ? 11 : 20, Math.max(compact ? 6 : 11, dist * 0.055));
+          const bend = Math.min(compact ? 11 : 22, Math.max(compact ? 6 : 12, dist * 0.06));
           cx += rnx * bend;
           cy += rny * bend;
         }
@@ -1127,16 +1189,26 @@
         const path = ST.svg('path', attrs);
         edgeG.appendChild(path);
 
+        if (!item.bidir) {
+          flowG.appendChild(ST.svg('path', {
+            d: dStr,
+            class: 'g-flow',
+            'data-from': item.from,
+            'data-to': item.to,
+          }));
+        }
+
         const fn = byId.get(item.from)?.name || item.from, tn = byId.get(item.to)?.name || item.to;
+        const tipStr = item.bidir
+          ? `${fn} ↔ ${tn}：共 ${item.count} 条对话（${fn}→${tn} ${item.ab} · ${tn}→${fn} ${item.ba}）· 点击筛选`
+          : `${fn} → ${tn}：${item.count} 条对话 · 点击筛选`;
         const hitPath = ST.svg('path', {
           d: dStr,
           class: 'g-hit',
           'data-from': item.from,
           'data-to': item.to,
         });
-        hitPath.appendChild(ST.svg('title', null, item.bidir
-          ? `${fn} ↔ ${tn}：共 ${item.count} 条（${fn}→${tn} ${item.ab} · ${tn}→${fn} ${item.ba}）· 点击筛选`
-          : `${fn} → ${tn}：${item.count} 条 · 点击筛选`));
+        hitPath.appendChild(ST.svg('title', null, tipStr));
         hitPath.onmouseenter = () => opt.onEdgeHover?.(item);
         hitPath.onmouseleave = () => opt.onEdgeHover?.(null);
         hitPath.onclick = () => opt.onEdgeClick?.(item);
@@ -1145,16 +1217,16 @@
         const tierCls = hideIdleLabels
           ? 'auto-hide'
           : (ratio >= 0.25 || item.count >= topCut ? 'tier-hi' : (ratio >= 0.08 || drawList.length <= 10 ? 'tier-mid' : 'auto-hide'));
-        geomList.push({ item, sx, sy, cx, cy, ex, ey, tierCls });
+        geomList.push({ item, sx, sy, cx, cy, ex, ey, tierCls, tipStr });
       }
 
-      // 高权重主干标签优先占坑，次级避让，微弱边静态自动隐藏、悬停/聚焦立现
+      // 高权重主干标签胶囊优先占坑（含精确切线方向小箭头），次级避让，微弱边静态自动隐藏、悬停/聚焦立现
       const placedLbls = [];
       const pickClearLabelPt = (sx, sy, cx, cy, ex, ey, baseT, reserve) => {
         const cands = [baseT, 0.36, 0.22, 0.44, 0.64, 0.72];
         for (const t of cands) {
           const [px, py] = quadPt(sx, sy, cx, cy, ex, ey, t);
-          if (!placedLbls.some(([ox, oy]) => Math.abs(px - ox) < 24 && Math.abs(py - oy) < 15)) {
+          if (!placedLbls.some(([ox, oy]) => Math.abs(px - ox) < 42 && Math.abs(py - oy) < 20)) {
             if (reserve) placedLbls.push([px, py]);
             return [px, py, t];
           }
@@ -1171,11 +1243,9 @@
         const [lx, ly, usedT] = reserve
           ? pickClearLabelPt(g.sx, g.sy, g.cx, g.cy, g.ex, g.ey, baseT, true)
           : [...quadPt(g.sx, g.sy, g.cx, g.cy, g.ex, g.ey, baseT), baseT];
-        lblElems[idx] = ST.svg('text', {
-          x: lx.toFixed(1),
-          y: (ly + 3.5).toFixed(1),
-          'text-anchor': 'middle',
-          class: 'g-lbl ' + g.tierCls,
+        const deg = quadAngle(g.sx, g.sy, g.cx, g.cy, g.ex, g.ey, usedT);
+        const lgrp = ST.svg('g', {
+          class: 'g-lgrp ' + g.tierCls,
           'data-from': it.from,
           'data-to': it.to,
           'data-cnt': String(it.count),
@@ -1186,11 +1256,22 @@
           'data-sx': g.sx.toFixed(1), 'data-sy': g.sy.toFixed(1),
           'data-cx': g.cx.toFixed(1), 'data-cy': g.cy.toFixed(1),
           'data-ex': g.ex.toFixed(1), 'data-ey': g.ey.toFixed(1),
-        }, String(it.count));
+        });
+        lgrp.append(
+          ST.svg('rect', { class: 'g-lbg' }),
+          ST.svg('text', { class: 'g-lbl', 'text-anchor': 'middle' }),
+          ST.svg('path', { class: 'g-larr', d: compact ? 'M-3,-2.3L3.2,0L-3,2.3L-1.2,0Z' : 'M-3.5,-2.7L3.8,0L-3.5,2.7L-1.4,0Z' }),
+          ST.svg('title', null, g.tipStr),
+        );
+        layoutLabelGrp(lgrp, lx, ly, deg, { compact, text: String(it.count) });
+        lgrp.onmouseenter = () => opt.onEdgeHover?.(it);
+        lgrp.onmouseleave = () => opt.onEdgeHover?.(null);
+        lgrp.onclick = () => opt.onEdgeClick?.(it);
+        lblElems[idx] = lgrp;
       }
       for (const lt of lblElems) if (lt) lblG.appendChild(lt);
     }
-    svgEl.append(edgeG, hitG, lblG);
+    svgEl.append(edgeG, flowG, hitG, lblG);
 
     const nodeG = ST.svg('g', { class: 'g-nodes' });
     for (const m of members) {
@@ -1234,12 +1315,12 @@
           if (m.is_root) { stEl.appendChild(ST.svg('tspan', null, '主控')); sep = true; }
           if (s > 0) {
             if (sep) stEl.appendChild(ST.svg('tspan', null, ' · '));
-            stEl.appendChild(ST.svg('tspan', { class: 'n-out' }, `↑${s}`));
+            stEl.appendChild(ST.svg('tspan', { class: 'n-out' }, `发${s}`));
             sep = true;
           }
           if (r > 0) {
             if (sep) stEl.appendChild(ST.svg('tspan', null, ' '));
-            stEl.appendChild(ST.svg('tspan', { class: 'n-in' }, `↓${r}`));
+            stEl.appendChild(ST.svg('tspan', { class: 'n-in' }, `收${r}`));
           }
           g.appendChild(stEl);
         } else if (plainSub) {
@@ -1266,6 +1347,7 @@
   const applySvgFocus = (svgRoot, focus) => {
     if (!svgRoot) return;
     const uid = svgRoot.dataset.uid || '';
+    const compact = svgRoot.classList.contains('compact');
     const activeNodes = new Set();
     if (focus?.type === 'node' && focus.id) activeNodes.add(focus.id);
     if (focus?.type === 'pair') { activeNodes.add(focus.a); activeNodes.add(focus.b); }
@@ -1273,7 +1355,7 @@
     for (const p of $$('.g-edges path', svgRoot)) {
       const isPeer = p.classList.contains('g-peer');
       const isBidir = p.dataset.bidir === '1';
-      p.classList.remove('dim', 'hot', 'hot-out', 'hot-in');
+      p.classList.remove('dim', 'hot', 'hot-out', 'hot-in', 'hot-bi');
       if (!focus) {
         if (isPeer) {
           p.setAttribute('marker-end', `url(#ap-${uid})`);
@@ -1291,16 +1373,14 @@
           activeNodes.add(p.dataset.from);
           activeNodes.add(p.dataset.to);
           if (isBidir) {
-            const mySent = p.dataset.from === fid ? (+p.dataset.ab || 0) : (+p.dataset.ba || 0);
-            const myRecv = p.dataset.from === fid ? (+p.dataset.ba || 0) : (+p.dataset.ab || 0);
-            dir = mySent >= myRecv ? 'out' : 'in';
+            dir = 'bi';
           } else {
             dir = p.dataset.from === fid ? 'out' : 'in';
           }
         }
       } else if (focus.type === 'pair') {
-        if (p.dataset.from === focus.a && p.dataset.to === focus.b) dir = 'out';
-        else if (p.dataset.from === focus.b && p.dataset.to === focus.a) dir = 'in';
+        if (p.dataset.from === focus.a && p.dataset.to === focus.b) dir = isBidir ? 'bi' : 'out';
+        else if (p.dataset.from === focus.b && p.dataset.to === focus.a) dir = isBidir ? 'bi' : 'in';
       }
       if (!dir) {
         p.classList.add('dim');
@@ -1308,80 +1388,99 @@
           p.setAttribute('marker-end', `url(#ap-${uid})`);
           if (isBidir) p.setAttribute('marker-start', `url(#ap-${uid})`);
         }
+      } else if (dir === 'bi') {
+        p.classList.add('hot-bi');
+        const fid = focus.type === 'node' ? focus.id : focus.a;
+        // 合并双向弦聚焦时：指向对端的箭头为暖色（发出），指向自己的箭头为冷色（收到）
+        if (p.dataset.from === fid) {
+          p.setAttribute('marker-end', `url(#ao-${uid})`);
+          p.setAttribute('marker-start', `url(#ai-${uid})`);
+        } else {
+          p.setAttribute('marker-end', `url(#ai-${uid})`);
+          p.setAttribute('marker-start', `url(#ao-${uid})`);
+        }
       } else {
         const cls = dir === 'out' ? 'hot-out' : 'hot-in';
         const mk = dir === 'out' ? `url(#ao-${uid})` : `url(#ai-${uid})`;
         p.classList.add(cls);
         p.setAttribute('marker-end', mk);
-        if (isBidir) p.setAttribute('marker-start', mk);
+      }
+    }
+
+    for (const fp of $$('.g-flows .g-flow', svgRoot)) {
+      fp.classList.remove('hot-out', 'hot-in');
+      if (!focus) continue;
+      if (focus.type === 'node') {
+        if (fp.dataset.from === focus.id) fp.classList.add('hot-out');
+        else if (fp.dataset.to === focus.id) fp.classList.add('hot-in');
+      } else if (focus.type === 'pair') {
+        if (fp.dataset.from === focus.a && fp.dataset.to === focus.b) fp.classList.add('hot-out');
+        else if (fp.dataset.from === focus.b && fp.dataset.to === focus.a) fp.classList.add('hot-in');
       }
     }
 
     const placedFocus = [];
-    const pickFocusPt = (lt, cands) => {
-      const sx = +lt.dataset.sx, sy = +lt.dataset.sy, cx = +lt.dataset.cx, cy = +lt.dataset.cy, ex = +lt.dataset.ex, ey = +lt.dataset.ey;
+    const pickFocusPt = (grp, cands) => {
+      const sx = +grp.dataset.sx, sy = +grp.dataset.sy, cx = +grp.dataset.cx, cy = +grp.dataset.cy, ex = +grp.dataset.ex, ey = +grp.dataset.ey;
+      const minDx = compact ? 52 : 46, minDy = compact ? 18 : 20;
       for (const t of cands) {
         const [px, py] = quadPt(sx, sy, cx, cy, ex, ey, t);
-        if (!placedFocus.some(([ox, oy]) => Math.abs(px - ox) < 26 && Math.abs(py - oy) < 15)) {
+        if (!placedFocus.some(([ox, oy]) => Math.abs(px - ox) < minDx && Math.abs(py - oy) < minDy)) {
           placedFocus.push([px, py]);
-          return [px, py];
+          return [px, py, quadAngle(sx, sy, cx, cy, ex, ey, t)];
         }
       }
       const [px, py] = quadPt(sx, sy, cx, cy, ex, ey, cands[0]);
       placedFocus.push([px, py]);
-      return [px, py];
+      return [px, py, quadAngle(sx, sy, cx, cy, ex, ey, cands[0])];
     };
 
-    const lbls = $$('.g-labels .g-lbl', svgRoot).reverse();
-    for (const lt of lbls) {
-      lt.classList.remove('dim', 'hot', 'hot-out', 'hot-in');
+    const lgrps = $$('.g-labels .g-lgrp', svgRoot).reverse();
+    for (const grp of lgrps) {
+      grp.classList.remove('dim', 'hot', 'hot-out', 'hot-in', 'hot-bi');
       if (!focus) {
-        lt.textContent = lt.dataset.cnt || lt.textContent;
-        if (lt.dataset.sx) {
-          const [lx, ly] = quadPt(+lt.dataset.sx, +lt.dataset.sy, +lt.dataset.cx, +lt.dataset.cy, +lt.dataset.ex, +lt.dataset.ey, +(lt.dataset.t || 0.30));
-          lt.setAttribute('x', lx.toFixed(1));
-          lt.setAttribute('y', (ly + 3.5).toFixed(1));
+        if (grp.dataset.sx) {
+          const t0 = +(grp.dataset.t || 0.30);
+          const [lx, ly] = quadPt(+grp.dataset.sx, +grp.dataset.sy, +grp.dataset.cx, +grp.dataset.cy, +grp.dataset.ex, +grp.dataset.ey, t0);
+          const deg0 = quadAngle(+grp.dataset.sx, +grp.dataset.sy, +grp.dataset.cx, +grp.dataset.cy, +grp.dataset.ex, +grp.dataset.ey, t0);
+          layoutLabelGrp(grp, lx, ly, deg0, { compact, text: grp.dataset.cnt });
         }
         continue;
       }
-      const isBidir = lt.dataset.bidir === '1';
-      let dir = '', cands = [0.5];
+      const isBidir = grp.dataset.bidir === '1';
+      let dir = '', cands = [0.5], dual = null;
       if (focus.type === 'node') {
         const fid = focus.id;
-        if (lt.dataset.from === fid || lt.dataset.to === fid) {
+        if (grp.dataset.from === fid || grp.dataset.to === fid) {
           if (isBidir) {
-            const mySent = lt.dataset.from === fid ? (+lt.dataset.ab || 0) : (+lt.dataset.ba || 0);
-            const myRecv = lt.dataset.from === fid ? (+lt.dataset.ba || 0) : (+lt.dataset.ab || 0);
-            dir = mySent >= myRecv ? 'out' : 'in';
-            lt.textContent = mySent && myRecv ? `↑${mySent}/↓${myRecv}` : (mySent ? `↑${mySent}` : `↓${myRecv}`);
-            cands = [0.5, 0.38, 0.62];
+            const mySent = grp.dataset.from === fid ? (+grp.dataset.ab || 0) : (+grp.dataset.ba || 0);
+            const myRecv = grp.dataset.from === fid ? (+grp.dataset.ba || 0) : (+grp.dataset.ab || 0);
+            dir = 'bi';
+            dual = { outN: mySent, inN: myRecv };
+            cands = [0.50, 0.36, 0.64, 0.28, 0.72];
           } else {
-            dir = lt.dataset.from === fid ? 'out' : 'in';
-            lt.textContent = lt.dataset.cnt || lt.textContent;
-            // 出边 t=0.58、入边 t=0.30（等效距聚焦点 70%），纵向横向双错峰 + 2D 避碰
+            dir = grp.dataset.from === fid ? 'out' : 'in';
             cands = dir === 'out' ? [0.58, 0.46, 0.68, 0.36, 0.76] : [0.30, 0.40, 0.22, 0.52, 0.66];
           }
         }
       } else if (focus.type === 'pair') {
-        if (lt.dataset.from === focus.a && lt.dataset.to === focus.b) {
-          dir = 'out';
-          lt.textContent = isBidir ? `↑${lt.dataset.ab}/↓${lt.dataset.ba}` : (lt.dataset.cnt || lt.textContent);
+        if (grp.dataset.from === focus.a && grp.dataset.to === focus.b) {
+          if (isBidir) { dir = 'bi'; dual = { outN: +grp.dataset.ab || 0, inN: +grp.dataset.ba || 0 }; }
+          else dir = 'out';
           cands = [0.44, 0.56, 0.34];
-        } else if (lt.dataset.from === focus.b && lt.dataset.to === focus.a) {
-          dir = 'in';
-          lt.textContent = isBidir ? `↑${lt.dataset.ba}/↓${lt.dataset.ab}` : (lt.dataset.cnt || lt.textContent);
+        } else if (grp.dataset.from === focus.b && grp.dataset.to === focus.a) {
+          if (isBidir) { dir = 'bi'; dual = { outN: +grp.dataset.ba || 0, inN: +grp.dataset.ab || 0 }; }
+          else dir = 'in';
           cands = [0.44, 0.56, 0.34];
         }
       }
       if (!dir) {
-        lt.classList.add('dim');
-        lt.textContent = lt.dataset.cnt || lt.textContent;
+        grp.classList.add('dim');
       } else {
-        lt.classList.add(dir === 'out' ? 'hot-out' : 'hot-in');
-        if (lt.dataset.sx) {
-          const [lx, ly] = pickFocusPt(lt, cands);
-          lt.setAttribute('x', lx.toFixed(1));
-          lt.setAttribute('y', (ly + 3.5).toFixed(1));
+        grp.classList.add(dir === 'bi' ? 'hot-bi' : (dir === 'out' ? 'hot-out' : 'hot-in'));
+        if (grp.dataset.sx) {
+          const [lx, ly, deg] = pickFocusPt(grp, cands);
+          layoutLabelGrp(grp, lx, ly, deg, dual ? { compact, dual } : { compact, text: grp.dataset.cnt });
         }
       }
     }
@@ -1549,7 +1648,7 @@
           el('span', 'leg-in', `${nb} → ${na}`),
         );
       } else {
-        left.appendChild(el('span', 'leg-peer', '粗细与深浅 = 通信占比（悬停节点区分发/收）'));
+        left.appendChild(el('span', 'leg-peer', '箭头方向 = 消息流向（发→收）· 粗细深浅 = 对话频次'));
       }
       legend.append(left, el('span', 'leg-hint', '单击节点或连线筛选 · 双击读对话'));
     };
@@ -1761,19 +1860,40 @@
         const na = nameOf.get(pa) || pa, nb = nameOf.get(pb) || pb;
         const nAB = basePool.filter(m => m.from === pa && (m.to || []).includes(pb)).length;
         const nBA = basePool.filter(m => m.from === pb && (m.to || []).includes(pa)).length;
+        const totPair = msgs.filter(m => (m.from === pa && (m.to || []).includes(pb)) || (m.from === pb && (m.to || []).includes(pa))).length;
         const selBar = el('div', 'sw-sel');
-        selBar.appendChild(el('span', 'sw-sel-t', `对话对：${na} ↔ ${nb}`));
+        const selInfo = el('span', 'sw-sel-t');
+        selInfo.appendChild(el('span', null, `对话对：${na} ↔ ${nb}`));
+        if (plainOnly && totPair > nAB + nBA) {
+          selInfo.appendChild(el('small', null, `当前显示 ${nAB + nBA} 条明文 / 共 ${totPair} 条对话`));
+        }
         const acts = el('span', 'sw-sel-a');
+        if (plainOnly && totPair > nAB + nBA) {
+          const allBtn = el('button', 'ic-btn sm', `含加密 (${totPair})`);
+          allBtn.type = 'button';
+          allBtn.onclick = () => { plainOnly = false; msgLimit = compact ? 40 : 100; paintFeed(); };
+          acts.appendChild(allBtn);
+        }
+        for (const pid of [pa, pb]) {
+          const paid = aidOf.get(pid);
+          if (paid && ST.served) {
+            const openBtn = el('button', 'ic-btn sm primary', `读 ${nameOf.get(pid) || pid}`);
+            openBtn.type = 'button';
+            openBtn.title = `打开 ${nameOf.get(pid) || pid} 的完整子代理对话`;
+            openBtn.onclick = () => openAgent(paid, false);
+            acts.appendChild(openBtn);
+          }
+        }
         const clr = el('button', 'ic-btn sm', '清除');
         clr.type = 'button';
         clr.onclick = () => { selectedPair = null; msgDir = 'all'; msgLimit = compact ? 40 : 100; saveViewState(); paintGraph(); paintFeed(); };
         acts.appendChild(clr);
-        selBar.appendChild(acts);
+        selBar.append(selInfo, acts);
         boardHost.appendChild(selBar);
 
         const dirBar = el('div', 'sw-dirs');
         for (const [k, label, cls] of [
-          ['all', `双向往来 (${nAB + nBA})`, ''],
+          ['all', `双向对话 (${nAB + nBA})`, ''],
           ['out', `${na} → ${nb} (${nAB})`, ' dir-out'],
           ['in', `${nb} → ${na} (${nBA})`, ' dir-in'],
         ]) {
@@ -1789,9 +1909,20 @@
           const nOut = basePool.filter(x => x.from === selected).length;
           const nIn = basePool.filter(x => (x.to || []).includes(selected)).length;
           const nAll = basePool.filter(x => x.from === selected || (x.to || []).includes(selected)).length;
+          const totNode = msgs.filter(x => x.from === selected || (x.to || []).includes(selected)).length;
           const selBar = el('div', 'sw-sel');
-          const selInfo = el('span', 'sw-sel-t', `已筛：${m.name}${m.model ? ' · ' + m.model : ''}`);
+          const selInfo = el('span', 'sw-sel-t');
+          selInfo.appendChild(el('span', null, `已筛：${m.name}${m.model ? ' · ' + m.model : ''}`));
+          if (plainOnly && totNode > nAll) {
+            selInfo.appendChild(el('small', null, `当前 ${nAll} 条明文 / 共 ${totNode} 条`));
+          }
           const acts = el('span', 'sw-sel-a');
+          if (plainOnly && totNode > nAll) {
+            const allBtn = el('button', 'ic-btn sm', `含加密 (${totNode})`);
+            allBtn.type = 'button';
+            allBtn.onclick = () => { plainOnly = false; msgLimit = compact ? 40 : 100; paintFeed(); };
+            acts.appendChild(allBtn);
+          }
           if (m.aid && ST.served) {
             const openBtn = el('button', 'ic-btn sm primary', '打开对话');
             openBtn.type = 'button';
@@ -1807,9 +1938,9 @@
 
           const dirBar = el('div', 'sw-dirs');
           for (const [k, label, cls] of [
-            ['all', `全部往来 (${nAll})`, ''],
-            ['out', `发出 ↑ (${nOut})`, ' dir-out'],
-            ['in', `收到 ↓ (${nIn})`, ' dir-in'],
+            ['all', `全部对话 (${nAll})`, ''],
+            ['out', `发出 (${nOut})`, ' dir-out'],
+            ['in', `收到 (${nIn})`, ' dir-in'],
           ]) {
             const db = el('button', 'sw-tag' + cls + (msgDir === k ? ' on' : ''), label);
             db.type = 'button';
@@ -1935,8 +2066,24 @@
           who.append(el('i'), el('b', null, fromName));
           mh.appendChild(who);
           if (msg.to?.length) {
-            mh.appendChild(el('span', 'sw-to', '→ ' + msg.to.map(x => nameOf.get(x) || x).join(', ')));
+            const toSpan = el('span', 'sw-to');
+            toSpan.appendChild(document.createTextNode('→ '));
+            msg.to.forEach((x, idxTo) => {
+              if (idxTo > 0) toSpan.appendChild(document.createTextNode(', '));
+              const tName = nameOf.get(x) || x, tAid = aidOf.get(x);
+              if (tAid && ST.served) {
+                const ta = el('a', null, tName);
+                ta.href = '/agent/' + encodeURIComponent(tAid);
+                ta.dataset.agent = tAid;
+                toSpan.appendChild(ta);
+              } else {
+                toSpan.appendChild(document.createTextNode(tName));
+              }
+            });
+            mh.appendChild(toSpan);
           }
+          if (dirCls === ' dir-out') mh.appendChild(el('span', 'sw-dir out', '发出'));
+          else if (dirCls === ' dir-in') mh.appendChild(el('span', 'sw-dir in', '收到'));
           if (msg.msg_type === 'FINAL_ANSWER') mh.appendChild(el('span', 'sw-kind', '最终汇报'));
           else if (msg.msg_type === 'NEW_TASK') mh.appendChild(el('span', 'sw-kind muted', '任务指派'));
           if (msg.seq) mh.appendChild(el('span', 'sw-seq', `#${msg.seq}`));

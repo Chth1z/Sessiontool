@@ -92,19 +92,35 @@ def prompt_blocks(prompt):
     return ([['text', text]] if text else []) + blocks, text
 
 
+def _coerce_plan_val(val):
+    """兼容 MCP 参数把数组/数字/布尔序列化成 JSON 字符串的情况（如 done='[1, 2]'、start='3'）。"""
+    if isinstance(val, str):
+        s = val.strip()
+        if (s.startswith('[') and s.endswith(']')) or s.isdigit() or s.lower() in ('true', 'false'):
+            try:
+                return json.loads(s)
+            except ValueError:
+                pass
+        if s.lower() == 'true':
+            return True
+        if s.lower() == 'false':
+            return False
+    return val
+
+
 def describe_tool(name, inp):
     """为 Claude Code / 桌面应用的常见与新版内置工具提取一行可读提示。"""
     if not isinstance(inp, dict):
         return tool_hint(inp)
     first = compact_line
     if name in ('mcp__ccd_turn__update_plan', 'update_plan'):
-        for k in ('start', 'scope'):
-            v = inp.get(k)
-            if isinstance(v, str) and v.strip():
-                return first(v)
-        items = inp.get('items')
+        sc = inp.get('scope')
+        if isinstance(sc, str) and sc.strip():
+            return first(sc)
+        items = _coerce_plan_val(inp.get('items'))
         if isinstance(items, list) and items:
-            doing = [x.get('title') or x.get('step') or x.get('label') for x in items
+            item_lbl = lambda x: (x.get('content') or x.get('title') or x.get('step') or x.get('label') or x.get('text'))
+            doing = [item_lbl(x) for x in items
                      if isinstance(x, dict) and x.get('status') in ('in_progress', 'active')]
             pick = next((x for x in doing if isinstance(x, str) and x.strip()), None)
             if pick:
@@ -113,14 +129,37 @@ def describe_tool(name, inp):
             if isinstance(first_item, str) and first_item.strip():
                 return first(first_item)
             if isinstance(first_item, dict):
-                lbl = first_item.get('title') or first_item.get('step') or first_item.get('label')
+                lbl = item_lbl(first_item)
                 if isinstance(lbl, str) and lbl.strip():
                     return first(lbl)
             return '%d 步' % len(items)
-        if inp.get('done'):
-            return first('完成 ' + str(inp['done']))
-        if inp.get('advance'):
-            return first('推进 ' + str(inp['advance']))
+
+        def fmt_ref(val):
+            if isinstance(val, int) and not isinstance(val, bool):
+                return '#%d' % val
+            if isinstance(val, str) and val.strip():
+                s = val.strip()
+                return ('#%s' % s) if s.isdigit() else first(s)
+            if isinstance(val, list):
+                return ', '.join(r for x in val if (r := fmt_ref(x)))
+            return ''
+
+        step_bits = []
+        done_ref = fmt_ref(_coerce_plan_val(inp.get('done')))
+        if done_ref:
+            step_bits.append('完成 ' + done_ref)
+        raw_st = _coerce_plan_val(inp.get('start'))
+        if isinstance(raw_st, int) and not isinstance(raw_st, bool):
+            step_bits.append('开始 #%d' % raw_st)
+        elif isinstance(raw_st, str) and raw_st.strip():
+            step_bits.append(('开始 ' + first(raw_st)) if step_bits else first(raw_st))
+        raw_adv = _coerce_plan_val(inp.get('advance'))
+        if raw_adv is True:
+            step_bits.append('推进下一步')
+        elif isinstance(raw_adv, str) and raw_adv.strip():
+            step_bits.append('推进 ' + first(raw_adv))
+        if step_bits:
+            return first(' · '.join(step_bits))
     if name == 'mcp__ccd_turn__wrap_up':
         for k in ('recap', 'ask', 'blocked'):
             v = inp.get(k)
@@ -263,24 +302,54 @@ def parse_record(d, sidechain=False):
                         if p_items:
                             extra_blk['plan'] = {'op': 'set', 'items': p_items}
                     elif name in ('mcp__ccd_turn__update_plan', 'update_plan'):
-                        raw_items = inp.get('items')
+                        raw_items = _coerce_plan_val(inp.get('items'))
+                        p_items = []
                         if isinstance(raw_items, list) and raw_items:
-                            p_items = []
                             for x in raw_items:
                                 if isinstance(x, str) and x.strip():
                                     p_items.append([compact_line(x, 160), 'pending'])
                                 elif isinstance(x, dict):
-                                    lbl = compact_line(x.get('title') or x.get('step') or x.get('label') or '', 160)
+                                    lbl = compact_line(
+                                        x.get('content') or x.get('title') or x.get('step') or x.get('label') or x.get('text') or '',
+                                        160,
+                                    )
                                     if lbl:
                                         p_items.append([lbl, norm_plan_status(x.get('status'))])
-                            if p_items:
-                                extra_blk['plan'] = {'op': 'set', 'title': compact_line(inp.get('scope') or '', 80), 'items': p_items}
-                        elif inp.get('done') or inp.get('start') or inp.get('advance'):
-                            extra_blk['plan'] = {
-                                'op': 'step',
-                                'done': inp.get('done'),
-                                'start': compact_line(inp.get('start') or inp.get('advance') or '', 160),
-                            }
+                        if p_items:
+                            plan_obj = {'op': 'set', 'items': p_items}
+                            sc = compact_line(inp.get('scope') or '', 80)
+                            if sc:
+                                plan_obj['title'] = sc
+                            extra_blk['plan'] = plan_obj
+                        else:
+                            step_obj = {'op': 'step'}
+                            raw_done = _coerce_plan_val(inp.get('done'))
+                            if isinstance(raw_done, int) and not isinstance(raw_done, bool):
+                                step_obj['done'] = [raw_done]
+                            elif isinstance(raw_done, str) and raw_done.strip():
+                                step_obj['done'] = [compact_line(raw_done, 160)]
+                            elif isinstance(raw_done, list):
+                                d_clean = []
+                                for dv in raw_done:
+                                    dv = _coerce_plan_val(dv)
+                                    if isinstance(dv, int) and not isinstance(dv, bool):
+                                        d_clean.append(dv)
+                                    elif isinstance(dv, str) and dv.strip():
+                                        d_clean.append(compact_line(dv, 160))
+                                if d_clean:
+                                    step_obj['done'] = d_clean
+                            raw_start = _coerce_plan_val(inp.get('start'))
+                            if isinstance(raw_start, int) and not isinstance(raw_start, bool):
+                                step_obj['start'] = raw_start
+                            elif isinstance(raw_start, str) and raw_start.strip():
+                                step_obj['start'] = compact_line(raw_start, 160)
+                            raw_adv = _coerce_plan_val(inp.get('advance'))
+                            if raw_adv is True:
+                                step_obj['advance'] = True
+                            elif isinstance(raw_adv, str) and raw_adv.strip():
+                                step_obj['advance'] = compact_line(raw_adv, 160)
+                            if len(step_obj) > 1:
+                                extra_blk['plan'] = step_obj
                     elif name == 'TaskCreate':
                         subj = compact_line(inp.get('subject') or inp.get('title') or inp.get('activeForm') or inp.get('description') or '', 160)
                         if subj:
