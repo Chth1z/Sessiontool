@@ -2,14 +2,18 @@
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import threading
+import unicodedata
 import urllib.request
 import webbrowser
 
 from . import __version__
 from .export import export_to
-from .render import fmt, money
+from .index import Index
+from .providers import PROVIDER_KEYS
+from .render import bytes_fmt, fmt, money
 from .server import App, make_server
 from .sources import Sources
 
@@ -20,10 +24,33 @@ def progress(i, n, path, size):
     print('  [%d/%d] 读取 %s（%.1f MB）' % (i, n, os.path.basename(path)[:8], size / 1048576), flush=True)
 
 
+def _char_width(ch):
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+
+
+def _fit_col(s, width, right=False):
+    """按终端显示宽度截断并补齐空格，使中英文混排的列严格垂直对齐。"""
+    s = (s or '').replace('\r', ' ').replace('\n', ' ')
+    out, used = [], 0
+    for ch in s:
+        w = _char_width(ch)
+        if used + w > width:
+            break
+        out.append(ch)
+        used += w
+    txt = ''.join(out)
+    pad = ' ' * max(0, width - used)
+    return (pad + txt) if right else (txt + pad)
+
+
 def open_app(args):
     app = App(Sources(root=args.root, home=args.home, codex=args.codex, gemini=args.gemini))
     if not (os.path.isdir(app.sources.root) or os.path.isdir(app.sources.codex) or app.sources.gemini_dirs()):
-        sys.exit('找不到会话记录目录：%s' % app.sources.root)
+        app.index.close_all()
+        sys.exit('找不到任何会话记录目录（已检查 Claude：%s，Codex：%s，Gemini：%s）'
+                 % (app.sources.root, app.sources.codex, app.sources.gemini))
     if not app.index.files():
         print('首次运行，正在建立索引（记录越多越久，之后只读新增内容）…')
     app.catalog.refresh(progress, force=True)
@@ -68,42 +95,71 @@ def cmd_serve(args):
 
 def cmd_list(args):
     app = open_app(args)
-    for s, c, depth, _ in app.entries():
-        flags = ''.join(t for t, on in (('[复刻]', s.parent), ('[归档]', s.archived)) if on)
-        who = (app.catalog.account(s) or {}).get('name', '')
-        print('%-10s %-6s %s  %3d 问  %6.1f MB  %9s  %-14s %-14s %s%s %s' % (
-            s.page, s.src, fmt(c['last']), c['n_user'], s.size / 1048576, money(c['usage']['cost']), who[:14], s.proj[:14],
-            '  ' * depth, c['title'], flags))
+    try:
+        entries = app.entries()
+        if getattr(args, 'src', None):
+            entries = [e for e in entries if e[0].src == args.src]
+        limit = getattr(args, 'limit', 0) or 0
+        if limit > 0:
+            entries = entries[:limit]
+        for s, c, depth, _ in entries:
+            flags = ''.join(t for t, on in (('[复刻]', s.parent), ('[归档]', s.archived)) if on)
+            who = (app.catalog.account(s) or {}).get('name', '')
+            tail = (' ' + flags) if flags else ''
+            print('%-10s %-6s %-16s  %4d 问  %9s  %9s  %s %s %s%s%s' % (
+                s.page, s.src, fmt(c['last']), c['n_user'], bytes_fmt(s.size), money(c['usage']['cost']),
+                _fit_col(who, 14), _fit_col(s.proj, 14), '  ' * depth, c['title'], tail))
+    finally:
+        app.index.close_all()
 
 
 def cmd_export(args):
     app = open_app(args)
-    cat = app.catalog
-    if args.all:
-        targets = cat.sessions
-    else:
-        if not args.session:
-            sys.exit('请给出会话编号或标题片段，或者用 --all 导出全部。')
-        targets = cat.find(args.session)
-        if not targets:
-            sys.exit('没有匹配「%s」的会话，用 list 查看全部。' % args.session)
-        if len(targets) > 1:
-            print('匹配到多个会话，请用编号指定：')
-            for s in targets:
-                print('  %-10s %s' % (s.page, cat.summary(s)['title']))
-            sys.exit(1)
-    for s in targets:
-        print(export_to(cat, s, args.out, args.format, args.images))
+    try:
+        cat = app.catalog
+        if args.all:
+            targets = cat.sessions
+        else:
+            if not args.session:
+                sys.exit('请给出会话编号或标题片段，或者用 --all 导出全部。')
+            targets = cat.find(args.session)
+            if not targets:
+                sys.exit('没有匹配「%s」的会话，用 list 查看全部。' % args.session)
+            if len(targets) > 1:
+                print('匹配到多个会话，请用编号指定：')
+                for s in targets:
+                    print('  %-10s %s' % (s.page, cat.summary(s)['title']))
+                sys.exit(1)
+        for s in targets:
+            print(export_to(cat, s, args.out, args.format, args.images))
+    finally:
+        app.index.close_all()
 
 
 def cmd_reindex(args):
     sources = Sources(root=args.root, home=args.home, codex=args.codex, gemini=args.gemini)
-    for name in ('index.db', 'index.db-wal', 'index.db-shm'):
-        path = os.path.join(sources.home, name)
-        if os.path.exists(path):
-            os.remove(path)
+    db_path = os.path.join(sources.home, 'index.db')
+    if os.path.exists(db_path):
+        idx = None
+        try:
+            idx = Index(sources)
+            idx.reset()
+        except sqlite3.DatabaseError:
+            if idx is not None:
+                idx.close_all()
+                idx = None
+            for name in ('index.db', 'index.db-wal', 'index.db-shm'):
+                path = os.path.join(sources.home, name)
+                if os.path.exists(path):
+                    os.remove(path)
+        finally:
+            if idx is not None:
+                idx.close_all()
     app = open_app(args)
-    print('索引已重建：%d 个会话。' % len(app.catalog.sessions))
+    try:
+        print('索引已重建：%d 个会话。' % len(app.catalog.sessions))
+    finally:
+        app.index.close_all()
 
 
 def main(argv=None):
@@ -120,7 +176,9 @@ def main(argv=None):
     p = sub.add_parser('serve', help='启动本地网页并打开浏览器（默认）')
     p.add_argument('--port', type=int, default=DEFAULT_PORT)
     p.add_argument('--no-browser', action='store_true', help='不自动打开浏览器')
-    sub.add_parser('list', help='列出全部会话')
+    p = sub.add_parser('list', help='列出全部会话')
+    p.add_argument('--src', choices=PROVIDER_KEYS, help='只列出指定来源（claude / codex / gemini）')
+    p.add_argument('-n', '--limit', type=int, default=0, help='最多列出前 N 条会话')
     p = sub.add_parser('export', help='把会话导出成单个 HTML 或 Markdown 文件')
     p.add_argument('session', nargs='?', help='会话编号（list 的第一列）或标题片段')
     p.add_argument('--all', action='store_true', help='导出全部会话')

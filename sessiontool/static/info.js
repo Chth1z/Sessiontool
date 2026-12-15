@@ -207,6 +207,40 @@
     w.appendChild(el('pre', cls, text));
     return w;
   };
+  const renderDiff = d => {
+    const box = el('div', 'diff'), hd = el('div', 'diff-h'), st = el('span', 'diff-s');
+    const pathEl = el('span', 'diff-p', d.path || '变更');
+    pathEl.title = d.path || '';
+    if (d.op === 'add') st.appendChild(el('span', 'badge', '新增'));
+    else if (d.op === 'delete') st.appendChild(el('span', 'badge err', '删除'));
+    if (d.added) st.appendChild(el('b', 'da', '+' + d.added));
+    if (d.removed) st.appendChild(el('b', 'dr', '-' + d.removed));
+    const rawLines = (d.lines || []).map(([k, txt]) => (k === '@' ? txt : `${k}${txt}`)).join('\n');
+    if (rawLines) {
+      const cp = ibtn('copy', '复制 Diff', 'sm');
+      cp.dataset.copy = rawLines;
+      cp.dataset.copied = ' Diff';
+      st.appendChild(cp);
+    }
+    hd.append(pathEl, st);
+    const lines = d.lines || [];
+    const hasLn = lines.some(([, , o, n]) => (o != null && o !== '') || (n != null && n !== ''));
+    if (!hasLn) box.classList.add('no-ln');
+    const bodyEl = el('div', 'diff-b');
+    for (const [k, txt, oldNo, newNo] of lines) {
+      const cls = k === '+' ? 'dl dl-add' : k === '-' ? 'dl dl-del' : k === '@' ? 'dl dl-hunk' : 'dl dl-ctx';
+      const row = el('div', cls);
+      row.append(
+        el('span', 'dn', oldNo != null ? String(oldNo) : ''),
+        el('span', 'dn', newNo != null ? String(newNo) : ''),
+        el('span', 'ds', k === '@' ? '' : k),
+        el('code', null, txt),
+      );
+      bodyEl.appendChild(row);
+    }
+    box.append(hd, bodyEl);
+    return box;
+  };
   const fillTool = async d => {
     if (d.dataset.done || !d.dataset.u) return;
     d.dataset.done = '1';
@@ -216,10 +250,14 @@
     try {
       const j = await ST.fetchJSON(d.dataset.u);
       tc.textContent = '';
+      const skipKeys = new Set(j.diff_keys || []);
+      if (j.diffs?.length) {
+        for (const df of j.diffs) tc.appendChild(renderDiff(df));
+      }
       const inp = j.input;
       if (inp && typeof inp === 'object' && !Array.isArray(inp)) {
         for (const [k, v] of Object.entries(inp)) {
-          if (v == null) continue;
+          if (v == null || skipKeys.has(k)) continue;
           const s = typeof v === 'string' ? v : JSON.stringify(v, null, 2);
           if (s.length < 90 && !s.includes('\n')) {
             const row = el('div', 'kv');
@@ -229,7 +267,7 @@
             tc.append(el('div', 'k', k), codeBox(s));
           }
         }
-      } else if (inp != null) {
+      } else if (inp != null && !j.diffs?.length) {
         tc.appendChild(codeBox(JSON.stringify(inp, null, 2)));
       }
       if (j.result == null) {
@@ -300,10 +338,15 @@
 
   /* ================= 会话内嵌子代理阅读抽屉与筛选 ================= */
 
-  let agentStack = [], agentCtrl = null, agentView = 'full';
+  let agentStack = [], agentCtrl = null, agentView = 'full', agentLiveState = '', agentLiveId = '';
 
-  const paintAgentDrawer = (b, j, aid) => {
+  const paintAgentDrawer = (b, j, aid, preserveScroll) => {
     if (!b.isConnected) return;
+    if (preserveScroll && $('details.tool[open]', b)) return;
+    const prevTop = preserveScroll ? b.scrollTop : 0;
+    const wasAtEnd = preserveScroll && (b.scrollTop + b.clientHeight >= b.scrollHeight - 80);
+    agentLiveId = aid;
+    agentLiveState = j.state || '';
     b.textContent = '';
     const h2 = b.closest('.drawer')?.querySelector('header h2');
     if (h2) h2.textContent = j.title || ('子代理：' + aid.slice(0, 8));
@@ -400,20 +443,28 @@
     flow.innerHTML = j.html || '<p class="empty">暂无对话记录。</p>';
     setAgView(agentView);
     b.appendChild(flow);
-    b.scrollTop = 0;
+    b.scrollTop = wasAtEnd ? b.scrollHeight : prevTop;
   };
 
-  const loadAgentInto = async (b, aid, fresh) => {
+  const loadAgentInto = async (b, aid, fresh, quiet) => {
     agentCtrl?.abort();
     agentCtrl = new AbortController();
-    b.textContent = '';
-    b.appendChild(el('div', 'shimmer'));
+    if (!quiet) {
+      b.textContent = '';
+      b.appendChild(el('div', 'shimmer'));
+    }
     try {
       const j = await ST.fetchJSON(`/api/agent?id=${encodeURIComponent(aid)}${fresh ? '&fresh=1' : ''}`, { signal: agentCtrl.signal });
-      paintAgentDrawer(b, j, aid);
+      paintAgentDrawer(b, j, aid, !!quiet);
     } catch (err) {
       if (err?.name === 'AbortError') return;
-      if (b.isConnected) b.textContent = '读取子代理失败：本地服务没有响应。';
+      if (!quiet && b.isConnected) b.textContent = '读取子代理失败：本地服务没有响应。';
+    }
+  };
+  ST.onLiveChange = () => {
+    const b = $('.drawer.agent-drawer .dbody');
+    if (b?.isConnected && agentLiveId && agentLiveState === 'running') {
+      loadAgentInto(b, agentLiveId, false, true);
     }
   };
 

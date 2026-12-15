@@ -22,7 +22,7 @@
   const blockCache = new Map();     // bi -> { html, bytes, k, a, h }
   const inflight = new Map();       // bi -> Promise
   const MAX_CACHE = 80, MAX_MOUNTED = 20, MAX_MOUNTED_BYTES = 1500000;
-  let toolsExpanded = false, jumping = false, jumpSeq = 0;
+  let toolsExpanded = false, thinkFolded = ST.store('think-fold') === '1', jumping = false, jumpSeq = 0;
 
   const cachePut = (bi, rec) => {
     if (blockCache.has(bi)) blockCache.delete(bi);
@@ -91,6 +91,9 @@
             ST.hydrate?.(x);
             x.open = true;
           }
+        }
+        if (thinkFolded) {
+          for (const x of $$('details.think', parsed)) x.open = false;
         }
         ST.awaitImages(parsed);
         flow.replaceChild(parsed, old);
@@ -321,7 +324,7 @@
     const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT), nodes = [];
     let n;
     while ((n = walker.nextNode())) {
-      if (n.parentNode.tagName !== 'MARK') {
+      if (n.parentNode.tagName !== 'MARK' && !n.parentNode.closest?.('.dn, .ds')) {
         re.lastIndex = 0;
         if (re.test(n.nodeValue)) nodes.push(n);
       }
@@ -356,7 +359,7 @@
     const uniq = Array.from(new Set(words)).sort((a, b) => b.length - a.length);
     const re = new RegExp(uniq.map(escRe).join('|'), 'gi');
     const skipSel = view === 'result'
-      ? 'details.steps, .step, details.tools, details.think, details.sys'
+      ? 'details.steps, .step, details.tools, details.think, details.sys, details.branch, details.fold'
       : 'details.tools, details.think, details.sys';
     for (const scope of $$('main .msg .body, main .step > .body, main .sent, main details.fold > .body, main details.tool[open] > .tc')) {
       if (marksCapped) break;
@@ -600,6 +603,51 @@
   };
 
   ST.actions.info = () => ST.openInfo(page);
+  let navScrim = null;
+  const syncTocBtn = open => {
+    const b = $('[data-act="toc"]');
+    if (b) b.setAttribute('aria-expanded', open ? 'true' : 'false');
+  };
+  const closeNavDrawer = () => {
+    if (!navEl?.classList.contains('open')) return;
+    navEl.classList.remove('open');
+    syncTocBtn(false);
+    if (navScrim) {
+      const s = navScrim;
+      navScrim = null;
+      s.classList.remove('in');
+      setTimeout(() => s.remove(), 200);
+    }
+  };
+  ST.onBeforeLayer = closeNavDrawer;
+  ST.actions.toc = () => {
+    if (!navEl) return;
+    if (navEl.classList.contains('open')) { closeNavDrawer(); return; }
+    navScrim = el('div', 'nav-scrim');
+    navScrim.onclick = closeNavDrawer;
+    body.appendChild(navScrim);
+    navEl.classList.add('open');
+    syncTocBtn(true);
+    requestAnimationFrame(() => navScrim?.classList.add('in'));
+    const curA = $('nav .toc a.on');
+    if (curA) scrollTocTo(curA);
+  };
+  const syncThinkBtn = () => {
+    const btn = $('[data-act="thinks"]');
+    if (btn) btn.textContent = thinkFolded ? '展开全部思考' : '折叠全部思考';
+  };
+  ST.actions.thinks = b => {
+    thinkFolded = !thinkFolded;
+    ST.store('think-fold', thinkFolded ? '1' : '0');
+    if (!thinkFolded && view !== 'full') setView('full', true);
+    ST.bulk(() => {
+      for (const d of $$('details.think', flow)) d.open = !thinkFolded;
+    });
+    syncThinkBtn();
+    const m = b?.closest('details');
+    if (m) m.open = false;
+    syncProgress();
+  };
   ST.actions.top = () => {
     if (!isChunked) { smoothScrollTo(0, true); return; }
     const seq = ++jumpSeq;
@@ -635,11 +683,11 @@
     if (tocEl) tocEl.scrollTop = 0;
   };
   ST.actions.tools = b => {
-    const all = $$('details.tools'), open = isChunked ? !toolsExpanded : !all.some(x => x.open);
+    const all = $$('details.tools', flow), open = isChunked ? !toolsExpanded : !all.some(x => x.open);
     toolsExpanded = open;
     if (open && view !== 'full') setView('full', true);
     ST.bulk(() => {
-      if (open) for (const d of $$('details.steps')) d.open = true;
+      if (open) for (const d of $$('details.steps', flow)) d.open = true;
       for (const x of all) {
         if (open) ST.hydrate?.(x);
         x.open = open;
@@ -875,6 +923,7 @@
     const h = decodeURIComponent(href.slice(1));
     if (!isChunked && !findAnchorTarget(h)) return;
     e.preventDefault();
+    if (a.closest('.layout > nav')) closeNavDrawer();
     if (location.hash !== href) history.pushState(null, '', href);
     jump(true);
   });
@@ -924,14 +973,34 @@
     const news = ST.parse(j.blocks.join('\n')), end = atEnd();
     const removedTurns = countTurns(olds.slice(j.start)), addedTurns = countTurns(news);
     keepPlace(() => {
-      const head = $('main .head'), filesOpen = !!$('.files[open]', head), nhead = ST.parse(j.head)[0];
+      const head = $('main .head'), nhead = ST.parse(j.head)[0];
+      const filesOpen = !!$('.files:not(.subagents)[open]', head);
+      const subsOpen = !!$('.files.subagents[open]', head);
+      const subFilter = $('.sub-filter', head)?.value || '';
       head.replaceWith(nhead);
-      if (filesOpen && $('.files', nhead)) $('.files', nhead).open = true;
+      if (filesOpen && $('.files:not(.subagents)', nhead)) $('.files:not(.subagents)', nhead).open = true;
+      if (subsOpen && $('.files.subagents', nhead)) $('.files.subagents', nhead).open = true;
+      if (subFilter) {
+        const sf = $('.sub-filter', nhead);
+        if (sf) { sf.value = subFilter; sf.dispatchEvent(new Event('input', { bubbles: true })); }
+      }
       news.forEach((n, k) => {
         const o = olds[j.start + k];
         n.dataset.bi = String(j.start + k);
+        if (isSlot(n)) {
+          if (o && o.dataset.k === n.dataset.k && o.dataset.mh) {
+            n.dataset.mh = o.dataset.mh;
+            n.dataset.mv = o.dataset.mv || '';
+          }
+          n.style.minHeight = defaultSlotHeight(n, view) + 'px';
+          return;
+        }
         n.dataset.bytes = String((j.blocks[k] || '').length);
-        if (o) keepOpen(o, n); else n.classList.add('new');
+        if (o && !isSlot(o)) keepOpen(o, n);
+        else {
+          if (thinkFolded) for (const x of $$('details.think', n)) x.open = false;
+          if (!o && !j.sparse) n.classList.add('new');
+        }
       });
       ST.bulk(() => {
         for (let i = j.start; i < olds.length; i++) olds[i].remove();
@@ -969,10 +1038,17 @@
     location.href = u.toString();
   };
   ST.setPull(async fresh => {
+    const ch = Array.from(flow.children);
+    const payload = { page, keys: ch.map(n => n.dataset.k || '') };
+    if (isChunked) {
+      payload.chunked = true;
+      payload.mounted = [];
+      ch.forEach((n, idx) => { if (!isSlot(n)) payload.mounted.push(idx); });
+    }
     const j = await ST.fetchJSON('/api/blocks' + (fresh ? '?fresh=1' : ''), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ page, keys: Array.from(flow.children, n => n.dataset.k || '') }),
+      body: JSON.stringify(payload),
     });
     return apply(j, fresh);
   });
@@ -986,6 +1062,10 @@
   let ready = false, userMoved = false;
   const savePosLater = ST.debounce(savePos, 140), spyLater = ST.debounce(() => spy(true), 45);
   setView(ST.store('view') || 'full', false);
+  if (thinkFolded) {
+    ST.bulk(() => { for (const d of $$('details.think', flow)) d.open = false; });
+  }
+  syncThinkBtn();
   renderToc();
   collect();
 
@@ -1019,11 +1099,19 @@
     savePosLater();
     if (isChunked) syncWindowLater();
   });
-  window.addEventListener('resize', ST.debounce(() => { syncProgress(); if (isChunked) syncWindow(); }, 120));
+  window.addEventListener('resize', ST.debounce(() => {
+    if (window.innerWidth > 1020) closeNavDrawer();
+    syncProgress();
+    if (isChunked) syncWindow();
+  }, 120));
   window.addEventListener('pagehide', () => { if (userMoved) savePos(); });
   document.addEventListener('visibilitychange', () => { if (document.hidden && userMoved) savePos(); });
 
   document.addEventListener('keydown', e => {
+    if (navEl?.classList.contains('open')) {
+      if (e.key === 'Escape') closeNavDrawer();
+      return;
+    }
     if (ST.hasModal() || ST.typing(e) || e.ctrlKey || e.metaKey || e.altKey) return;
     const k = e.key;
     if (k === 'j') step(1);

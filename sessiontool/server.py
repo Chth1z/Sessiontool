@@ -8,6 +8,7 @@ import gzip
 import html as html_mod
 import json
 import re
+import sys
 import threading
 import time
 import traceback
@@ -34,6 +35,7 @@ STATIC_TYPES = {
 }
 COMPRESS_TYPES = ('text/', 'application/json', 'image/svg+xml')
 LOCAL_HOSTS = ('127.0.0.1', 'localhost', '[::1]')
+PAGE_CACHE_BYTES = 128 * 1024 * 1024
 RANGES = (0, 7, 30, 90, 365)
 SOURCES = providers.PROVIDER_KEYS
 SYNCED_RE = re.compile(r'<time id="synced">[^<]*</time>')
@@ -42,7 +44,71 @@ _THINK_RE = re.compile(r'<details class="fold think"[^>]*>.*?</details>', re.S)
 _TOOLS_RE = re.compile(r'<details class="tools">.*?</details>', re.S)
 _SYS_RE = re.compile(r'<details class="fold sys">.*?</details>', re.S)
 _MSG_RE = re.compile(r'<section class="msg\b.*?</section>', re.S)
+_DETAILS_TAG_RE = re.compile(r'<details\b[^>]*>|</details>', re.I)
 _TAG_RE = re.compile(r'<[^>]+>')
+
+
+def _extract_host(netloc):
+    s = (netloc or '').strip().lower()
+    if not s:
+        return ''
+    if s.startswith('['):
+        end = s.find(']')
+        if end < 0:
+            return ''
+        rest = s[end + 1:]
+        if rest and not (rest.startswith(':') and rest[1:].isdigit()):
+            return ''
+        return s[:end + 1]
+    if ':' in s:
+        host, port = s.rsplit(':', 1)
+        return host if port.isdigit() else ''
+    return s
+
+
+def _valid_origin(origin):
+    if origin is None:
+        return True
+    u = urlsplit(origin.strip())
+    return (u.scheme.lower() in ('http', 'https')
+            and _extract_host(u.netloc) in LOCAL_HOSTS
+            and u.path in ('', '/')
+            and not (u.query or u.fragment))
+
+
+def _strip_branch_details(s):
+    marker = '<details class="fold branch"'
+    if marker not in s:
+        return s
+    out, pos = [], 0
+    while True:
+        start = s.find(marker, pos)
+        if start < 0:
+            out.append(s[pos:])
+            break
+        out.append(s[pos:start])
+        depth, end = 0, len(s)
+        for m in _DETAILS_TAG_RE.finditer(s, start):
+            if m.group(0).startswith('</'):
+                depth -= 1
+                if depth <= 0:
+                    end = m.end()
+                    break
+            else:
+                depth += 1
+        pos = end
+    return ''.join(out)
+
+
+def _view_bytes(v):
+    n = v.get('_mem_bytes')
+    if n is None:
+        n = (len(v.get('top') or '') + len(v.get('head') or '') + len(v.get('toc') or '')
+             + sum(len(b) for b in (v.get('blocks') or ())))
+        v['_mem_bytes'] = n
+    raw = v.get('_html_raw')
+    gz = v.get('_html_gz')
+    return n + (len(raw) if raw else 0) + (len(gz) if gz else 0)
 
 
 def _find_anchor_block(v, anchor):
@@ -73,7 +139,7 @@ def _find_matching_blocks(v, terms, view):
         texts = []
         for b in v['blocks']:
             if view == 'result':
-                raw = ' '.join(_MSG_RE.findall(b))
+                raw = ' '.join(_MSG_RE.findall(_strip_branch_details(b)))
             else:
                 raw = _TPL_RE.sub('', b)
                 raw = _TOOLS_RE.sub('', raw)
@@ -82,10 +148,7 @@ def _find_matching_blocks(v, terms, view):
                     raw = _THINK_RE.sub('', raw)
             texts.append(html_mod.unescape(_TAG_RE.sub(' ', raw)).lower() if raw else '')
         fcache[view] = texts
-    both = [i for i, txt in enumerate(texts) if txt and all(t in txt for t in terms)]
-    if both or len(terms) <= 1:
-        return both
-    return [i for i, txt in enumerate(texts) if txt and any(t in txt for t in terms)]
+    return [i for i, txt in enumerate(texts) if txt and all(t in txt for t in terms)]
 
 
 class App:
@@ -94,6 +157,7 @@ class App:
         self.index = Index(sources)
         self.catalog = Catalog(self.index)
         self.pages, self.figures, self._index_cache, self._stats_cache = _LRU(24), _LRU(32), None, None
+        self.page_budget = PAGE_CACHE_BYTES
         self._cache_lock = threading.Lock()
         self.version = 0                    # 每发现一次变化加一，等着的事件流据此醒来
         self.cond = threading.Condition()
@@ -179,6 +243,12 @@ class App:
             self._index_cache = (hit[0], hit[1], hit[2], raw, gz)
         return raw, gz
 
+    def _trim_pages(self):
+        total = sum(_view_bytes(entry[1]) for entry in self.pages.values())
+        while len(self.pages) > 1 and total > self.page_budget:
+            _, (_, evicted) = self.pages.popitem(last=False)
+            total -= _view_bytes(evicted)
+
     def view(self, s):
         """会话页的各部分（标题区、对话的各块、目录、详情），先比对轻量结构指纹，命中时跳过 cat.info 与 JSON 序列化。"""
         cat = self.catalog
@@ -197,6 +267,7 @@ class App:
                                 parent, state, info=info, cache=prev_cache)
         with self._cache_lock:
             self.pages.put_lru(s.id, (key, v))
+            self._trim_pages()
         return v
 
     def session_html(self, s):
@@ -212,6 +283,8 @@ class App:
         gz = gzip.compress(raw, compresslevel=5) if len(raw) >= 1024 else None
         v['_html_raw'] = raw
         v['_html_gz'] = gz
+        with self._cache_lock:
+            self._trim_pages()
         return raw, gz
 
     def stats_response(self):
@@ -276,6 +349,9 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(body, str):
             body = body.encode('utf-8')
         headers = dict(extra or {})
+        if status >= 400 and (self.command == 'POST' or status in (400, 403, 413, 500)):
+            self.close_connection = True
+            headers.setdefault('Connection', 'close')
         if status == 200 and self._accepts_gzip() and ctype.startswith(COMPRESS_TYPES):
             if pre_gzip is not None:
                 body = pre_gzip
@@ -301,9 +377,10 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(json.dumps(obj, ensure_ascii=False, separators=(',', ':')), 'application/json; charset=utf-8', status)
 
     def handle_safely(self, route):
-        # 只接受发往本机地址的请求，防止别的网站借 DNS 重绑定读取会话内容
-        host = (self.headers.get('Host') or '').rsplit(':', 1)[0]
-        if host not in LOCAL_HOSTS:
+        # 只接受发往本机地址的请求，防止别的网站借 DNS 重绑定或跨站表单读取/探测会话内容
+        if _extract_host(self.headers.get('Host')) not in LOCAL_HOSTS:
+            return self.reply('Forbidden', 'text/plain; charset=utf-8', 403)
+        if self.command == 'POST' and not _valid_origin(self.headers.get('Origin')):
             return self.reply('Forbidden', 'text/plain; charset=utf-8', 403)
         try:
             route()
@@ -475,25 +552,54 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if url.path != '/api/blocks':
             return self.not_found()
-        app.refresh(force=parse_qs(url.query).get('fresh') == ['1'])
-        n = int(self.headers.get('Content-Length') or 0)
-        if n > 1 << 20:
+        raw_len = self.headers.get('Content-Length')
+        if raw_len is None:
+            n = 0
+        else:
+            try:
+                n = int(raw_len.strip())
+            except ValueError:
+                return self.reply('无效的请求长度。', 'text/plain; charset=utf-8', 400)
+            if n < 0:
+                return self.reply('无效的请求长度。', 'text/plain; charset=utf-8', 400)
+        if n > (1 << 20):
             return self.reply('请求太大。', 'text/plain; charset=utf-8', 413)
         try:
-            req = json.loads(self.rfile.read(n) or b'{}')
+            req = json.loads(self.rfile.read(n) or b'{}') if n else {}
         except ValueError:
             req = {}
-        s = app.catalog.by_page.get(req.get('page') if isinstance(req, dict) else None)
+        if not isinstance(req, dict):
+            req = {}
+        app.refresh(force=parse_qs(url.query).get('fresh') == ['1'])
+        s = app.catalog.by_page.get(req.get('page'))
         if not s:
             return self.not_found()
-        # 页面报上它现有各块的指纹，从第一个对不上的块起，把后面的都发回去
+        # 页面报上它现有各块的指纹，从第一个对不上的块起，把后面的发回去；分块超长会话未挂载处直接下发轻量占位槽
         v = app.view(s)
+        bks, ks, total = v['blocks'], v['keys'], len(v['blocks'])
         have = req.get('keys') if isinstance(req.get('keys'), list) else []
         i = 0
-        while i < len(have) and i < len(v['keys']) and have[i] == v['keys'][i]:
+        while i < len(have) and i < total and have[i] == ks[i]:
             i += 1
-        self.reply_json({'sig': v['sig'], 'title': v['title'], 'head': v['head'], 'toc': v['toc'], 'info': v['info'],
-                         'start': i, 'blocks': v['blocks'][i:], 'count': len(v['blocks'])})
+        resp = {'sig': v['sig'], 'title': v['title'], 'head': v['head'], 'toc': v['toc'], 'info': v['info'],
+                'start': i, 'count': total}
+        if v.get('chunked') and req.get('chunked') is True and (total - i) > 16:
+            raw_mounted = req.get('mounted') if isinstance(req.get('mounted'), list) else ()
+            mounted = {m for m in raw_mounted if isinstance(m, int) and not isinstance(m, bool)}
+            ancs = v.get('anchors') or ()
+            tail_from = max(0, total - 6)
+            out_blocks = []
+            for bi in range(i, total):
+                if bi in mounted or bi >= tail_from:
+                    out_blocks.append(bks[bi])
+                else:
+                    anc = ancs[bi] if bi < len(ancs) else ''
+                    out_blocks.append(render.slot_html(bi, ks[bi], anc, render._est_block_height(bks[bi])))
+            resp['blocks'] = out_blocks
+            resp['sparse'] = True
+        else:
+            resp['blocks'] = bks[i:]
+        self.reply_json(resp)
 
     def live(self, page):
         """事件流：先报一次当前的内容指纹，之后每有变化报一次；隔一会儿发个注释行，免得连接被当成闲置。"""
@@ -525,12 +631,19 @@ class Handler(BaseHTTPRequestHandler):
             app._live_clients = max(0, app._live_clients - 1)
 
     def not_found(self):
-        self.reply('没有这个页面。', 'text/plain; charset=utf-8', 404)
+        path = unquote(urlsplit(self.path).path)
+        if path == '/api' or path.startswith(('/api/', '/static/', '/img/', '/sent/')) or path == '/local':
+            return self.reply('没有这个页面。', 'text/plain; charset=utf-8', 404)
+        return self.reply(render.not_found_page(), 'text/html; charset=utf-8', 404)
 
 
 class Server(ThreadingHTTPServer):
     allow_reuse_address = False     # Windows 上地址复用会让两个进程同时占住一个端口
     daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionError)):
+            super().handle_error(request, client_address)
 
 
 def make_server(app, port):

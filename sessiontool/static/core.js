@@ -122,7 +122,12 @@
     return `${u.unpriced} 次回复未记录模型，未计入`;
   };
   const pct = (x, digits = 1) => (x == null ? '—' : (x * 100).toFixed(digits) + '%');
-  const bytes = n => (n >= 1073741824 ? (n / 1073741824).toFixed(1) + ' GB' : (n / 1048576).toFixed(1) + ' MB');
+  const bytes = n => {
+    if (n < 1024) return `${n} B`;
+    if (n < 1048576) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB`;
+    if (n < 1073741824) return `${(n / 1048576).toFixed(1)} MB`;
+    return `${(n / 1073741824).toFixed(1)} GB`;
+  };
   const span = (a, b) => {
     const ms = new Date(b) - new Date(a);
     if (!(ms >= 0)) return '';
@@ -329,7 +334,7 @@
   }, true);
   awaitImages(document);
 
-  let box = null, boxList = [], boxAt = 0;
+  let box = null, boxList = [], boxAt = 0, boxFocus = null;
   const showBox = i => {
     boxAt = (i + boxList.length) % boxList.length;
     const im = $('img', box);
@@ -356,41 +361,61 @@
     bar.appendChild(x);
     box.appendChild(bar);
     box.onclick = e => { if (e.target === box || e.target.tagName === 'IMG') closeBox(); };
+    boxFocus = document.activeElement;
     body.appendChild(box);
     showBox(boxList.indexOf(img));
+    x.focus({ preventScroll: true });
   };
   const closeBox = () => {
     if (!box) return;
-    const b = box;
+    const b = box, prev = boxFocus;
     box = null;
+    boxFocus = null;
     b.classList.add('out');
     setTimeout(() => b.remove(), 180);
+    if (prev?.focus && prev.isConnected) prev.focus({ preventScroll: true });
   };
 
-  /* ================= 浮层与通用数据展示块 ================= */
+  /* ================= 浮层（Drawer + Modal 双层并存栈）与通用数据展示块 ================= */
 
-  let layer = null;
-  const closeLayer = () => {
-    if (!layer) return;
-    const l = layer;
-    layer = null;
+  let drawerLayer = null, modalLayer = null;
+  const dismissLayer = l => {
+    if (!l) return;
     l.nodes.forEach(n => n.classList.remove('in'));
     setTimeout(() => l.nodes.forEach(n => n.remove()), 260);
     if (l.focus?.focus && l.focus.isConnected) l.focus.focus();
   };
+  const closeLayer = kind => {
+    if (kind === 'modal' || (!kind && modalLayer)) {
+      const l = modalLayer;
+      modalLayer = null;
+      dismissLayer(l);
+      return;
+    }
+    if (drawerLayer) {
+      const l = drawerLayer;
+      drawerLayer = null;
+      dismissLayer(l);
+    }
+  };
   const openLayer = (cls, title) => {
-    closeLayer();
-    const scrim = el('div', 'scrim'), panel = el('div', cls);
+    ST.onBeforeLayer?.();
+    const isModal = cls.split(/\s+/).includes('modal');
+    if (isModal) closeLayer('modal');
+    else closeLayer('drawer');
+    const scrim = el('div', isModal ? 'scrim modal-scrim' : 'scrim'), panel = el('div', cls);
     panel.setAttribute('role', 'dialog');
     panel.setAttribute('aria-label', title);
     const h = el('header'), x = ibtn('x', '关闭（Esc）');
-    x.onclick = closeLayer;
+    const closeThis = () => closeLayer(isModal ? 'modal' : 'drawer');
+    x.onclick = closeThis;
     h.append(el('h2', null, title), x);
     const content = el('div', 'dbody');
     panel.append(h, content);
-    scrim.onclick = closeLayer;
+    scrim.onclick = closeThis;
     body.append(scrim, panel);
-    layer = { nodes: [scrim, panel], focus: document.activeElement };
+    const rec = { nodes: [scrim, panel], focus: document.activeElement };
+    if (isModal) modalLayer = rec; else drawerLayer = rec;
     requestAnimationFrame(() => { scrim.classList.add('in'); panel.classList.add('in'); });
     x.focus({ preventScroll: true });
     return content;
@@ -535,7 +560,7 @@
     paintLive(liveOn ? 'on' : 'off');
     if (j.sig === body.dataset.sig) return;
     if (body.classList.contains('stats')) body.dataset.sig = j.sig;
-    if (liveOn) { later(); return; }
+    if (liveOn) { ST.onLiveChange?.(j); later(); return; }
     if (!hint) hint = toast('有新的记录', { action: '更新', run: () => { hint = null; refresh(true); }, sticky: true });
   };
   const disconnect = () => { if (es) { es.close(); es = null; } };
@@ -646,13 +671,13 @@
       return;
     }
     if (e.key === 'Escape') {
-      if (layer) { closeLayer(); e.stopImmediatePropagation(); return; }
+      if (modalLayer || drawerLayer) { closeLayer(); e.stopImmediatePropagation(); return; }
       for (const m of $$('details.menu[open]')) m.open = false;
       return;
     }
     if (typing(e) || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === '?') { e.preventDefault(); openKeys(); }
-    else if (layer) return;
+    else if (modalLayer || drawerLayer) return;
     else if (e.key === 'r' && live) { e.preventDefault(); refresh(true); }
     else if (e.key === 'l' && live) { e.preventDefault(); actions.live(); }
     else if (e.key === 's' && srcSeg) {
@@ -670,9 +695,9 @@
     pad, clock, stamp, compact, money, cost, unpricedNote,
     pct, bytes, span, ago, reveal, bulk, flash, hue, acctChip, effortLabel, agentState, fetchJSON, parse,
     syncAcctSummary, toast, copyFrom, awaitImages,
-    openLayer, closeLayer, hasModal: () => !!(box || layer),
+    openLayer, closeLayer, onBeforeLayer: null, hasModal: () => !!(box || modalLayer || drawerLayer),
     field, section, pairs, tiles, grid, swatch, costBar,
-    refresh, setPull: fn => { pull = fn; },
+    refresh, setPull: fn => { pull = fn; }, onLiveChange: null,
     srcSeg: () => srcSeg, bindSrcSeg, source: () => curSource,
     srcOrder, pickSource, srcParam, srcHint, onSource: null,
     actions, keys: null, onToolLoaded: null,

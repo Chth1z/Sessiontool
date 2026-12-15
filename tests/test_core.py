@@ -345,9 +345,16 @@ class TurnTest(Case):
         self.write('t1111111', [
             user('u1', None, '想想看', 1, 't1111111'),
             asst('a1', 'u1', [{'type': 'thinking', 'thinking': '内部推理过程'}, {'type': 'text', 'text': '想好了'}], 2, 't1111111')])
-        s, c = self.content(self.open(), 'file_t1111111')
+        cat = self.open()
+        s, c = self.content(cat, 'file_t1111111')
         page = render.session_page(s, c, render.ServerMode())
-        self.assertIn('<details class="fold think" open><summary>思考过程</summary>', page)
+        self.assertIn('<details class="fold think" open><summary>思考过程<span class="hint">内部推理过程</span></summary>', page)
+        self.assertIn('data-act="thinks">折叠全部思考</button>', page)
+        self.assertIn('class="ib bar-nav" href="/"', page)
+        self.assertIn('#i-back', page)
+        self.assertIn('class="ib bar-nav" data-act="toc"', page)
+        # 独立离线导出同样保留会话内搜索框 #fq
+        self.assertIn('id="fq"', export_html(cat, s))
 
 
 class ExtrasTest(Case):
@@ -1161,6 +1168,260 @@ class SearchAndDetailsTest(Case):
         self.assertAlmostEqual(costs[2], 0.8, places=6)
 
 
+class Milestone2And3Test(Case):
+    def test_render_formatting_markdown_export_and_claude_diffs(self):
+        from sessiontool import details
+        # 1) bytes_fmt / size 与 num（严格对齐前端 ST.bytes / ST.compact）
+        self.assertEqual(render.bytes_fmt(0), '0 B')
+        self.assertEqual(render.bytes_fmt(512), '512 B')
+        self.assertEqual(render.bytes_fmt(2048), '2.0 KB')
+        self.assertEqual(render.bytes_fmt(51200), '50 KB')
+        self.assertEqual(render.bytes_fmt(1572864), '1.5 MB')
+        self.assertEqual(render.bytes_fmt(2147483648), '2.0 GB')
+        self.assertIs(render.size, render.bytes_fmt)
+        self.assertEqual([render.num(x) for x in (0, 9999, 12345, 123456, 1234567, 12345678, 1234567890)],
+                         ['0', '9999', '12.3k', '123k', '1.23M', '12.3M', '1.23B'])
+
+        # 2) Claude Edit / MultiEdit / Write 结构化 Diff + 离线导出 .diff / .code + Markdown 导出补齐 think/cmd/note/notice
+        calls = [
+            {'type': 'tool_use', 'id': 'e1', 'name': 'Edit',
+             'input': {'file_path': 'src/app.py', 'old_string': 'a = 1\nb = 2\n', 'new_string': 'a = 1\nb = 3\n', 'replace_all': True}},
+            {'type': 'tool_use', 'id': 'e2', 'name': 'MultiEdit',
+             'input': {'file_path': 'src/multi.py', 'edits': [
+                 {'old_string': 'x = 1', 'new_string': 'x = 10'},
+                 {'old_string': 'y = 2', 'new_string': 'y = 20'}]}},
+            {'type': 'tool_use', 'id': 'e3', 'name': 'Write',
+             'input': {'file_path': 'src/new.py', 'content': 'print("hi")\n'}},
+        ]
+        self.write('df110001', [
+            user('u1', None, '修改代码', 1, 'df110001'),
+            {'type': 'system', 'subtype': 'local_command', 'uuid': 'c1', 'parentUuid': 'u1', 'timestamp': ts(2),
+             'sessionId': 'df110001', 'commandRun': {'command': '/status', 'args': '--short'},
+             'content': '<local-command-stdout>clean</local-command-stdout>'},
+            user('n1', 'c1', '<task-notification>后台检查完毕</task-notification>', 3, 'df110001',
+                 origin={'kind': 'task-notification'}),
+            asst('a1', 'n1', [{'type': 'thinking', 'thinking': '先逐个替换变量'}, *calls], 4, 'df110001'),
+            user('r1', 'a1', [{'type': 'tool_result', 'tool_use_id': 'e1', 'content': 'Updated'},
+                              {'type': 'tool_result', 'tool_use_id': 'e2', 'content': 'Updated'},
+                              {'type': 'tool_result', 'tool_use_id': 'e3', 'content': 'Created'}], 5, 'df110001'),
+            asst('e_notice', 'r1', 'Rate limit warning', 6, 'df110001', isApiErrorMessage=True),
+            asst('a2', 'e_notice', '全部改好了。', 7, 'df110001'),
+        ])
+        cat = self.open()
+        s, c = self.content(cat, 'file_df110001')
+        t_edit, t_multi, t_write = [t for it in c['items'] if it['kind'] == 'tools' for t in it['tools']]
+        d1 = load_tool(self.app.index, self.app.sources, t_edit['use'], t_edit['res'])
+        self.assertEqual(d1['diff_keys'], ['file_path', 'old_string', 'new_string'])
+        self.assertEqual((d1['diffs'][0]['path'], d1['diffs'][0]['op'], d1['diffs'][0]['added'], d1['diffs'][0]['removed']),
+                         ('src/app.py', 'update', 1, 1))
+        d2 = load_tool(self.app.index, self.app.sources, t_multi['use'], t_multi['res'])
+        self.assertEqual((d2['diffs'][0]['added'], d2['diffs'][0]['removed']), (2, 2))
+        self.assertTrue(any('片段 1/2' in ln[1] for ln in d2['diffs'][0]['lines'] if ln[0] == '@'))
+        d3 = load_tool(self.app.index, self.app.sources, t_write['use'], t_write['res'])
+        self.assertEqual((d3['diffs'][0]['op'], d3['diffs'][0]['added']), ('add', 1))
+
+        # 离线导出 HTML 包含原生 .diff 结构、保留未被 diff_keys 消费的 replace_all，并用 .code 包裹 <pre>
+        exported = export_html(cat, s)
+        self.assertIn('<div class="diff"><div class="diff-h">', exported)
+        self.assertIn('class="dl dl-del"', exported)
+        self.assertIn('class="dl dl-add"', exported)
+        self.assertIn('replace_all', exported)
+        self.assertNotIn('>old_string<', exported)
+        self.assertIn('<div class="code"><pre>Updated</pre></div>', exported)
+
+        # Markdown 导出包含 think / cmd / note / notice，统计页包含 1 年（data-d="365"）
+        md_out = export_markdown(cat, s)
+        for piece in ('思考过程', '先逐个替换变量', '本地命令：`/status --short`', 'clean', '系统通知', '后台检查完毕', 'Rate limit warning'):
+            self.assertIn(piece, md_out)
+        self.assertIn('data-d="365">1 年</button>', render.stats_page(cat.sessions))
+
+        # 3) 超大行数退化 O(N) diff 与 800 行截断提示 + 64MB 图片读取上限保护
+        big_old = '\n'.join('line %d' % k for k in range(2500))
+        big_new = '\n'.join('line %d' % (k if k != 1200 else 99999) for k in range(2500))
+        diffs, _ = details.build_tool_diffs('Edit', {'file_path': 'big.py', 'old_string': big_old, 'new_string': big_new})
+        self.assertEqual((diffs[0]['added'], diffs[0]['removed']), (1, 1))
+        huge_new = '\n'.join('added %d' % k for k in range(950))
+        capped, _ = details.build_tool_diffs('Write', {'file_path': 'huge.py', 'content': huge_new})
+        self.assertEqual(len(capped[0]['lines']), details.MAX_DIFF_LINES + 1)
+        self.assertIn('已省略', capped[0]['lines'][-1][1])
+
+        img_path = os.path.join(self.proj, 'df110001', 'tool-results', 'big.png')
+        os.makedirs(os.path.dirname(img_path), exist_ok=True)
+        with open(img_path, 'wb') as f:
+            f.write(PNG + b'0' * 128)
+        orig_max = details.MAX_IMAGE
+        try:
+            details.MAX_IMAGE = 32
+            self.assertIsNone(details.load_local_image(self.app.sources, img_path))
+        finally:
+            details.MAX_IMAGE = orig_max
+        self.assertIsNotNone(details.load_local_image(self.app.sources, img_path))
+
+    def test_server_security_html_404_sparse_blocks_branch_find_and_page_budget(self):
+        # 构造带旧改写分支（内部含嵌套 steps/tools）+ 68 轮超长分块会话，验证服务端全套新契约
+        recs = [
+            user('u000', None, '首问 关键词Alpha', 1, 'sec00001'),
+            asst('a000', 'u000', '首答 关键词Beta', 2, 'sec00001'),
+            # 改写前的旧分支（带工具调用过程 + 最终答复，含分支独有词 BranchOnlyGhost）
+            user('ub_old', 'a000', '旧分支提问 BranchOnlyGhost', 3, 'sec00001'),
+            asst('ab_step', 'ub_old', [{'type': 'tool_use', 'id': 'tb1', 'name': 'Bash', 'input': {'command': 'echo 1'}}], 4, 'sec00001'),
+            user('rb_step', 'ab_step', [{'type': 'tool_result', 'tool_use_id': 'tb1', 'content': '1'}], 5, 'sec00001'),
+            asst('ab_end', 'rb_step', '旧分支最终答复 BranchOnlyGhost', 6, 'sec00001'),
+        ]
+        prev = 'a000'
+        for i in range(1, 66):
+            uid, aid = 'u%03d' % i, 'a%03d' % i
+            recs.append(user(uid, prev, '第 %d 轮主线提问' % i, i * 2 + 10, 'sec00001'))
+            recs.append(asst(aid, uid, '第 %d 轮主线答复' % i + (' 末尾标识Omega' if i == 65 else ''), i * 2 + 11, 'sec00001'))
+            prev = aid
+        self.write('sec00001', recs)
+        self.write('sec00002', [user('x1', None, '第二个会话用于测试字节预算淘汰 ' + ('数据' * 400), 1, 'sec00002'),
+                                asst('x2', 'x1', '第二个会话答复 ' + ('正文' * 400), 2, 'sec00002')])
+        cat = self.open()
+        by = {s.id: s for s in cat.sessions}
+        s_long, s_other = by['file_sec00001'], by['file_sec00002']
+        get = self.serve()
+        port = self.port
+
+        def raw_req(method, path, body=b'', headers=None):
+            con = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+            con.putrequest(method, path, skip_host=True)
+            hdrs = {'Host': '127.0.0.1:%d' % port}
+            if headers:
+                hdrs.update(headers)
+            for k, v in hdrs.items():
+                if v is not None:
+                    con.putheader(k, v)
+            con.endheaders(body)
+            r = con.getresponse()
+            data = r.read()
+            ctype = r.getheader('Content-Type') or ''
+            con.close()
+            return r.status, data, ctype
+
+        # 1) Host 大小写与 IPv6 [::1]（含无端口与带端口）兼容，非法 Host 拒绝
+        for ok_host in ('LOCALHOST:%d' % port, 'LocalHost', '[::1]:%d' % port, '[::1]'):
+            self.assertEqual(raw_req('GET', '/api/ping', headers={'Host': ok_host})[0], 200)
+        for bad_host in ('evil.example.com', '[::1]:evil', '127.0.0.1.evil.com:%d' % port, ''):
+            self.assertEqual(raw_req('GET', '/api/ping', headers={'Host': bad_host})[0], 403)
+
+        # 2) POST Origin 校验与 Content-Length 严格边界
+        valid_payload = json.dumps({'page': s_long.page, 'keys': []}).encode('utf-8')
+        for ok_origin in ('http://127.0.0.1:%d' % port, 'http://LOCALHOST:%d' % port, 'http://[::1]:%d' % port):
+            st_code, _, _ = raw_req('POST', '/api/blocks', valid_payload,
+                                    {'Origin': ok_origin, 'Content-Length': str(len(valid_payload))})
+            self.assertEqual(st_code, 200)
+        for bad_origin in ('https://evil.example.com', 'null', 'file://'):
+            st_code, _, _ = raw_req('POST', '/api/blocks', valid_payload,
+                                    {'Origin': bad_origin, 'Content-Length': str(len(valid_payload))})
+            self.assertEqual(st_code, 403)
+        self.assertEqual(raw_req('POST', '/api/blocks', b'', {'Content-Length': '-5'})[0], 400)
+        self.assertEqual(raw_req('POST', '/api/blocks', b'', {'Content-Length': 'not-a-number'})[0], 400)
+        self.assertEqual(raw_req('POST', '/api/blocks', b'', {'Content-Length': str((1 << 20) + 1)})[0], 413)
+
+        # 3) 非 /api/ 路由返回主题化 HTML 404（含 ← 返回全部会话），/api/ 与静态资源保持纯文本 404
+        st_404, body_404, ct_404 = raw_req('GET', '/s/does_not_exist')
+        self.assertEqual(st_404, 404)
+        self.assertIn('text/html', ct_404)
+        self.assertIn('← 返回全部会话', body_404.decode('utf-8'))
+        st_api404, _, ct_api404 = raw_req('GET', '/api/info?page=does_not_exist')
+        self.assertEqual(st_api404, 404)
+        self.assertIn('text/plain', ct_api404)
+
+        # 4) 稀疏分块 /api/blocks：未挂载且不在末尾 6 块内的块下发 .slot，已挂载与末尾 6 块下发完整 HTML
+        v_long = self.app.view(s_long)
+        self.assertTrue(v_long['chunked'])
+        sparse_req = json.dumps({'page': s_long.page, 'keys': v_long['keys'][:2], 'chunked': True, 'mounted': [3, 12]}).encode('utf-8')
+        st_sp, body_sp, _ = raw_req('POST', '/api/blocks', sparse_req, {'Content-Length': str(len(sparse_req))})
+        self.assertEqual(st_sp, 200)
+        j_sp = json.loads(body_sp)
+        self.assertTrue(j_sp.get('sparse'))
+        self.assertEqual(j_sp['start'], 2)
+        self.assertEqual(len(j_sp['blocks']), len(v_long['blocks']) - 2)
+        # bi=3 (offset 1) 与 bi=12 (offset 10) 以及末尾 6 块是完整块，其余中间如 bi=5 (offset 3) 是轻量 .slot
+        self.assertNotIn('class="slot"', j_sp['blocks'][3 - 2])
+        self.assertNotIn('class="slot"', j_sp['blocks'][12 - 2])
+        self.assertTrue(j_sp['blocks'][5 - 2].startswith('<div class="slot"'))
+        self.assertTrue(all(not b.startswith('<div class="slot"') for b in j_sp['blocks'][-6:]))
+
+        # 5) /api/find：result 视图彻底剔除嵌套 <details class="fold branch">，且多词搜索严格要求同块全命中（不退化为 any）
+        f_branch_res = json.loads(get('/api/find?page=%s&q=BranchOnlyGhost&view=result' % s_long.page)[1])
+        f_branch_full = json.loads(get('/api/find?page=%s&q=BranchOnlyGhost&view=full' % s_long.page)[1])
+        self.assertEqual(f_branch_res['total'], 0)
+        self.assertEqual(f_branch_full['total'], 1)
+        f_multi_hit = json.loads(get('/api/find?page=' + s_long.page
+                                     + '&q=%E5%85%B3%E9%94%AE%E8%AF%8DAlpha+%E5%85%B3%E9%94%AE%E8%AF%8DBeta&view=result')[1])
+        f_multi_miss = json.loads(get('/api/find?page=' + s_long.page
+                                      + '&q=%E5%85%B3%E9%94%AE%E8%AF%8DAlpha+%E6%9C%AB%E5%B0%BE%E6%A0%87%E8%AF%86Omega&view=result')[1])
+        self.assertEqual(f_multi_hit['total'], 1)
+        self.assertEqual(f_multi_miss['total'], 0)
+
+        # 6) App.pages 字节软上限自动淘汰旧缓存页
+        self.app.pages.clear()
+        self.app.page_budget = 1024  # 设为 1KB，强制每次只保留最新一页
+        self.app.session_response(s_long)
+        self.assertIn(s_long.id, self.app.pages)
+        self.app.session_response(s_other)
+        self.assertIn(s_other.id, self.app.pages)
+        self.assertNotIn(s_long.id, self.app.pages)
+
+    def test_cli_list_cjk_alignment_filters_and_online_reindex(self):
+        import contextlib
+        import io
+        from sessiontool import __main__ as cli_mod
+
+        # 写入一个 Claude 会话和一个 Codex 会话，带中文项目名验证东亚字符列宽对齐
+        zh_proj = os.path.join(self.root, 'C--work-中文项目')
+        os.makedirs(zh_proj, exist_ok=True)
+        with open(os.path.join(zh_proj, 'aaaa1111.jsonl'), 'w', encoding='utf-8', newline='\n') as f:
+            f.write(json.dumps({'type': 'user', 'uuid': 'u1', 'parentUuid': None, 'timestamp': ts(1), 'sessionId': 'aaaa1111',
+                                'cwd': 'C:\\work\\中文项目', 'message': {'role': 'user', 'content': '中文列宽测试'}}) + '\n')
+        self.write('bbbb2222', [user('u2', None, '英文项目测试', 5, 'bbbb2222')])
+        home_dir = os.path.join(self.tmp.name, 'home')
+        codex_dir = os.path.join(self.tmp.name, 'codex')
+        gemini_dir = os.path.join(self.tmp.name, 'gemini')
+        base_args = ['--root', self.root, '--codex', codex_dir, '--gemini', gemini_dir, '--home', home_dir]
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cli_mod.main(base_args + ['list', '--src', 'claude'])
+        lines = [ln for ln in buf.getvalue().splitlines() if ln.strip() and not ln.startswith(('首次运行', '  ['))]
+        self.assertEqual(len(lines), 2)
+        # 标题起始处的显示列宽在中文项目行与英文项目行必须完全一致，且小文件显示 B / KB 而非 0.0 MB
+        col_starts = [sum(cli_mod._char_width(ch) for ch in ln[:ln.index(t)])
+                      for ln, t in zip(lines, ('英文项目测试', '中文列宽测试'))]
+        self.assertEqual(col_starts[0], col_starts[1])
+        self.assertTrue(all('0.0 MB' not in ln for ln in lines))
+
+        # -n / --limit 限制输出条数
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            cli_mod.main(base_args + ['list', '-n', '1'])
+        lines2 = [ln for ln in buf2.getvalue().splitlines() if ln.strip() and not ln.startswith(('首次运行', '  ['))]
+        self.assertEqual(len(lines2), 1)
+
+        # 模拟后台 serve 持有打开的 SQLite 连接时执行在线 reindex（Windows 下不得触发 WinError 32）
+        cat = self.open()
+        _ = self.app.index.con().execute('SELECT COUNT(*) FROM files').fetchone()
+        buf3 = io.StringIO()
+        with contextlib.redirect_stdout(buf3):
+            cli_mod.main(base_args + ['reindex'])
+        self.assertIn('索引已重建：2 个会话', buf3.getvalue())
+        cat.refresh(force=True)
+        self.assertEqual(len(cat.sessions), 2)
+        self.assertTrue(all(cat.content(s)['n_user'] == 1 for s in cat.sessions))
+
+        # 三个目录全不存在时，退出消息完整列出 Claude / Codex / Gemini 三个检查路径
+        none_dir = os.path.join(self.tmp.name, 'missing_dir')
+        with self.assertRaises(SystemExit) as cm:
+            cli_mod.main(['--root', none_dir + '_c', '--codex', none_dir + '_x', '--gemini', none_dir + '_g',
+                          '--home', os.path.join(self.tmp.name, 'empty_home'), 'list'])
+        msg = str(cm.exception)
+        self.assertIn('Claude', msg)
+        self.assertIn('Codex', msg)
+        self.assertIn('Gemini', msg)
+
+
 class MarkdownTest(unittest.TestCase):
     def test_html_in_messages_is_escaped(self):
         out = render.md('<script>alert(1)</script> **粗** `a<b` [x](javascript:alert(1)) [ok](https://example.com/?a=1&b=2)')
@@ -1174,6 +1435,44 @@ class MarkdownTest(unittest.TestCase):
         out = render.md('## 标题\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n1. 一\n2. 二\n\n```\n<pre>\n```\n> 引用')
         for part in ('<h4>标题</h4>', '<td>2</td>', '<ol start="1">', '&lt;pre&gt;', '<blockquote>'):
             self.assertIn(part, out)
+
+    def test_dynamic_fences_diff_coloring_gfm_tasks_strikethrough_links_and_table_align(self):
+        doc = '\n'.join([
+            '````markdown',
+            '内层 ```python 代码块原样保留',
+            '````',
+            '',
+            '~~~diff',
+            '--- a/foo.py',
+            '+++ b/foo.py',
+            '@@ -1,2 +1,2 @@',
+            '-old_val',
+            '+new_val',
+            '~~~',
+            '',
+            '行内多反引号 ``a ` b`` 与 ~~删除线~~ 以及含星号链接 [文档](https://example.com/a*b*c)',
+            '',
+            '- [x] 已完成任务',
+            '- [ ] 待办任务',
+            '',
+            '| 左 | 中 | 右 |',
+            '|:---|:---:|---:|',
+            '| L | C | R |',
+        ])
+        out = render.md(doc)
+        self.assertIn('内层 ```python 代码块原样保留', out)
+        self.assertIn('<span class="dl-hunk">@@ -1,2 +1,2 @@</span>', out)
+        self.assertIn('<span class="dl-del">-old_val</span>', out)
+        self.assertIn('<span class="dl-add">+new_val</span>', out)
+        self.assertNotIn('<span class="dl-del">--- a/foo.py</span>', out)
+        self.assertNotIn('<span class="dl-add">+++ b/foo.py</span>', out)
+        self.assertIn('<code>a ` b</code>', out)
+        self.assertIn('<del>删除线</del>', out)
+        self.assertIn('href="https://example.com/a*b*c"', out)
+        self.assertIn('<li class="task"><input type="checkbox" disabled checked> 已完成任务</li>', out)
+        self.assertIn('<li class="task"><input type="checkbox" disabled> 待办任务</li>', out)
+        self.assertIn('<th style="text-align:center">中</th>', out)
+        self.assertIn('<td style="text-align:right">R</td>', out)
 
 
 if __name__ == '__main__':

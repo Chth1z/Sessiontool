@@ -1143,6 +1143,92 @@ class PricingTest(StoreCase):
         self.assertEqual(st_cl['total']['n'], 1)
         self.assertAlmostEqual(st_cl['total']['cost'], cl_u['cost'], places=8)
 
+    def test_codex_and_gemini_native_tool_diffs_and_export(self):
+        # 验证 Codex apply_patch（含新增/修改/删除/重命名）+ 内联 js apply_patch 转义解码，
+        # 以及 Gemini edit_file / replace_file_content / multi_replace_file_content / write_file 的结构化 diffs
+        patch_txt = '\n'.join([
+            '*** Begin Patch',
+            '*** Update File: src/old.py',
+            '*** Move to: src/renamed.py',
+            '@@ -10,2 +10,2 @@',
+            ' keep',
+            '-before',
+            '+after',
+            '*** Add File: src/added.py',
+            '+hello',
+            '*** Delete File: src/gone.py',
+            '-bye',
+            '*** End Patch',
+        ])
+        js_inline = "await tools.apply_patch('*** Begin Patch\\n*** Update File: src/js_mod.py\\n@@\\n-old_js\\n+new_js\\n*** End Patch');"
+        d_cx = os.path.join(self.tmp.name, 'codex', 'sessions', '2026', '03', '01')
+        os.makedirs(d_cx, exist_ok=True)
+        with open(os.path.join(d_cx, 'rollout-2026-03-01T00-00-00-%s.jsonl' % TID), 'w', encoding='utf-8', newline='\n') as f:
+            for r in (
+                cx(0, 'session_meta', {'id': TID, 'cwd': 'C:\\work\\cxdiff'}),
+                cx(1, 'response_item', {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '补丁测试'}]}),
+                cx(2, 'response_item', {'type': 'custom_tool_call', 'name': 'apply_patch', 'call_id': 'p1', 'input': patch_txt}),
+                cx(3, 'response_item', {'type': 'custom_tool_call_output', 'call_id': 'p1', 'output': 'Success'}),
+                cx(4, 'response_item', {'type': 'function_call', 'name': 'js', 'call_id': 'p2',
+                                        'arguments': json.dumps({'code': js_inline})}),
+                cx(5, 'response_item', {'type': 'function_call_output', 'call_id': 'p2', 'output': 'Done'}),
+            ):
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+
+        gdir = os.path.join(self.tmp.name, 'gemini', 'antigravity', 'brain', GID, '.system_generated', 'logs')
+        os.makedirs(gdir, exist_ok=True)
+        with open(os.path.join(gdir, 'transcript_full.jsonl'), 'w', encoding='utf-8', newline='\n') as f:
+            for r in (
+                {'step_index': 0, 'type': 'USER_INPUT', 'created_at': ts(1),
+                 'content': '<USER_REQUEST>\nGemini 编辑测试\n</USER_REQUEST>'},
+                {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'created_at': ts(2), 'tool_calls': [
+                    {'name': 'edit_file', 'args': {'Path': 'g/a.py', 'Edits': [
+                        {'Target': 'foo = 1', 'Replacement': 'foo = 2'},
+                        {'Target': 'bar = 3', 'Replacement': 'bar = 4'}]}},
+                    {'name': 'replace_file_content', 'args': {
+                        'TargetFile': 'g/b.py', 'StartLine': 42, 'TargetContent': 'old_line', 'ReplacementContent': 'new_line'}},
+                    {'name': 'multi_replace_file_content', 'args': {
+                        'TargetFile': 'g/c.py', 'ReplacementChunks': [
+                            {'StartLine': 5, 'TargetContent': 'c1', 'ReplacementContent': 'c2'}]}},
+                    {'name': 'write_file', 'args': {'Path': 'g/d.py', 'Content': 'x = 9\n'}},
+                ]},
+                *[{'step_index': 2 + k, 'type': 'GENERIC', 'created_at': ts(3), 'content': 'ok'} for k in range(4)],
+            ):
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+
+        cat = self.open()
+        cx_s = [x for x in cat.sessions if x.src == 'codex'][0]
+        cx_tools = [t for it in cat.content(cx_s)['items'] if it['kind'] == 'tools' for t in it['tools']]
+        d_ap = load_tool(self.app.index, self.app.sources, cx_tools[0]['use'], cx_tools[0]['res'])
+        self.assertEqual(d_ap['diff_keys'], ['input'])
+        self.assertEqual([(df['path'], df['op'], df['added'], df['removed']) for df in d_ap['diffs']], [
+            ('src/old.py → src/renamed.py', 'update', 1, 1),
+            ('src/added.py', 'add', 1, 0),
+            ('src/gone.py', 'delete', 0, 1),
+        ])
+        d_js = load_tool(self.app.index, self.app.sources, cx_tools[1]['use'], cx_tools[1]['res'])
+        self.assertEqual(d_js['diff_keys'], ['code'])
+        self.assertEqual((d_js['diffs'][0]['path'], d_js['diffs'][0]['added'], d_js['diffs'][0]['removed']),
+                         ('src/js_mod.py', 1, 1))
+        # 无数值 hunk 头的 apply_patch 不伪造行号，导出使用 .diff.no-ln；新增/删除保留真实行号
+        self.assertTrue(all(ln[2] == '' and ln[3] == '' for ln in d_js['diffs'][0]['lines']))
+        self.assertEqual(d_ap['diffs'][1]['lines'][0][3], 1)
+        self.assertIn('class="diff no-ln"', export_html(cat, cx_s))
+
+        gm_s = [x for x in cat.sessions if x.src == 'gemini'][0]
+        gm_tools = [t for it in cat.content(gm_s)['items'] if it['kind'] == 'tools' for t in it['tools']]
+        gm_loaded = [load_tool(self.app.index, self.app.sources, t['use'], t['res']) for t in gm_tools]
+        self.assertEqual((gm_loaded[0]['diffs'][0]['path'], gm_loaded[0]['diffs'][0]['added']), ('g/a.py', 2))
+        self.assertEqual(gm_loaded[0]['diff_keys'], ['Path', 'Edits'])
+        # StartLine=42 使删除/新增行号从 42 起算
+        lines_b = [ln for ln in gm_loaded[1]['diffs'][0]['lines'] if ln[0] in ('-', '+')]
+        self.assertEqual((lines_b[0][2], lines_b[1][3]), (42, 42))
+        self.assertEqual(gm_loaded[2]['diffs'][0]['path'], 'g/c.py')
+        self.assertEqual((gm_loaded[3]['diffs'][0]['path'], gm_loaded[3]['diffs'][0]['op']), ('g/d.py', 'add'))
+        gm_html = export_html(cat, gm_s)
+        self.assertIn('g/a.py', gm_html)
+        self.assertIn('class="diff"', gm_html)
+
 
 class LiveTest(StoreCase):
     def test_blocks_endpoint_sends_only_what_changed(self):

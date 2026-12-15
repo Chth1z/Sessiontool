@@ -182,7 +182,7 @@
     } else if (!curSeg && nsrc && $('.side-top')) {
       $('.side-top').insertAdjacentElement('afterend', nsrc);
       ST.bindSrcSeg($('#src'));
-      ST.pickSource(ST.store('src') || 'claude');
+      ST.pickSource(ST.store('src') || 'all');
     }
     $('#totals').textContent = $('#totals', doc).textContent;
     body.dataset.sig = nb.dataset.sig;
@@ -194,7 +194,15 @@
     back?.focus({ preventScroll: true });
     return { changed: true, text: '会话列表已更新' };
   };
+  let deferredPull = false;
+  q.addEventListener('blur', () => {
+    if (deferredPull) { deferredPull = false; ST.refresh(false); }
+  });
   ST.setPull(async fresh => {
+    if (!fresh && document.activeElement === q && q.value.trim()) {
+      deferredPull = true;
+      return { changed: false };
+    }
     const r = await fetch(fresh ? '/?fresh=1' : '/');
     if (!r.ok) throw new Error('HTTP ' + r.status);
     return swap(new DOMParser().parseFromString(await r.text(), 'text/html'));
@@ -255,7 +263,7 @@
   if (saved.q && !q.value) q.value = saved.q;
   project = saved.p || '';
   account = saved.a || '';
-  ST.pickSource(ST.store('src') || 'claude');
+  ST.pickSource(ST.store('src') || 'all');
   paintTabs();
   const from = /\/s\/([0-9a-f]+)/.exec(document.referrer || '');
   if (from) {

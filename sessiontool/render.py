@@ -16,7 +16,7 @@ from urllib.parse import quote
 from . import providers
 from .markdown import cells, inline, md
 from .pricing import model_name
-from .util import esc_html as esc, file_stamp, parse_iso_local as local
+from .util import compact_line, esc_html as esc, file_stamp, parse_iso_local as local
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static')
 WEEK = '一二三四五六日'
@@ -63,8 +63,18 @@ def bucket(iso, now=None):
     return '%d 月' % t.month if t.year == now.year else '%d 年 %d 月' % (t.year, t.month)
 
 
-def size(n):
-    return '%.1f GB' % (n / 1073741824) if n >= 1073741824 else '%.1f MB' % (n / 1048576)
+def bytes_fmt(n):
+    n = n or 0
+    if n < 1024:
+        return '%d B' % n
+    if n < 1048576:
+        return ('%.1f KB' if n < 10240 else '%.0f KB') % (n / 1024)
+    if n < 1073741824:
+        return '%.1f MB' % (n / 1048576)
+    return '%.1f GB' % (n / 1073741824)
+
+
+size = bytes_fmt
 
 
 def tokens(n):
@@ -72,10 +82,14 @@ def tokens(n):
 
 
 def num(n):
-    """1234 → 1.2k，12345678 → 12.3M。"""
-    for div, unit in ((1e9, 'B'), (1e6, 'M'), (1e3, 'k')):
-        if n >= div:
-            return ('%.1f' % (n / div)).rstrip('0').rstrip('.') + unit
+    """与前端 ST.compact(n) 对齐：1234 → 1234，12345 → 12.3k，123456 → 123k，1234567 → 1.23M，12345678 → 12.3M。"""
+    n = n or 0
+    if n >= 1e9:
+        return '%.2fB' % (n / 1e9)
+    if n >= 1e6:
+        return ('%.1fM' if n >= 1e7 else '%.2fM') % (n / 1e6)
+    if n >= 1e4:
+        return ('%.0fk' if n >= 1e5 else '%.1fk') % (n / 1e3)
     return str(n)
 
 
@@ -203,12 +217,12 @@ ICONS = {
     'x': '<path d="M6 6l12 12M18 6L6 18"/>',
     'up': '<path d="M12 19V5M6 11l6-6 6 6"/>',
     'down': '<path d="M12 5v14M6 13l6 6 6-6"/>',
+    'back': '<path d="M19 12H5M11 6l-6 6 6 6"/>',
     'left': '<path d="M15 5l-7 7 7 7"/>',
     'right': '<path d="M9 5l7 7-7 7"/>',
     'search': '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>',
     'keys': '<rect x="3" y="6" width="18" height="12" rx="2.5"/><path d="M7 10h.01M11 10h.01M15 10h.01M8 14h8" stroke-width="2.2"/>',
     'list': '<path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01" stroke-width="2"/>',
-    'chart': '<path d="M4 20h16"/><path d="M7 16v-5M12 16V6M17 16v-8"/>',
     'table': '<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 10h17M3.5 15h17M10 10v9.5"/>',
     'sort': '<path d="M7 4v16M7 20l-3.5-3.5M7 20l3.5-3.5M17 20V4M17 4l-3.5 3.5M17 4l3.5 3.5"/>',
     'chev': '<path d="M6 9l6 6 6-6"/>',
@@ -520,7 +534,10 @@ class Renderer:
     def minor(self, it):
         k = it['kind']
         if k == 'think':
-            return '<details class="fold think" open><summary>思考过程</summary><div class="body">%s</div></details>' % md(it['text'])
+            lead = compact_line(it['text'], 90)
+            hint = '<span class="hint">%s</span>' % esc(lead) if lead else ''
+            return '<details class="fold think" open><summary>思考过程%s</summary><div class="body">%s</div></details>' % (
+                hint, md(it['text']))
         if k == 'summary':
             body = '<div class="body">%s</div>' % md(it['text'])
             if not self.mode.standalone:
@@ -838,7 +855,8 @@ def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=
     if getattr(s, 'archived', False):
         crumbs += '<span class="badge">已归档</span>'
 
-    more = '<button type="button" data-act="tools">展开全部工具调用</button>'
+    more = ('<button type="button" data-act="tools">展开全部工具调用</button>'
+            '<button type="button" data-act="thinks">折叠全部思考</button>')
     tools = ''
     if info:
         tools += ibutton('info', '会话详情（I）', ' data-act="info"')
@@ -853,11 +871,18 @@ def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=
     elif back and not mode.standalone:
         tools = ibutton('refresh', '立刻重读磁盘', ' data-act="reload"') + tools
     more += '<button type="button" data-act="keys">键盘快捷键<small>按 ? 也可以打开</small></button>'
-    search = ''
-    if not mode.standalone:
-        search = ('<label class="find-in">%s<input id="fq" type="search" placeholder="搜索本会话…" '
-                  'title="空格分隔多个词；按 / 聚焦，Enter 下一处，Shift+Enter 上一处"></label>' % icon('search'))
-    bar = ('<div class="bar">' + search + VIEW + '<span class="sp"></span>' + tools
+    search = ('<label class="find-in">%s<input id="fq" type="search" placeholder="搜索本会话…" '
+              'title="空格分隔多个词；按 / 聚焦，Enter 下一处，Shift+Enter 上一处"></label>' % icon('search'))
+    bar_nav = ''
+    if back:
+        bar_nav += '<a class="ib bar-nav" href="%s" title="%s" aria-label="%s">%s</a>' % (
+            back[0], esc(back[1]), esc(back[1]), icon('back'))
+    elif not mode.standalone:
+        bar_nav += '<a class="ib bar-nav" href="/" title="全部会话" aria-label="全部会话">%s</a>' % icon('back')
+    if r.toc:
+        bar_nav += ('<button type="button" class="ib bar-nav" data-act="toc" title="提问目录" aria-label="提问目录">%s</button>'
+                    % icon('list'))
+    bar = ('<div class="bar">' + bar_nav + search + VIEW + '<span class="sp"></span>' + tools
            + '<details class="menu"><summary class="ib" title="更多" aria-label="更多">' + icon('more') + '</summary><div>' + more
            + '</div></details>' + THEME_BUTTON + '</div>')
     if back:
@@ -1023,7 +1048,7 @@ def stats_page(sessions, state=''):
     """统计页的骨架：筛选条件在服务端只给出选项，数字和图都由页面脚本向 /api/stats 要来再画。"""
     counts = collections.Counter(s.src for s in sessions)
     ranges = ''.join('<button type="button" data-d="%d">%s</button>' % (d, label)
-                     for d, label in ((7, '7 天'), (30, '30 天'), (90, '90 天'), (0, '全部')))
+                     for d, label in ((7, '7 天'), (30, '30 天'), (90, '90 天'), (365, '1 年'), (0, '全部')))
     acct_dd = ('<div class="pick"><span>账号</span><details class="menu acct-dd" id="acct">'
                '<summary title="按账号筛选统计"><span class="ac-cur"><i id="acct-dot" hidden></i>'
                '<span id="acct-name">全部账号</span></span>' + icon('chev') + '</summary>'
@@ -1040,6 +1065,16 @@ def stats_page(sessions, state=''):
         '<div class="filters"><div class="seg" id="range" title="时间范围">', ranges, '</div>', acct_dd,
         '<span class="sp"></span><span class="meta" id="span"></span></div>'
         '<div id="st" class="st"><div class="shimmer"></div></div></div></main></div>', scripts('stats', False), '</body></html>'])
+
+
+def not_found_page():
+    return ''.join([
+        head('没有这个页面 · Sessiontool', False), '<body>', SPRITE,
+        '<main class="errpage"><div class="errcard"><h1>没有这个页面</h1>'
+        '<p>会话编号不存在，或对应的记录文件已不在磁盘上。</p>'
+        '<a class="back" href="/">← 返回全部会话</a>'
+        '</div></main></body></html>',
+    ])
 
 # ---------- Markdown 导出 ----------
 
@@ -1058,11 +1093,22 @@ def session_markdown(s, c):
                     out.append('（附图 %d 张，未收录）\n' % len(it['imgs']))
             elif k == 'asst':
                 out.append('\n### %s　%s\n\n%s\n' % (who, fmt(it['ts']), it['text']))
+            elif k == 'think':
+                out.append('\n<details><summary>思考过程　%s</summary>\n\n%s\n\n</details>\n' % (fmt(it['ts']), it['text']))
             elif k == 'tools':
                 out.append('\n> 工具调用：' + '、'.join('%s（%s）' % (t['name'], t['hint']) if t['hint'] else t['name'] for t in it['tools']) + '\n')
             elif k == 'sent':
                 out.append('\n> 发给你的文件：%s%s\n' % ('、'.join(re.split(r'[\\/]', p)[-1] for p, _ in it['files']),
                                                     '（%s）' % it['caption'] if it['caption'] else ''))
+            elif k == 'cmd':
+                cmdline = (it['cmd'] + ' ' + it['args']).strip()
+                cbody = '\n```\n%s\n```\n' % it['out'] if it.get('out') else ''
+                out.append('\n> 本地命令：`%s`　%s\n%s' % (cmdline, fmt(it['ts']), cbody))
+            elif k == 'note':
+                lbl = '子代理消息' if it.get('origin') == 'peer' else '系统通知'
+                out.append('\n<details><summary>%s　%s</summary>\n\n```\n%s\n```\n\n</details>\n' % (lbl, fmt(it['ts']), it['text']))
+            elif k == 'notice':
+                out.append('\n> 提示（%s）：%s\n' % (fmt(it['ts']), it['text']))
             elif k == 'summary':
                 out.append('\n<details><summary>上下文压缩摘要　%s</summary>\n\n%s\n\n</details>\n' % (fmt(it['ts']), it['text']))
             elif k == 'fork':

@@ -122,14 +122,14 @@
 
   // ----- 卡片：标题、右上角的切换，以及“表格”视图 -----
   const card = (title, sub, cls, host) => {
-    const c = el('section', cls ? 'card ' + cls : 'card'), h = el('header'), t = el('div', 'ct');
-    t.appendChild(el('h2', null, title));
+    const c = el('section', cls ? 'card ' + cls : 'card'), h = el('header'), t = el('div', 'ct'), h2 = el('h2', null, title);
+    t.appendChild(h2);
     if (sub) t.appendChild(el('small', null, sub));
     h.appendChild(t);
     const bodyEl = el('div', 'cb');
     c.append(h, bodyEl);
     (host || paintHost).appendChild(c);
-    return { box: c, head: h, body: bodyEl };
+    return { box: c, head: h, title: h2, body: bodyEl };
   };
   const toggle = (head, options, value, fn) => {
     const seg = el('div', 'seg sm');
@@ -144,11 +144,12 @@
     }
     head.appendChild(seg);
   };
-  const tableToggle = (c, name, drawChart, drawTable) => {
+  const tableToggle = (c, name, drawChart, drawTable, onMode) => {
     const b = ibtn('table', '切换图表 / 表格', 'sm tt');
     const redraw = () => {
       b.classList.toggle('on', !!asTable[name]);
       b.setAttribute('aria-pressed', !!asTable[name]);
+      onMode?.(!!asTable[name]);
       c.body.textContent = '';
       (asTable[name] ? drawTable : drawChart)(c.body);
     };
@@ -174,17 +175,46 @@
   const slotClass = i => (i < data.slots.length ? 's' + (i + 1) : 's0');
   const slotName = i => (i < data.slots.length ? data.slots[i] : '其他');
 
-  // ----- 每天：按模型堆起来的柱子 -----
+  // ----- 每天：按模型堆起来的柱子（超长跨度自动按周聚合，保证柱子永不重叠） -----
+  const bucketWeekly = days => {
+    const out = [];
+    let cur = null;
+    for (const d of days) {
+      const dt = new Date(d.d + 'T00:00:00');
+      const wd = (dt.getDay() + 6) % 7;
+      if (!cur || wd === 0) {
+        cur = { from: d.d, to: d.d, d: d.d, n: 0, cost: 0, unpriced: 0, _m: new Map() };
+        out.push(cur);
+      }
+      cur.to = d.d;
+      cur.n += d.n || 0;
+      cur.cost += d.cost || 0;
+      cur.unpriced += d.unpriced || 0;
+      for (const [slot, c, tok] of d.models) {
+        const cell = cur._m.get(slot);
+        if (cell) { cell[1] += c; cell[2] += tok; }
+        else cur._m.set(slot, [slot, c, tok]);
+      }
+    }
+    for (const b of out) {
+      b.models = Array.from(b._m.values()).sort((a, z) => a[0] - z[0]);
+      delete b._m;
+    }
+    return out;
+  };
   const drawDaily = (host, width) => {
-    const days = data.days, idx = metric === 'cost' ? 1 : 2;
+    const weekly = data.days.length > 180;
+    const days = weekly ? bucketWeekly(data.days) : data.days;
+    const idx = metric === 'cost' ? 1 : 2;
     const totals = days.map(d => d.models.reduce((a, m) => a + m[idx], 0));
     const tk = ticks(Math.max(0, ...totals), 4), top = tk[tk.length - 1];
     const maxLbl = Math.max(...tk.map(v => fmtMetric(v, metric).length));
     const W = Math.max(300, host.clientWidth || width || 300), H = 236, L = Math.max(54, maxLbl * 7 + 12), R = 8, T = 10, B = 26;
-    const pw = W - L - R, ph = H - T - B, band = pw / days.length, bw = Math.max(1.5, Math.min(24, band * 0.7));
+    const pw = W - L - R, ph = H - T - B, band = pw / Math.max(1, days.length);
+    const bw = Math.min(24, Math.min(band, Math.max(1, band > 3 ? band * 0.72 : band * 0.85)));
     const s = svg('svg', {
       class: 'chart', width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: 'img',
-      'aria-label': `每天的${metric === 'cost' ? '费用' : 'token 用量'}，按模型分开`,
+      'aria-label': `${weekly ? '每周' : '每天'}的${metric === 'cost' ? '费用' : 'token 用量'}，按模型分开`,
     });
     for (const v of tk) {
       const y = T + ph - v / top * ph;
@@ -225,7 +255,8 @@
       const rows = segs.slice().reverse().map(m => [fmtMetric(m[idx], metric), slotName(m[0]), slotClass(m[0])]);
       rows.push([metric === 'cost' ? ST.cost(d) : fmtMetric(totals[i], metric), '合计']);
       if (d.n) rows.push([d.n + ' 次', '回复']);
-      return { head: dayName(d.d), rows };
+      const head = weekly ? (d.from === d.to ? dayName(d.from) : `${d.from} – ${d.to}（周汇总）`) : dayName(d.d);
+      return { head, rows };
     });
     const legend = el('div', 'legend');
     for (const i of Array.from(used).sort((a, b) => a - b)) legend.appendChild(ST.swatch(slotClass(i), slotName(i)));
@@ -291,6 +322,7 @@
     for (let i = 0; i <= 4; i++) legend.appendChild(el('i', 'cell h' + i));
     legend.appendChild(el('span', null, '多'));
     host.append(wrap, legend);
+    requestAnimationFrame(() => { if (wrap.scrollWidth > wrap.clientWidth) wrap.scrollLeft = wrap.scrollWidth; });
   };
   const drawHours = (host, width) => {
     const hrs = data.hours, level = levels(hrs.flat());
@@ -542,15 +574,18 @@
     top.append(big, kpis);
     frag.appendChild(top);
 
-    let c = card('每天', '按模型分开'), redraw = null;
-    toggle(c.head, [['cost', '费用'], ['tokens', 'Tokens']], metric, v => {
+    const dailyCard = card(d.days.length > 180 ? '每周' : '每天', '按模型分开');
+    let redraw = null;
+    toggle(dailyCard.head, [['cost', '费用'], ['tokens', 'Tokens']], metric, v => {
       metric = v;
       ST.store('st-metric', v);
       redraw();
     });
-    redraw = tableToggle(c, 'daily', h => drawDaily(h, cardW), dailyTable);
+    redraw = tableToggle(dailyCard, 'daily', h => drawDaily(h, cardW), dailyTable, isTbl => {
+      dailyCard.title.textContent = (isTbl || d.days.length <= 180) ? '每天' : '每周';
+    });
 
-    let two = el('div', 'two');
+    let c, two = el('div', 'two');
     frag.appendChild(two);
     c = card('日历', '每天回复的次数', null, two);
     drawHeat(c.body, halfW);
@@ -649,6 +684,6 @@
 
   window.addEventListener('resize', ST.debounce(() => { if (data) draw(); }, 200));
   paintRange();
-  ST.pickSource(ST.store('src') || 'claude');
+  ST.pickSource(ST.store('src') || 'all');
   load();
 })();
