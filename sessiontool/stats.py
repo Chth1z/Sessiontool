@@ -35,10 +35,9 @@ def compute(cat, src='', account='', days=0):
     buckets, day_hours = cat.usage_snapshot()
     # 颜色按当前来源的全部时间排定（切时间范围/账号不变色，也不被其他来源挤占槽位）
     order = collections.Counter()
-    for row in buckets:
-        s, model, out, cost = row[0], row[2], row[6], row[17]
-        if model and (not src or s.src == src):
-            order[model] += cost or out / 1e6
+    for b in buckets:
+        if b.model and (not src or b.session.src == src):
+            order[b.model] += b.cost or b.out / 1e6
     slot = {m: i for i, (m, _) in enumerate(order.most_common(SLOTS))}
 
     def keep(s):
@@ -51,26 +50,29 @@ def compute(cat, src='', account='', days=0):
     hours = [[0] * 24 for _ in range(7)]
     active, sess_seen = set(), set()
     slot_get = slot.get
-    for s, d, model, effort, n, inp, out, cr, cw, web, think, unpriced, p0, p1, p2, p3, p4, cost, tok in buckets:
+    for b in buckets:
+        s, d = b.session, b.day
         if (src and s.src != src) or (account and s.account != account) or d is None or (start and d < start):
             continue
-        total.add_bucket(n, inp, out, cr, cw, web, think, unpriced, p0, p1, p2, p3, p4)
-        by_day[d].add_bucket(n, inp, out, cr, cw, web, think, unpriced, p0, p1, p2, p3, p4)
-        by_model[model].add_bucket(n, inp, out, cr, cw, web, think, unpriced, p0, p1, p2, p3, p4)
-        by_effort[effort].add_bucket(n, inp, out, cr, cw, web, think, unpriced, p0, p1, p2, p3, p4)
-        by_acct[s.account].add_bucket(n, inp, out, cr, cw, web, think, unpriced, p0, p1, p2, p3, p4)
-        by_proj[(s.src, s.proj)].add_bucket(n, inp, out, cr, cw, web, think, unpriced, p0, p1, p2, p3, p4)
-        by_sess[s.id].add_bucket(n, inp, out, cr, cw, web, think, unpriced, p0, p1, p2, p3, p4)
-        cell = day_model[d][slot_get(model, SLOTS)]
-        cell[0] += cost
-        cell[1] += tok
+        args = (b.n, b.inp, b.out, b.cr, b.cw, b.web, b.think, b.unpriced, b.p0, b.p1, b.p2, b.p3, b.p4)
+        total.add_bucket(*args)
+        by_day[d].add_bucket(*args)
+        by_model[b.model].add_bucket(*args)
+        by_effort[b.effort].add_bucket(*args)
+        by_acct[s.account].add_bucket(*args)
+        by_proj[(s.src, s.proj)].add_bucket(*args)
+        by_sess[s.id].add_bucket(*args)
+        cell = day_model[d][slot_get(b.model, SLOTS)]
+        cell[0] += b.cost
+        cell[1] += b.tokens
         active.add(d)
         sess_seen.add(s.id)
-    for s, d, wd, hr_items in day_hours:
+    for dh in day_hours:
+        s, d = dh.session, dh.day
         if (src and s.src != src) or (account and s.account != account) or (start and d < start):
             continue
-        row_h = hours[wd]
-        for hr, cnt in hr_items:
+        row_h = hours[dh.weekday]
+        for hr, cnt in dh.hours:
             row_h[hr] += cnt
     # 提问和工具调用直接取自持久化/缓存的会话按日汇总，不必把全部会话条目加载到内存
     prompts, tools, per_day_prompts = 0, 0, collections.Counter()

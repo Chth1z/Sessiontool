@@ -16,10 +16,19 @@ class Provider:
     attr: str
     resume_prefix: str
     edit_tools: tuple
+    has_branches: bool
     module: object
 
     def file_cli(self, path):
         return self.module.file_cli(path)
+
+    def is_agent_file(self, path):
+        fn = getattr(self.module, 'is_agent_file', None)
+        return fn(path) if fn else False
+
+    def clean_prompt(self, text):
+        fn = getattr(self.module, 'clean_prompt', None)
+        return fn(text) if fn else (text.strip() if text else '')
 
     def load_extra(self, path):
         fn = getattr(self.module, 'load_extra', None)
@@ -30,9 +39,9 @@ class Provider:
 
 
 PROVIDERS = {
-    'claude': Provider('claude', 'Claude', 'C', '', 'c', 'claude --resume ', claude.EDIT_TOOLS, claude),
-    'codex': Provider('codex', 'Codex', 'X', 'cx', 'x', 'codex resume ', codex.EDIT_TOOLS, codex),
-    'gemini': Provider('gemini', 'Gemini', 'G', 'gm', 'g', 'agy --conversation ', gemini.EDIT_TOOLS, gemini),
+    'claude': Provider('claude', 'Claude', 'C', '', 'c', 'claude --resume ', claude.EDIT_TOOLS, True, claude),
+    'codex': Provider('codex', 'Codex', 'X', 'cx', 'x', 'codex resume ', codex.EDIT_TOOLS, False, codex),
+    'gemini': Provider('gemini', 'Gemini', 'G', 'gm', 'g', 'agy --conversation ', gemini.EDIT_TOOLS, False, gemini),
 }
 PROVIDER_KEYS = tuple(PROVIDERS)
 EDIT_TOOLS = frozenset(t for p in PROVIDERS.values() for t in p.edit_tools)

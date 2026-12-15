@@ -116,18 +116,20 @@ ALIASES = {
 }
 
 TABLE = dict(CLAUDE, **OPENAI, **GEMINI)
+_OVERRIDES = set()
 _SIG = ''
 
 
 def signature():
-    """当前价目表（含用户 prices.json 覆盖）的稳定指纹，供会话汇总缓存失效检测。"""
+    """当前价目表（含用户 prices.json 覆盖、分档与倍率）的稳定指纹，供会话汇总缓存失效检测。"""
     return _SIG
 
 
 def _refresh_sig():
     global _SIG
     import hashlib
-    raw = json.dumps(sorted(TABLE.items()), separators=(',', ':')).encode('utf-8')
+    payload = (sorted(TABLE.items()), sorted(_OVERRIDES), sorted(TIERS.items()), sorted(FAST.items()), WEB_SEARCH)
+    raw = json.dumps(payload, separators=(',', ':')).encode('utf-8')
     _SIG = hashlib.sha1(raw).hexdigest()[:12]
 
 
@@ -140,7 +142,9 @@ def configure(home):
     TABLE.update(CLAUDE)
     TABLE.update(OPENAI)
     TABLE.update(GEMINI)
+    _OVERRIDES.clear()
     key.cache_clear()
+    model_name.cache_clear()
     try:
         with open(os.path.join(home, 'prices.json'), encoding='utf-8') as f:
             extra = json.load(f)
@@ -149,7 +153,10 @@ def configure(home):
         return
     for k, v in extra.items() if isinstance(extra, dict) else ():
         if isinstance(v, list) and len(v) in (3, 5) and all(isinstance(x, (int, float)) for x in v):
-            TABLE[k.strip().lower()] = tuple(v) if len(v) == 5 else (v[0], v[1], v[2], v[0], v[0])
+            norm_k = bare(k) or k.strip().lower()
+            if norm_k:
+                TABLE[norm_k] = tuple(v) if len(v) == 5 else (v[0], v[1], v[2], v[0], v[0])
+                _OVERRIDES.add(norm_k)
     _refresh_sig()
 
 
@@ -187,7 +194,7 @@ def parts(model, speed, inp, out, cr, cw5, cw1h, web):
     if not k:
         return None
     p = TABLE[k]
-    if k in TIERS and inp + cr + cw5 + cw1h > TIERS[k][0]:
+    if k in TIERS and k not in _OVERRIDES and inp + cr + cw5 + cw1h > TIERS[k][0]:
         p = TIERS[k][1]
     x = FAST.get(k, 1) if speed == 'fast' else 1
     return (inp * p[0] * x / 1e6, out * p[1] * x / 1e6, cr * p[2] * x / 1e6, (cw5 * p[3] + cw1h * p[4]) * x / 1e6,
@@ -260,8 +267,9 @@ class Tally:
                 'parts': [round(x, 8) for x in self.parts], 'unpriced': self.unpriced, 'rate': self.rate()}
 
 
+@functools.lru_cache(maxsize=1024)
 def model_name(model):
-    """claude-opus-5-5 → Opus 5.5，gemini-4-neon → Gemini 4 Neon；别的原样返回。"""
+    """claude-opus-5-5 → Opus 5.5，gpt-6.3-astra → GPT-6.3 Astra，gemini-4-neon → Gemini 4 Neon；别的原样返回。"""
     m = bare(model)
     x = re.fullmatch(r'claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:[-@]\d{8})?', m)
     if x:
@@ -269,6 +277,20 @@ def model_name(model):
     x = re.fullmatch(r'claude-(\d+)(?:-(\d+))?-([a-z]+)(?:[-@]\d{8})?', m)
     if x:
         return '%s %s%s' % (x.group(3).capitalize(), x.group(1), '.' + x.group(2) if x.group(2) else '')
+    x = re.fullmatch(
+        r'gpt-(\d+(?:\.\d+)?o?)(?:-([a-z][a-z0-9]*(?:-[a-z][a-z0-9]*)*?))?'
+        r'(?:-(?:preview|exp|latest)(?:-\d{2}-\d{2})?|[-@]\d{4}-?\d{2}-?\d{2})?', m)
+    if x:
+        tail = (' ' + ' '.join(w.capitalize() for w in x.group(2).split('-'))) if x.group(2) else ''
+        return 'GPT-%s%s' % (x.group(1), tail)
+    x = re.fullmatch(
+        r'codex-([a-z][a-z0-9]*(?:-[a-z][a-z0-9]*)*?)'
+        r'(?:-(?:preview|exp|latest)(?:-\d{2}-\d{2})?|[-@]\d{4}-?\d{2}-?\d{2})?', m)
+    if x:
+        return 'Codex ' + ' '.join(w.capitalize() for w in x.group(1).split('-'))
+    x = re.fullmatch(r'(o\d+(?:-[a-z]+)*?)(?:-(?:preview|exp|latest)(?:-\d{2}-\d{2})?|[-@]\d{4}-?\d{2}-?\d{2})', m)
+    if x:
+        return x.group(1)
     x = re.fullmatch(r'gemini-(\d+(?:\.\d+)?)-([a-z]+(?:-[a-z]+)*?)(?:-(?:preview|exp|latest)(?:-\d{2}-\d{2})?)?', m)
     if x:
         tail = '-'.join(w.capitalize() for w in x.group(2).split('-'))

@@ -391,7 +391,8 @@ class Sources:
         codex_auth = os.path.join(self.codex, 'auth.json')
         gem_storages = [os.path.join(d, 'app_storage.json') for d in self.gemini_app]
         gem_cli_log = os.path.join(self.gemini, 'antigravity-cli', 'cli.log')
-        paths = ([self.profile, codex_auth, gem_cli_log] + gem_storages
+        gem_rot_logs = sorted(glob.glob(os.path.join(self.gemini, 'antigravity-cli', 'log', 'cli-*.log')), reverse=True)[:1]
+        paths = ([self.profile, codex_auth, gem_cli_log] + gem_rot_logs + gem_storages
                  + [os.path.join(p, 'config.json') for p, n in self.apps if n])
 
         def build():

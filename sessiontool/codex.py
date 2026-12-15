@@ -16,11 +16,16 @@ TS_KEY = 'timestamp'
 CALLS = ('function_call', 'custom_tool_call', 'local_shell_call', 'web_search_call', 'tool_search_call', 'image_generation_call')
 OUTPUTS = ('function_call_output', 'custom_tool_call_output', 'tool_search_output')
 EDIT_TOOLS = ('apply_patch',)
-# 应用塞进用户消息的上下文：整段是一个标签（<environment_context>…</environment_context>、<permissions instructions>…</permissions instructions>）、AGENTS.md、命令前缀提示、图片前后的标记
-INJECTED = re.compile(r'\s*<([\w-]+(?:\s+instructions)?)(?:\s[^>]*)?>.*</\1>\s*', re.S)
-AGENTS = re.compile(r'\s*# AGENTS\.md instructions for ')
-APPROVED_PREFIX = re.compile(r'\s*Approved command prefix saved:')
-IMAGE_TAG = re.compile(r'\s*</?image\b[^>]*>\s*')
+# 应用塞进用户消息的上下文：仅匹配已知系统注入标签（*_context、* instructions、collaboration_mode 等），绝不误删用户粘贴的 HTML/XML/SVG
+INJECTED_TAGS = (
+    r'(?:[\w-]+(?:[\s_-]+instructions|[_-]context)'
+    r'|collaboration_mode|subagent_notification|turn_aborted|system[-_]reminder'
+    r'|local-command-(?:caveat|stdout|stderr))'
+)
+INJECTED = re.compile(r'^\s*<(' + INJECTED_TAGS + r')(?:\s[^>]*)?>.*</\1>\s*$', re.S)
+AGENTS = re.compile(r'^\s*# AGENTS\.md instructions for ')
+APPROVED_PREFIX = re.compile(r'^\s*Approved command prefix saved:')
+IMAGE_TAG = re.compile(r'^\s*</?image\b[^>]*>\s*$')
 PATCH_FILE_RAW = re.compile(r'\*\*\* (?:Add|Update|Delete) File: ([^\r\n]+)')
 PATCH_FILE_JS = re.compile(r'\*\*\* (?:Add|Update|Delete) File: ((?:\\(?![nrt"\'`])|[^\r\n"\'`\\])+)')
 JS_CMD = re.compile(r'\bcmd\s*:\s*(?:"((?:[^"\\\n]|\\.)*)"|\'((?:[^\'\\\n]|\\.)*)\'|`([^`\n]*)`)')
@@ -60,7 +65,16 @@ def file_cli(path):
 
 
 def injected(text):
-    return bool(INJECTED.fullmatch(text) or AGENTS.match(text) or APPROVED_PREFIX.match(text) or IMAGE_TAG.fullmatch(text))
+    if not text:
+        return False
+    s = text.lstrip()
+    if s.startswith('#'):
+        return bool(AGENTS.match(s))
+    if s.startswith('Approved command prefix saved:'):
+        return True
+    if not s.startswith('<'):
+        return False
+    return bool(INJECTED.fullmatch(s) or IMAGE_TAG.fullmatch(s))
 
 
 def data_image(url):

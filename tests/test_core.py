@@ -49,7 +49,7 @@ class Case(unittest.TestCase):
 
     def tearDown(self):
         if self.app:
-            self.app.index.close()
+            self.app.index.close_all()
         self.tmp.cleanup()
 
     def write(self, cli, records, mode='w'):
@@ -970,6 +970,195 @@ class SearchAndDetailsTest(Case):
         # load_local_image 对不存在文件安全返回 None
         missing = os.path.join(self.root, 'does_not_exist.png')
         self.assertIsNone(details.load_local_image(src, missing))
+
+    def test_claude_clean_prompt_preserves_prose_mentioning_command_tags(self):
+        prose_cmd = '为什么日志里会出现 <command-name>clear</command-name> 这个标签？请保留完整提问。'
+        prose_bash = '请分析下面这段样本：\n```xml\n<bash-input>rm -rf /tmp/x</bash-input>\n```\n为什么会触发？'
+        real_bash = '<system-reminder>sys</system-reminder><bash-input>pytest -q</bash-input><bash-stdout>ok</bash-stdout>'
+        self.write('p1110001', [
+            user('u1', None, prose_cmd, 1, 'p1110001'),
+            user('u2', 'u1', prose_bash, 2, 'p1110001'),
+            user('u3', 'u2', real_bash, 3, 'p1110001'),
+        ])
+        _, c = self.content(self.open(), 'file_p1110001')
+        self.assertEqual(self.texts(c['items'], 'user'), [prose_cmd, prose_bash, '! pytest -q'])
+
+    def test_parallel_tools_get_unique_anchors_for_changed_files_and_search(self):
+        calls = [
+            {'type': 'tool_use', 'id': 'e0', 'name': 'Edit',
+             'input': {'file_path': 'C:/work/proj/alpha.py', 'old_string': '1', 'new_string': 'alpha_tok'}},
+            {'type': 'tool_use', 'id': 'e1', 'name': 'Edit',
+             'input': {'file_path': 'C:/work/proj/beta.py', 'old_string': '2', 'new_string': 'beta_unique_tok'}},
+            {'type': 'tool_use', 'id': 'e2', 'name': 'Write',
+             'input': {'file_path': 'C:/work/proj/gamma.py', 'content': 'gamma_unique_tok'}},
+        ]
+        self.write('m9990001', [
+            user('u1', None, '一次改三个文件', 1, 'm9990001'),
+            asst('a1234567-0000', 'u1', calls, 2, 'm9990001'),
+        ])
+        cat = self.open()
+        s, c = self.content(cat, 'file_m9990001')
+        self.assertEqual(c['changed'], [
+            ('C:/work/proj/alpha.py', 1, 'a1234567'),
+            ('C:/work/proj/beta.py', 1, 'a1234567_1'),
+            ('C:/work/proj/gamma.py', 1, 'a1234567_2'),
+        ])
+        page = render.session_page(s, c, render.ServerMode())
+        for anc in ('t-a1234567', 't-a1234567_1', 't-a1234567_2'):
+            self.assertIn('id="%s"' % anc, page)
+            self.assertIn('href="#%s"' % anc, page)
+        hits = cat.search('beta_unique_tok', tools=True)[0]['hits']
+        self.assertEqual(hits[0]['anchor'], 't-a1234567_1')
+        hits2 = cat.search('gamma_unique_tok', tools=True)[0]['hits']
+        self.assertEqual(hits2[0]['anchor'], 't-a1234567_2')
+
+    def test_search_descending_limit_keeps_newest_hits_and_fork_sid_attribution(self):
+        # 构造超过默认 3000 上限的早期历史消息 + 最新会话与复刻会话
+        old_recs = []
+        prev = None
+        for i in range(3020):
+            uid = 'old_%04d' % i
+            old_recs.append({'type': 'user', 'uuid': uid, 'parentUuid': prev,
+                             'timestamp': '2025-01-01T00:%02d:%02d.000Z' % divmod(i % 3600, 60),
+                             'sessionId': 'old00001', 'cwd': 'C:\\work\\proj',
+                             'message': {'role': 'user', 'content': '高频词Omega 历史 %d' % i}})
+            prev = uid
+        self.write('old00001', old_recs)
+        self.write('par00001', [
+            {'type': 'user', 'uuid': 'pu1', 'parentUuid': None, 'timestamp': '2026-06-01T10:00:00.000Z',
+             'sessionId': 'par00001', 'cwd': 'C:\\work\\proj',
+             'message': {'role': 'user', 'content': '高频词Omega 原会话首问'}},
+        ])
+        self.write('frk00002', [
+            {'type': 'user', 'uuid': 'pu1', 'parentUuid': None, 'timestamp': '2026-06-01T10:00:00.000Z',
+             'sessionId': 'par00001', 'cwd': 'C:\\work\\proj',
+             'message': {'role': 'user', 'content': '高频词Omega 原会话首问'}},
+            {'type': 'user', 'uuid': 'fu2', 'parentUuid': 'pu1', 'timestamp': '2026-12-01T12:00:00.000Z',
+             'sessionId': 'frk00002', 'cwd': 'C:\\work\\proj',
+             'message': {'role': 'user', 'content': '高频词Omega 最新复刻提问'}},
+        ])
+        self.session('local_old', 'old00001', createdAt=1)
+        self.session('local_par', 'par00001', createdAt=2)
+        self.session('local_frk', 'frk00002', forkedFromSessionId='local_par', createdAt=3)
+        cat = self.open()
+        res = cat.search('高频词Omega')
+        # 最新复刻会话必须排在第一位（不能被 3020 条旧历史挤出 LIMIT 3000），且复制的 pu1 只计入 local_par
+        self.assertEqual(res[0]['session'].id, 'local_frk')
+        by_id = {g['session'].id: g['n'] for g in res}
+        self.assertEqual(by_id['local_frk'], 1)
+        self.assertEqual(by_id['local_par'], 1)
+
+    def test_zero_sql_idle_sync_online_reset_compact_merged_and_concurrent_reads(self):
+        from sessiontool.index import Index
+        from sessiontool.sessions import Catalog
+        self.write('c1110001', [user('u1', None, '并发读测试 Alpha', 1, 'c1110001'),
+                                asst('a1', 'u1', '并发回复 Alpha', 2, 'c1110001')])
+        cat = self.open()
+        idx = self.app.index
+        # 1) _merged 不再驻留原始 'raw' JSON 字符串
+        s0 = cat.sessions[0]
+        merged_recs, _ = cat.merged(s0)
+        self.assertTrue(all('raw' not in r for r in merged_recs))
+        # 2) 稳态无文件变化时 idx.sync() 零 SQL 查询
+        sql_calls = []
+        idx.con().set_trace_callback(sql_calls.append)
+        try:
+            self.assertEqual(idx.sync(), 0)
+            self.assertEqual(sql_calls, [])
+        finally:
+            idx.con().set_trace_callback(None)
+        # 3) 另一 Index 实例执行在线 reset() + sync()（模拟后台 serve 打开连接时运行 reindex）
+        other_idx = Index(self.app.sources)
+        try:
+            other_idx.reset()
+            self.write('c2220002', [user('u2', None, '外部进程新增 Beta', 5, 'c2220002')])
+            self.assertEqual(other_idx.sync(), 2)
+        finally:
+            other_idx.close()
+        # 原进程 refresh 立即感知外部 DB 变更并热切换快照
+        self.assertTrue(cat.refresh(force=True))
+        self.assertEqual(len(cat.sessions), 2)
+        # 4) 多线程并发读写：后台连续刷新构建快照的同时，并发搜索/读取摘要与内容零竞态异常
+        errors = []
+        stop = threading.Event()
+
+        def writer():
+            try:
+                k = 0
+                while not stop.is_set() and k < 15:
+                    k += 1
+                    self.write('c1110001', [user('uw_%d' % k, 'a1', '追加 %d Alpha' % k, 10 + k, 'c1110001')], mode='a')
+                    try:
+                        cat.refresh(force=True)
+                    except Exception as exc:
+                        errors.append(exc)
+            finally:
+                idx.close()
+
+        def reader():
+            try:
+                while not stop.is_set():
+                    try:
+                        cat.search('Alpha')
+                        cat.summaries()
+                        for sess in cat.sessions:
+                            cat.content(sess)
+                        cat.usage_snapshot()
+                    except Exception as exc:
+                        errors.append(exc)
+                        stop.set()
+            finally:
+                idx.close()
+
+        tw = threading.Thread(target=writer)
+        readers = [threading.Thread(target=reader) for _ in range(3)]
+        for t in readers:
+            t.start()
+        tw.start()
+        tw.join(timeout=10)
+        stop.set()
+        for t in readers:
+            t.join(timeout=5)
+        self.assertEqual(errors, [])
+
+    def test_cross_timezone_timestamps_and_same_second_turn_costs(self):
+        # 混合 +08:00 与 Z（UTC）：21:00+08:00 等于 13:00Z，早于 13:05Z；同时验证同秒多轮费用单调切分
+        recs = [
+            {'type': 'user', 'uuid': 'u1', 'parentUuid': None, 'timestamp': '2026-11-23T21:00:00+08:00',
+             'sessionId': 'tz000001', 'cwd': 'C:\\work\\proj', 'message': {'role': 'user', 'content': '东八区提问'}},
+            {'type': 'assistant', 'uuid': 'a1', 'parentUuid': 'u1', 'timestamp': '2026-11-23T13:01:00Z',
+             'sessionId': 'tz000001', 'message': {
+                 'role': 'assistant', 'id': 'm_tz1', 'model': 'claude-opus-5-5',
+                 'content': [{'type': 'text', 'text': 'UTC 回复一'}],
+                 'usage': {'input_tokens': 100000, 'output_tokens': 0, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}}},
+            # 下面两轮发生在完全相同的秒级时间戳 13:05:00Z，分别花费 $0.40 与 $0.80
+            {'type': 'user', 'uuid': 'u2', 'parentUuid': 'a1', 'timestamp': '2026-11-23T13:05:00Z',
+             'sessionId': 'tz000001', 'cwd': 'C:\\work\\proj', 'message': {'role': 'user', 'content': '同秒提问 A'}},
+            {'type': 'assistant', 'uuid': 'a2', 'parentUuid': 'u2', 'timestamp': '2026-11-23T13:05:00Z',
+             'sessionId': 'tz000001', 'message': {
+                 'role': 'assistant', 'id': 'm_tz2', 'model': 'claude-opus-5-5',
+                 'content': [{'type': 'text', 'text': '同秒回复 A'}],
+                 'usage': {'input_tokens': 100000, 'output_tokens': 0, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}}},
+            {'type': 'user', 'uuid': 'u3', 'parentUuid': 'a2', 'timestamp': '2026-11-23T13:05:00Z',
+             'sessionId': 'tz000001', 'cwd': 'C:\\work\\proj', 'message': {'role': 'user', 'content': '同秒提问 B'}},
+            {'type': 'assistant', 'uuid': 'a3', 'parentUuid': 'u3', 'timestamp': '2026-11-23T13:05:00Z',
+             'sessionId': 'tz000001', 'message': {
+                 'role': 'assistant', 'id': 'm_tz3', 'model': 'claude-opus-5-5',
+                 'content': [{'type': 'text', 'text': '同秒回复 B'}],
+                 'usage': {'input_tokens': 200000, 'output_tokens': 0, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}}},
+        ]
+        self.write('tz000001', recs)
+        cat = self.open()
+        s, c = self.content(cat, 'file_tz000001')
+        self.assertEqual(self.texts(c['items'], 'user'), ['东八区提问', '同秒提问 A', '同秒提问 B'])
+        self.assertEqual(self.texts(c['items'], 'asst'), ['UTC 回复一', '同秒回复 A', '同秒回复 B'])
+        self.assertEqual((c['first'], c['last']), ('2026-11-23T21:00:00+08:00', '2026-11-23T13:05:00Z'))
+        r = render.Renderer(render.ServerMode(), s.cwd, s.src, c['spend'])
+        turns = render.split_turns(c['items'])
+        costs = r._turn_costs(turns)
+        self.assertAlmostEqual(costs[0], 0.4, places=6)
+        self.assertAlmostEqual(costs[1], 0.4, places=6)
+        self.assertAlmostEqual(costs[2], 0.8, places=6)
 
 
 class MarkdownTest(unittest.TestCase):

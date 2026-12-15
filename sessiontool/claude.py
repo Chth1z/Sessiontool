@@ -15,6 +15,40 @@ TS_KEY = 'timestamp'
 LOCAL_IMAGE = re.compile(r'\[Image: source: ([^\]\r\n]+\.(?:png|jpe?g|gif|webp))\]', re.I)
 EMAIL = re.compile(r'([\w.+-]+@[\w-]+(?:\.[\w-]+)+)')
 EDIT_TOOLS = ('Edit', 'Write', 'MultiEdit', 'NotebookEdit')
+PASTED_RE = re.compile(r'<pasted_content\b[^>]*>(.*?)</pasted_content(?:\s[^>]*)?>', re.S)
+SYS_TAG_RE = re.compile(r'<(system-reminder|ide_opened_file|ide_selection)>.*?</\1>', re.S)
+CMD_OUT_RE = re.compile(r'<(local-command|bash)-(stdout|stderr|caveat)>.*?</\1-\2>', re.S)
+IMG_SRC_RE = re.compile(r'\[Image: source: [^\]\n]+\]')
+CMD_ENV_RE = re.compile(r'\s*(?:<(command-(?:message|name|args))>.*?</\1>\s*)+', re.S)
+CMD_NAME_RE = re.compile(r'<command-name>(.*?)</command-name>', re.S)
+CMD_ARGS_RE = re.compile(r'<command-args>(.*?)</command-args>', re.S)
+BASH_ENV_RE = re.compile(r'\s*<bash-input>(.*?)</bash-input>\s*', re.S)
+
+
+def clean_prompt(s):
+    """去掉 Claude 应用/CLI 塞进用户消息里的机器标签，只留用户实际输入的文字。
+    仅当整条消息（剥离系统附着标签后）确实是斜杠命令或 ! 命令封套时才折叠，避免误吞正文中讨论标签的长提问。"""
+    if not s or ('<' not in s and '[Image: source:' not in s):
+        return s.strip() if s else ''
+    s = PASTED_RE.sub(r'\1', s)
+    s = SYS_TAG_RE.sub('', s)
+    s = CMD_OUT_RE.sub('', s)
+    s = IMG_SRC_RE.sub('', s)
+    st = s.strip()
+    if st.startswith('<command-') and CMD_ENV_RE.fullmatch(st):
+        m = CMD_NAME_RE.search(st)
+        if m:
+            cmd = m.group(1).strip()
+            if cmd and not cmd.startswith('/'):
+                cmd = '/' + cmd
+            args = CMD_ARGS_RE.search(st)
+            return (cmd + ' ' + (args.group(1).strip() if args else '')).strip()
+    if st.startswith('<bash-input>'):
+        b = BASH_ENV_RE.fullmatch(st)
+        if b:
+            cmd = b.group(1).strip()
+            return ('! ' + cmd) if cmd else ''
+    return st
 
 
 def file_cli(path):

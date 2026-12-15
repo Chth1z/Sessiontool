@@ -351,6 +351,11 @@ class ServerMode:
         return ' data-u="%s"' % url
 
 
+def _ts_us(iso):
+    t = local(iso)
+    return int(t.timestamp() * 1_000_000) if t else -1
+
+
 class Renderer:
     def __init__(self, mode, cwd='', src='claude', spend=None):
         self.mode = mode
@@ -359,8 +364,9 @@ class Renderer:
         self._cwd_cut = len(cwd.rstrip('\\/')) + 1 if cwd else 0
         p = providers.get(src)
         self.who = (p.name, p.initial, ' ' + p.cls if p.cls else '')    # 答复的署名、头像上的字、样式
-        self.spend = spend or []            # [(时间, 费用, 输出 token)]，按时间排好
-        self.stamps = [x[0] for x in self.spend]
+        paired = sorted((_ts_us(x[0]), k, x) for k, x in enumerate(spend or ()) if _ts_us(x[0]) >= 0)
+        self.spend = [x[2] for x in paired]                             # [(时间, 费用, 输出 token)]，按真实时间排好
+        self.stamps = [x[0] for x in paired]
         self.ids = set()
         self.toc = []
         self.keys = []                      # 顶层各块的内容指纹，和块一一对应
@@ -368,12 +374,39 @@ class Renderer:
         self.day = None
 
     def cost(self, start, end):
-        """[start, end) 之间各次回复的费用合计；这段时间没有这个会话自己的用量时为 None。"""
-        if not self.stamps or not start:
+        """[start, end) 之间各次回复的费用合计（兼容跨时区 ISO 时间字符串）；没有用量时为 None。"""
+        s_us = _ts_us(start) if isinstance(start, str) else (start if start is not None else -1)
+        if not self.stamps or s_us < 0:
             return None
-        i = bisect.bisect_left(self.stamps, start)
-        j = bisect.bisect_left(self.stamps, end) if end else len(self.stamps)
+        e_us = _ts_us(end) if isinstance(end, str) else end
+        i = bisect.bisect_left(self.stamps, s_us)
+        j = bisect.bisect_left(self.stamps, e_us) if (e_us is not None and e_us >= 0) else len(self.stamps)
         return sum(x[1] for x in self.spend[i:j]) if j > i else None
+
+    def _turn_costs(self, turns):
+        """按轮次单调分配用量花费：兼容跨时区时间字符串与同一秒内快问快答的多轮精确切分。"""
+        if not self.stamps:
+            return [None] * len(turns)
+        starts = [None if t.get('mark') else _ts_us((t['prompt'] or (t['steps'] + t['finals'] + t['tail'])[0]).get('ts'))
+                  for t in turns]
+        costs, pos, n_sp = [], 0, len(self.stamps)
+        for i, t in enumerate(turns):
+            s_us = starts[i]
+            if t.get('mark') or s_us is None or s_us < 0:
+                costs.append(None)
+                continue
+            nxt = next((x for x in starts[i + 1:] if x is not None and x >= s_us), None)
+            i0 = max(pos, bisect.bisect_left(self.stamps, s_us))
+            if nxt is None:
+                i1 = n_sp
+            elif nxt > s_us:
+                i1 = max(i0, bisect.bisect_left(self.stamps, nxt))
+            else:
+                need = max(1, sum(1 for x in t['steps'] + t['finals'] if x['kind'] in ('asst', 'tools')))
+                i1 = min(bisect.bisect_right(self.stamps, s_us), i0 + need)
+            pos = i1
+            costs.append(sum(x[1] for x in self.spend[i0:i1]) if i1 > i0 else None)
+        return costs
 
     def anchor(self, prefix, u):
         key = prefix + u
@@ -574,11 +607,7 @@ class Renderer:
         out = []
         turns = split_turns(items)
         # 每一轮从你的提问开始，到下一轮的提问为止；这段时间里的回复用量算这一轮的
-        starts = [None if t.get('mark') else (t['prompt'] or (t['steps'] + t['finals'] + t['tail'])[0]).get('ts') for t in turns]
-        costs = [
-            None if (not main or t.get('mark')) else self.cost(starts[i], next((x for x in starts[i + 1:] if x), None))
-            for i, t in enumerate(turns)
-        ]
+        costs = self._turn_costs(turns) if main else [None] * len(turns)
         get_lbl = getattr(self.mode, 'agent_label', None)
         ref_set = set()
         for it in items:

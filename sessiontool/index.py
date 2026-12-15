@@ -5,6 +5,7 @@
 每次回复的 token 用量、额度快照与搜索正文分表存放，rec 表保持紧凑；全文搜索在支持 FTS5 trigram 时直接走倒排索引。
 各来源的格式解析委托给 providers（claude / codex / gemini），本模块只负责存储与增量调度。
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -12,10 +13,9 @@ import sqlite3
 import threading
 
 from . import providers
-from .claude import is_agent_file
-from .util import load_json_dict
+from .util import file_stamp, load_json_dict
 
-SCHEMA = 16
+SCHEMA = 17
 
 DDL = """
 CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT UNIQUE, src TEXT, cli TEXT, size INT, mtime INT, off INT, guard TEXT,
@@ -25,8 +25,10 @@ CREATE TABLE rec(id INTEGER PRIMARY KEY, file INT, off INT, uuid TEXT, parent TE
 CREATE INDEX rec_file ON rec(file, off);
 CREATE TABLE search_text(rec_id INTEGER PRIMARY KEY, file INT, ts TEXT, text TEXT);
 CREATE INDEX search_text_file ON search_text(file);
+CREATE INDEX search_text_ts ON search_text(ts DESC, rec_id DESC);
 CREATE TABLE search_tool(rec_id INTEGER PRIMARY KEY, file INT, ts TEXT, tool TEXT);
 CREATE INDEX search_tool_file ON search_tool(file);
+CREATE INDEX search_tool_ts ON search_tool(ts DESC, rec_id DESC);
 CREATE TABLE usage(file INT, off INT, mid TEXT, ts TEXT, sid TEXT, model TEXT, effort TEXT, speed TEXT,
                    inp INT, out INT, cr INT, cw5 INT, cw1h INT, web INT, think INT);
 CREATE INDEX usage_file ON usage(file);
@@ -36,15 +38,13 @@ CREATE INDEX quota_file ON quota(file);
 CREATE TABLE sess_cache(id TEXT PRIMARY KEY, isig TEXT, sig TEXT, psig TEXT, data TEXT);
 CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
 """
-FTS_DDL = """
-CREATE VIRTUAL TABLE search_fts USING fts5(text, content='search_text', content_rowid='rec_id', tokenize='trigram');
-CREATE TRIGGER search_text_ai AFTER INSERT ON search_text BEGIN
-  INSERT INTO search_fts(rowid, text) VALUES (new.rec_id, new.text);
-END;
-CREATE TRIGGER search_text_ad AFTER DELETE ON search_text BEGIN
-  INSERT INTO search_fts(search_fts, rowid, text) VALUES('delete', old.rec_id, old.text);
-END;
-"""
+FTS_STMTS = (
+    "CREATE VIRTUAL TABLE search_fts USING fts5(text, content='search_text', content_rowid='rec_id', tokenize='trigram')",
+    "CREATE TRIGGER search_text_ai AFTER INSERT ON search_text BEGIN "
+    "INSERT INTO search_fts(rowid, text) VALUES (new.rec_id, new.text); END",
+    "CREATE TRIGGER search_text_ad AFTER DELETE ON search_text BEGIN "
+    "INSERT INTO search_fts(search_fts, rowid, text) VALUES('delete', old.rec_id, old.text); END",
+)
 USAGE_COLS = ('mid', 'ts', 'sid', 'model', 'effort', 'speed', 'inp', 'out', 'cr', 'cw5', 'cw1h', 'web', 'think')
 _USAGE_COLS_ALL = ','.join(USAGE_COLS)
 # 同一次回复（mid 相同）可能因流式增量或跨文件复制出现多行：优先取非零且输出最完整的一行，平局取最早文件 / 靠后偏移
@@ -72,46 +72,98 @@ class _LazyExtra:
         return self._data.get(key, default)
 
 
+@contextlib.contextmanager
+def _write_tx(con):
+    """显式 BEGIN IMMEDIATE 写事务：多进程并发下串行化写锁，异常时安全回滚。"""
+    con.execute('BEGIN IMMEDIATE')
+    try:
+        yield
+        if con.in_transaction:
+            con.execute('COMMIT')
+    except BaseException:
+        if con.in_transaction:
+            with contextlib.suppress(sqlite3.Error):
+                con.execute('ROLLBACK')
+        raise
+
+
 class Index:
     def __init__(self, sources):
         self.sources = sources
         os.makedirs(sources.home, exist_ok=True)
         self.path = os.path.join(sources.home, 'index.db')
         self.lock = threading.Lock()
+        self._con_lock = threading.Lock()
+        self._cons = set()
         self.local = threading.local()
         self.has_fts = False
+        self.epoch = 0
+        self._stamps = None
+        self._db_stamp = None
         con = self.con()
+        if not self._check_schema(con):
+            self._init_schema(con, force=False)
+
+    def _check_schema(self, con):
         try:
             row = con.execute("SELECT v FROM meta WHERE k='schema'").fetchone()
         except sqlite3.OperationalError:
             row = None
         if not row or row[0] != str(SCHEMA):
-            con.executescript(
-                'DROP TRIGGER IF EXISTS search_text_ai; DROP TRIGGER IF EXISTS search_text_ad;'
-                'DROP TABLE IF EXISTS search_fts; DROP TABLE IF EXISTS search_text; DROP TABLE IF EXISTS search_tool;'
-                'DROP TABLE IF EXISTS rec; DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS usage;'
-                'DROP TABLE IF EXISTS quota; DROP TABLE IF EXISTS sess_cache; DROP TABLE IF EXISTS meta;'
-            )
-            # 升级或重建时启用增量回收并立刻紧缩旧库残留的空闲页
-            con.execute('PRAGMA auto_vacuum=INCREMENTAL')
-            con.execute('VACUUM')
-            con.executescript(DDL)
+            return False
+        fts_row = con.execute("SELECT v FROM meta WHERE k='fts'").fetchone()
+        self.has_fts = bool(fts_row and fts_row[0] == '1')
+        return True
+
+    def _init_schema(self, con, force=False):
+        with _write_tx(con):
+            if not force and self._check_schema(con):
+                return
+            for stmt in (
+                'DROP TRIGGER IF EXISTS search_text_ai',
+                'DROP TRIGGER IF EXISTS search_text_ad',
+                'DROP TABLE IF EXISTS search_fts',
+                'DROP TABLE IF EXISTS search_text',
+                'DROP TABLE IF EXISTS search_tool',
+                'DROP TABLE IF EXISTS rec',
+                'DROP TABLE IF EXISTS files',
+                'DROP TABLE IF EXISTS usage',
+                'DROP TABLE IF EXISTS quota',
+                'DROP TABLE IF EXISTS sess_cache',
+                'DROP TABLE IF EXISTS meta',
+            ):
+                con.execute(stmt)
+            for stmt in (s.strip() for s in DDL.split(';') if s.strip()):
+                con.execute(stmt)
+            self.has_fts = False
             try:
-                con.executescript(FTS_DDL)
+                for stmt in FTS_STMTS:
+                    con.execute(stmt)
                 self.has_fts = True
             except sqlite3.OperationalError:
                 self.has_fts = False
             con.execute("INSERT INTO meta VALUES('schema', ?)", (str(SCHEMA),))
             con.execute("INSERT INTO meta VALUES('fts', ?)", ('1' if self.has_fts else '0',))
-            con.commit()
-        else:
-            fts_row = con.execute("SELECT v FROM meta WHERE k='fts'").fetchone()
-            self.has_fts = bool(fts_row and fts_row[0] == '1')
+        # 升级或重建后尝试启用增量回收并紧缩空闲页；若有其他进程正持读连接则安全跳过 VACUUM
+        with contextlib.suppress(sqlite3.OperationalError):
+            con.execute('PRAGMA auto_vacuum=INCREMENTAL')
+            con.execute('VACUUM')
+        self._stamps = {}
+        self._db_stamp = self._cur_db_stamp()
+        self.epoch += 1
+
+    def reset(self):
+        """在线重建索引表结构（无需删除数据库文件，兼容后台正在运行的 serve 进程）。"""
+        with self.lock:
+            self._init_schema(self.con(), force=True)
+
+    def _cur_db_stamp(self):
+        return (file_stamp(self.path), file_stamp(self.path + '-wal'))
 
     def con(self):
         con = getattr(self.local, 'con', None)
         if con is None:
-            con = sqlite3.connect(self.path, timeout=60)
+            con = sqlite3.connect(self.path, timeout=60, isolation_level=None)
             con.row_factory = sqlite3.Row
             con.execute('PRAGMA journal_mode=WAL')
             con.execute('PRAGMA synchronous=NORMAL')
@@ -119,13 +171,26 @@ class Index:
             con.execute('PRAGMA temp_store=MEMORY')
             con.execute('PRAGMA mmap_size=268435456')
             self.local.con = con
+            with self._con_lock:
+                self._cons.add(con)
         return con
 
     def close(self):
         con = getattr(self.local, 'con', None)
         if con is not None:
-            con.close()
             self.local.con = None
+            with self._con_lock:
+                self._cons.discard(con)
+            con.close()
+
+    def close_all(self):
+        self.local.con = None
+        with self._con_lock:
+            cons = list(self._cons)
+            self._cons.clear()
+        for c in cons:
+            with contextlib.suppress(sqlite3.Error):
+                c.close()
 
     # ---------- 同步 ----------
 
@@ -138,42 +203,82 @@ class Index:
             f.seek(max(0, off - 256))
             return hashlib.sha1(f.read(min(off, 256))).hexdigest()
 
+    def _load_stamps(self, con):
+        return {r['path']: (r['id'], r['size'], r['mtime'], r['off'])
+                for r in con.execute('SELECT id, path, size, mtime, off FROM files')}
+
     def sync(self, progress=None):
-        """让索引与磁盘一致，返回有变化的文件数。progress(i, n, path, 待读字节数)。"""
+        """让索引与磁盘一致，返回有变化的文件数。磁盘与数据库均未变动时零 SQL 直接返回。"""
         with self.lock:
+            disk = self.sources.transcripts_with_stat()
+            cur_db = self._cur_db_stamp()
+            ext_changed = self._stamps is not None and cur_db != self._db_stamp
+            if self._stamps is not None and not ext_changed:
+                stamps = self._stamps
+                if len(disk) == len(stamps) and all(
+                    (st := stamps.get(p)) is not None and st[1] == fsize and st[2] == fmtime
+                    for p, _src, fsize, fmtime in disk
+                ):
+                    return 0
+
             con = self.con()
-            known = {r['path']: r for r in con.execute('SELECT * FROM files')}
-            todo = []
-            for p, src, fsize, fmtime in self.sources.transcripts_with_stat():
-                k = known.pop(p, None)
-                if not k or k['size'] != fsize or k['mtime'] != fmtime:
-                    todo.append((p, src, fsize, fmtime, k))
-            if not todo and not known:
+            if ext_changed and not self._check_schema(con):
+                self._init_schema(con, force=False)
+            stamps = self._load_stamps(con)
+            if len(disk) == len(stamps) and all(
+                (st := stamps.get(p)) is not None and st[1] == fsize and st[2] == fmtime
+                for p, _src, fsize, fmtime in disk
+            ):
+                changed_by_ext = ext_changed and stamps != self._stamps
+                self._stamps = stamps
+                self._db_stamp = cur_db
+                if changed_by_ext:
+                    self.epoch += 1
+                    return 1
                 return 0
-            next_id = con.execute('SELECT COALESCE(MAX(id), 0) FROM rec').fetchone()[0] + 1
+
             freed = False
-            for i, (p, src, fsize, fmtime, k) in enumerate(todo, 1):
-                if progress:
-                    progress(i, len(todo), p, fsize - (k['off'] if k else 0))
-                next_id, did_reset = self._parse(con, p, src, fsize, fmtime, k, next_id)
-                freed = freed or did_reset
-                if i % 32 == 0 or i == len(todo):
-                    con.commit()
-            if known:
-                freed = True
-                for k in known.values():
-                    for table in ('rec', 'search_text', 'search_tool', 'usage', 'quota'):
-                        con.execute('DELETE FROM %s WHERE file=?' % table, (k['id'],))
-                    con.execute('DELETE FROM files WHERE id=?', (k['id'],))
-                con.commit()
+            n_changed = 0
+            with _write_tx(con):
+                known = {r['path']: r for r in con.execute('SELECT * FROM files')}
+                todo = []
+                for p, src, fsize, fmtime in disk:
+                    k = known.pop(p, None)
+                    if not k or k['size'] != fsize or k['mtime'] != fmtime:
+                        todo.append((p, src, fsize, fmtime, k))
+                n_changed = len(todo) + len(known)
+                if n_changed:
+                    next_id = con.execute('SELECT COALESCE(MAX(id), 0) FROM rec').fetchone()[0] + 1
+                    for i, (p, src, fsize, fmtime, k) in enumerate(todo, 1):
+                        if progress:
+                            progress(i, len(todo), p, fsize - (k['off'] if k else 0))
+                        next_id, did_reset = self._parse(con, p, src, fsize, fmtime, k, next_id)
+                        freed = freed or did_reset
+                        if i % 32 == 0 and i < len(todo):
+                            con.execute('COMMIT')
+                            con.execute('BEGIN IMMEDIATE')
+                            next_id = max(next_id, con.execute('SELECT COALESCE(MAX(id), 0) FROM rec').fetchone()[0] + 1)
+                    if known:
+                        freed = True
+                        for k in known.values():
+                            for table in ('rec', 'search_text', 'search_tool', 'usage', 'quota'):
+                                con.execute('DELETE FROM %s WHERE file=?' % table, (k['id'],))
+                            con.execute('DELETE FROM files WHERE id=?', (k['id'],))
             if freed:
-                con.execute('PRAGMA incremental_vacuum(2000)')
-            return len(todo) + len(known)
+                with contextlib.suppress(sqlite3.OperationalError):
+                    con.execute('PRAGMA incremental_vacuum(2000)')
+            self._stamps = self._load_stamps(con)
+            self._db_stamp = self._cur_db_stamp()
+            if n_changed or ext_changed:
+                self.epoch += 1
+            return n_changed or (1 if ext_changed else 0)
 
     def _parse(self, con, path, src, fsize, fmtime, known, next_id):
         prov = providers.get(src)
         start, ctx, did_reset = 0, {}, False
         meta = {'title': None, 'cwd': None, 'email': None, 'org': None}
+        if known is None:
+            known = con.execute('SELECT * FROM files WHERE path=?', (path,)).fetchone()
         if known:
             fid, cli = known['id'], known['cli']
             if fsize >= known['off'] and self._guard(path, known['off']) == known['guard']:
@@ -197,7 +302,7 @@ class Index:
         if not last_ts and known and start:
             row = con.execute('SELECT ts FROM rec WHERE file=? ORDER BY off DESC LIMIT 1', (fid,)).fetchone()
             last_ts = row[0] if row else ''
-        sidechain = is_agent_file(path)
+        sidechain = prov.is_agent_file(path)
 
         def flush():
             if rows:
@@ -222,7 +327,7 @@ class Index:
             next_id += 1
             rows.append((rid, fid, off, uuid, parent, ts, sid, kind,
                          json.dumps(data, ensure_ascii=False) if data is not None else None))
-            if kind in SEARCH_KINDS and not (isinstance(data, dict) and data.get('meta')):
+            if not sidechain and kind in SEARCH_KINDS and not (isinstance(data, dict) and data.get('meta')):
                 if text:
                     s_texts.append((rid, fid, ts, text))
                 if tool:
@@ -236,8 +341,8 @@ class Index:
         def emit_linear(recs, use):
             sid = ctx.get('sid')
             for i, (kind, data, text, tool) in enumerate(recs):
-                # 无内置 uuid 的来源：用字节偏移和会话 ID 拼稳定锚点（前 8 位是偏移）
-                uuid = '%08x%s-%s' % (off & 0xffffffff, '' if i == 0 else '.%d' % i, sid or fid)
+                # 无内置 uuid 的来源：用字节偏移（同偏移多记录拼 _序号）和会话 ID 拼稳定且唯一的前缀锚点
+                uuid = '%08x%s-%s' % (off & 0xffffffff, '' if i == 0 else '_%d' % i, sid or fid)
                 add_row(uuid, ctx.get('last'), last_ts, sid, kind, data, text, tool)
                 ctx['last'] = uuid
             if use:
@@ -355,18 +460,21 @@ class Index:
             return
         with self.lock:
             con = self.con()
-            if entries:
-                con.executemany('INSERT OR REPLACE INTO sess_cache(id,isig,sig,psig,data) VALUES(?,?,?,?,?)', entries)
-            if keep_ids is not None:
-                existing = {r[0] for r in con.execute('SELECT id FROM sess_cache')}
-                stale = [(sid,) for sid in existing if sid not in keep_ids]
-                if stale:
-                    con.executemany('DELETE FROM sess_cache WHERE id=?', stale)
-            con.commit()
+            with contextlib.suppress(sqlite3.OperationalError):
+                with _write_tx(con):
+                    if entries:
+                        con.executemany('INSERT OR REPLACE INTO sess_cache(id,isig,sig,psig,data) VALUES(?,?,?,?,?)', entries)
+                    if keep_ids is not None:
+                        existing = {r[0] for r in con.execute('SELECT id FROM sess_cache')}
+                        stale = [(sid,) for sid in existing if sid not in keep_ids]
+                        if stale:
+                            con.executemany('DELETE FROM sess_cache WHERE id=?', stale)
+                self._db_stamp = self._cur_db_stamp()
 
     def search(self, terms, tools=False, limit=3000, files=None):
         """每个词都要出现在同一条消息里（文字；tools=True 时工具调用与输出也算）。
-        默认搜正文时：含 3 字及以上关键词走 FTS5 trigram 倒排索引，短词仅扫描紧凑的 search_text 表。"""
+        按时间倒序（最新命中优先）取候选，避免高频词命中超过上限时把近期会话截断丢弃；
+        默认搜正文时含 3 字及以上关键词走 FTS5 trigram 倒排索引，短词扫描紧凑且带时间索引的 search_text 表。"""
         if files is not None and not files:
             return []
         file_clause = ' AND %s.file IN (%s)' % ('%s', ','.join('%d' % int(f) for f in files)) if files is not None else ''
@@ -381,15 +489,15 @@ class Index:
                 sql = ("WITH m AS (SELECT st.rec_id, st.file, st.ts, st.text "
                        "FROM search_fts fts JOIN search_text st ON st.rec_id=fts.rowid "
                        "WHERE search_fts MATCH ? AND " + ' AND '.join(conds)
-                       + (file_clause % 'st' if file_clause else '') + " ORDER BY st.ts LIMIT ?) "
-                       "SELECT r.id,m.file,r.uuid,m.ts,r.kind,'' AS data,m.text,'' AS tool "
-                       "FROM m JOIN rec r ON r.id=m.rec_id ORDER BY m.ts")
+                       + (file_clause % 'st' if file_clause else '') + " ORDER BY st.ts DESC, st.rec_id DESC LIMIT ?) "
+                       "SELECT r.id,m.file,r.uuid,m.ts,r.sid,r.kind,'' AS data,m.text,'' AS tool "
+                       "FROM m JOIN rec r ON r.id=m.rec_id ORDER BY m.ts DESC, r.id DESC")
                 return con.execute(sql, [match] + args + [limit]).fetchall()
             sql = ("WITH m AS (SELECT st.rec_id, st.file, st.ts, st.text FROM search_text st "
                    "WHERE " + ' AND '.join(conds)
-                   + (file_clause % 'st' if file_clause else '') + " ORDER BY st.ts LIMIT ?) "
-                   "SELECT r.id,m.file,r.uuid,m.ts,r.kind,'' AS data,m.text,'' AS tool "
-                   "FROM m JOIN rec r ON r.id=m.rec_id ORDER BY m.ts")
+                   + (file_clause % 'st' if file_clause else '') + " ORDER BY st.ts DESC, st.rec_id DESC LIMIT ?) "
+                   "SELECT r.id,m.file,r.uuid,m.ts,r.sid,r.kind,'' AS data,m.text,'' AS tool "
+                   "FROM m JOIN rec r ON r.id=m.rec_id ORDER BY m.ts DESC, r.id DESC")
             return con.execute(sql, args + [limit]).fetchall()
 
         # tools=True：任一命中必须先包含最长的词（优先走 FTS5 缩小 text 候选，再与 tool 候选求并集，最后核验全部词）
@@ -419,7 +527,7 @@ class Index:
         sql = ("WITH cand AS (" + text_q + " UNION " + tool_q + "), "
                "m AS (SELECT c.rec_id, c.ts, COALESCE(st.text,'') AS text, COALESCE(tl.tool,'') AS tool "
                "FROM cand c LEFT JOIN search_text st ON st.rec_id=c.rec_id LEFT JOIN search_tool tl ON tl.rec_id=c.rec_id"
-               + where_rest + " ORDER BY c.ts LIMIT ?) "
-               "SELECT r.id,r.file,r.uuid,m.ts,r.kind,'' AS data,m.text,m.tool "
-               "FROM m JOIN rec r ON r.id=m.rec_id ORDER BY m.ts")
+               + where_rest + " ORDER BY c.ts DESC, c.rec_id DESC LIMIT ?) "
+               "SELECT r.id,r.file,r.uuid,m.ts,r.sid,r.kind,'' AS data,m.text,m.tool "
+               "FROM m JOIN rec r ON r.id=m.rec_id ORDER BY m.ts DESC, r.id DESC")
         return con.execute(sql, cand_args + extra_args + [limit]).fetchall()

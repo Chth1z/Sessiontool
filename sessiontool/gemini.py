@@ -16,10 +16,15 @@ from urllib.parse import unquote, urlsplit
 
 from .util import UUID_RE, compact_line, readonly_sqlite, tool_hint
 
-USER_REQ = re.compile(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', re.S)
+USER_REQ_TAG = re.compile(r'<(/?)USER_REQUEST>')
 USER_META = re.compile(r'\s*<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b[^>]*>.*?</\1>\s*', re.S)
+SETTINGS_BLK = re.compile(r'<USER_SETTINGS_CHANGE\b[^>]*>(.*?)</USER_SETTINGS_CHANGE>', re.S)
 MODEL_SET = re.compile(r'changed setting `Model Selection` from .*? to ([^\n]+?)(?:\.(?:\s|$)|$)')
-SYS_WRAP = re.compile(r'^The following is a <SYSTEM_MESSAGE>\s*(.*?)\s*</SYSTEM_MESSAGE>\s*$', re.S)
+SYS_SPLIT = re.compile(
+    r'(?:^|\s*)The following is a <SYSTEM_MESSAGE>'
+    r'(?:\s+not actually sent by the user\.[^\n]*\s*<SYSTEM_MESSAGE>)?\s*',
+)
+SYS_CLOSE = re.compile(r'\s*</SYSTEM_MESSAGE>\s*$')
 STEP_TS = re.compile(r'^(?:(?:Created|Completed) At: [^\r\n]*\r?\n)+')
 EFFORTS = frozenset(('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'thinking'))
 MAX_NOTE = 8000
@@ -320,19 +325,61 @@ def strip_timestamps(text):
     return STEP_TS.sub('', text or '').strip()
 
 
+def _extract_user_requests(s):
+    """按嵌套深度平衡提取外层 <USER_REQUEST>…</USER_REQUEST>，兼容正文中含字面量标签与多段连续请求。"""
+    open_pos = s.find('<USER_REQUEST>')
+    close_pos = s.rfind('</USER_REQUEST>')
+    if open_pos < 0 or close_pos <= open_pos:
+        return None
+    parts, depth, start, last_end = [], 0, 0, 0
+    for m in USER_REQ_TAG.finditer(s):
+        if m.group(1) == '':
+            if depth == 0:
+                start = m.end()
+            depth += 1
+        elif depth > 0:
+            depth -= 1
+            if depth == 0:
+                parts.append(s[start:m.start()].strip())
+                last_end = m.end()
+    # 若正文中出现了未配对的孤立 </USER_REQUEST> 导致提前归零、尾部仍残留外层闭合标签，回退取最外层包络
+    if not parts or depth != 0 or '</USER_REQUEST>' in s[last_end:]:
+        return s[open_pos + 14:close_pos].strip()
+    return '\n\n'.join(p for p in parts if p)
+
+
+def clean_system(raw):
+    """剥离 Antigravity 单段或多段 <SYSTEM_MESSAGE> 引导套话与外层标签，保留正文内嵌字面量。"""
+    s = (raw or '').strip()
+    if not s:
+        return ''
+    if s.startswith('The following is a <SYSTEM_MESSAGE>'):
+        chunks = []
+        for part in SYS_SPLIT.split(s):
+            if not part:
+                continue
+            cleaned = SYS_CLOSE.sub('', part).strip()
+            if cleaned:
+                chunks.append(cleaned)
+        return '\n\n'.join(chunks)
+    if s.startswith('<SYSTEM_MESSAGE>') and s.endswith('</SYSTEM_MESSAGE>'):
+        return s[16:-17].strip()
+    return s
+
+
 def clean_user(text):
     """从 USER_INPUT 正文里抽出用户实际输入，同时从 USER_SETTINGS_CHANGE 提取模型和推理强度。"""
     s = text or ''
     model, effort = '', ''
-    for m in MODEL_SET.finditer(s):
-        pm, pe = parse_model(m.group(1))
-        if pm:
-            model, effort = pm, pe
-    req = USER_REQ.search(s)
-    if req:
-        body = req.group(1).strip()
-    else:
-        body = USER_META.sub('', s).strip()
+    settings_blocks = SETTINGS_BLK.findall(s)
+    for blk in settings_blocks:
+        for m in MODEL_SET.finditer(blk):
+            pm, pe = parse_model(m.group(1))
+            if pm:
+                model, effort = pm, pe
+    cleaned = USER_META.sub('', s).strip()
+    extracted = _extract_user_requests(cleaned)
+    body = extracted if extracted is not None else cleaned
     return body, model, effort
 
 
@@ -591,9 +638,7 @@ def parse_line(d, ctx, gen_meta=None):
         return [], None
 
     if t == 'SYSTEM_MESSAGE':
-        raw = (d.get('content') or '').strip()
-        m = SYS_WRAP.match(raw)
-        body = (m.group(1) if m else raw).strip()
+        body = clean_system(d.get('content'))
         if not body:
             return [], None
         self_sid = (ctx.get('sid') or '').lower()

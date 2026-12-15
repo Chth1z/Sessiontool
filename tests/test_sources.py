@@ -341,7 +341,7 @@ class CodexTest(StoreCase):
         self.assertEqual(hints['spawn_agent'], 'inference: 跑推理检查')
         self.assertEqual(hints['send_message'], '/root/inference: 汇报进度')
         info = cat.info(s)
-        self.assertEqual(info['subagents'], [{'id': child_id, 'name': 'Hooke', 'model': 'gpt-6.2-sol'}])
+        self.assertEqual(info['subagents'], [{'id': child_id, 'name': 'Hooke', 'model': 'GPT-6.2 Sol'}])
         page = render.session_page(s, c, render.ServerMode(cat.agents, cat.agent_labels), info=info)
         self.assertIn('href="/agent/%s"' % child_id, page)
         self.assertIn('查看子代理（Hooke）→', page)
@@ -1029,7 +1029,7 @@ class PricingTest(StoreCase):
         self.assertIsNone(pricing.key('claude-opus-4-9'))
         self.assertEqual([pricing.model_name(m) for m in ('claude-fable-5-2', 'claude-opus-5-5', 'claude-3-5-haiku-20241022', 'claude-opus-4-20250514', 'gpt-6.1-sol',
                                                           'gemini-4-neon', 'gemini-4-hydrogen-tiered-high', 'gemini-3.8-flash', 'gemini-2.5-flash-lite')],
-                         ['Fable 5.2', 'Opus 5.5', 'Haiku 3.5', 'Opus 4', 'gpt-6.1-sol',
+                         ['Fable 5.2', 'Opus 5.5', 'Haiku 3.5', 'Opus 4', 'GPT-6.1 Sol',
                           'Gemini 4 Neon', 'Gemini 4 Hydrogen', 'Gemini 3.8 Flash', 'Gemini 2.5 Flash-Lite'])
         self.assertEqual(pricing.key('gemini-4-neon-xhigh'), 'gemini-4-neon')
         self.assertEqual(pricing.key('gemini-4-hydrogen-tiered-high'), 'gemini-4-hydrogen')
@@ -1044,12 +1044,104 @@ class PricingTest(StoreCase):
         home = os.path.join(self.tmp.name, 'prices')
         os.makedirs(home)
         with open(os.path.join(home, 'prices.json'), 'w', encoding='utf-8') as f:
-            json.dump({'my-model': [1, 2, 0.1]}, f)
+            json.dump({'my-model': [1, 2, 0.1], 'GPT-6.3-Astra': [3, 15, 0.3]}, f)
         try:
             pricing.configure(home)
             self.assertEqual(pricing.parts('my-model', '', 1e6, 1e6, 1e6, 1e6, 0, 0)[:4], (1, 2, 0.1, 1))
+            # 用户在 prices.json 显式覆盖内置模型后，超过 272K 长提示词阈值也必须采用用户覆盖价，不被内置 TIERS 盖回
+            self.assertEqual(pricing.parts('gpt-6.3-astra', '', 300000, 10000, 0, 0, 0, 0)[:2], (0.9, 0.15))
         finally:
             pricing.configure(os.path.join(self.tmp.name, 'none'))
+        self.assertEqual(
+            [pricing.model_name(m) for m in (
+                'gpt-6.3-astra', 'gpt63astra', 'gpt-5.3-codex', 'gpt-5.1-codex-max',
+                'gpt-5.4', 'codex-mini-latest', 'o4-mini-2025-04-16', 'o3')],
+            ['GPT-6.3 Astra', 'GPT-6.3 Astra', 'GPT-5.3 Codex', 'GPT-5.1 Codex Max',
+             'GPT-5.4', 'Codex Mini', 'o4-mini', 'o3'],
+        )
+
+    def test_codex_html_prompts_gemini_real_system_messages_and_subagent_stats_owner(self):
+        from sessiontool import codex
+        # 1) Codex 用户粘贴的 HTML / SVG / Vue template 绝不能被当作系统注入标签静默删除
+        for user_markup in ('<div class="card">为什么布局错位？</div>',
+                            '<svg viewBox="0 0 24 24"><path d="M0 0h10"/></svg>',
+                            '<template><button>点我</button></template>'):
+            self.assertFalse(codex.injected(user_markup))
+        for sys_markup in ('<environment_context>\n<cwd>C:\\x</cwd>\n</environment_context>',
+                           '<permissions instructions>\nallow\n</permissions instructions>',
+                           '<collaboration_mode>auto</collaboration_mode>',
+                           '<user_instructions>follow rules</user_instructions>'):
+            self.assertTrue(codex.injected(sys_markup))
+
+        d = os.path.join(self.tmp.name, 'codex', 'sessions', '2026', '02', '01')
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, 'rollout-2026-02-01T00-00-00-%s.jsonl' % TID), 'w', encoding='utf-8', newline='\n') as f:
+            for r in (
+                cx(0, 'session_meta', {'id': TID, 'cwd': 'C:\\work\\htmlproj'}),
+                cx(1, 'response_item', {'type': 'message', 'role': 'user', 'content': [
+                    {'type': 'input_text', 'text': '<environment_context><cwd>C:\\work</cwd></environment_context>'},
+                    {'type': 'input_text', 'text': '<div class="hero">请修复这段组件样式</div>'},
+                ]}),
+            ):
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+
+        # 2) Gemini 真实多段 <SYSTEM_MESSAGE> 套话剥离 + 提问正文中含嵌套字面量 <USER_REQUEST> 不截断
+        real_sys = (
+            'The following is a <SYSTEM_MESSAGE> not actually sent by the user. '
+            'It is provided by the system as important information to pay attention to.\n\n'
+            '<SYSTEM_MESSAGE>\n[swarm] new board message #1（含字面量 </SYSTEM_MESSAGE> 说明）\n</SYSTEM_MESSAGE>'
+            'The following is a <SYSTEM_MESSAGE> not actually sent by the user. '
+            'It is provided by the system as important information to pay attention to.\n\n'
+            '<SYSTEM_MESSAGE>\n子代理回报：任务全部完成\n</SYSTEM_MESSAGE>'
+        )
+        nested_req = (
+            '<USER_REQUEST>\n'
+            '请检查 `<USER_REQUEST>内部示例</USER_REQUEST>` 是否会把后面的真实需求截断！\n'
+            '</USER_REQUEST>\n'
+            '<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>'
+        )
+        gdir = os.path.join(self.tmp.name, 'gemini', 'antigravity', 'brain', GID, '.system_generated', 'logs')
+        os.makedirs(gdir, exist_ok=True)
+        with open(os.path.join(gdir, 'transcript_full.jsonl'), 'w', encoding='utf-8', newline='\n') as f:
+            for r in (
+                {'step_index': 0, 'type': 'USER_INPUT', 'created_at': ts(1), 'content': nested_req},
+                {'step_index': 1, 'type': 'SYSTEM_MESSAGE', 'created_at': ts(2), 'content': real_sys},
+                {'step_index': 2, 'type': 'CHECKPOINT', 'created_at': ts(3), 'content': '检查点摘要正文'},
+            ):
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+
+        # 3) Claude 子代理若携带自身独立 sessionId（而非父 cli_id），统计页与会话页用量均须通过 agent_file_owner 完整归属
+        self.write('p7770001', [user('u1', None, '主会话启动子代理', 1, 'p7770001')])
+        sub = os.path.join(self.proj, 'p7770001', 'subagents')
+        os.makedirs(sub, exist_ok=True)
+        with open(os.path.join(sub, 'agent-indep1.jsonl'), 'w', encoding='utf-8', newline='\n') as f:
+            for r in (
+                user('su1', None, '独立 sid 子代理', 2, 'sub-own-sid-1', isSidechain=True),
+                reply('sa1', 'su1', 'msg_indep_1', '子代理完成', 3, 'sub-own-sid-1', model='claude-haiku-5-5', isSidechain=True),
+            ):
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+
+        cat = self.open()
+        cx_s = [x for x in cat.sessions if x.src == 'codex'][0]
+        self.assertEqual(self.texts(cat.content(cx_s)['items'], 'user'), ['<div class="hero">请修复这段组件样式</div>'])
+
+        gm_s = [x for x in cat.sessions if x.src == 'gemini'][0]
+        gm_c = cat.content(gm_s)
+        self.assertEqual(gm_c['first_prompt'], '请检查 `<USER_REQUEST>内部示例</USER_REQUEST>` 是否会把后面的真实需求截断！')
+        note = [it for it in gm_c['items'] if it['kind'] == 'note'][0]
+        self.assertNotIn('not actually sent by the user', note['text'])
+        self.assertIn('[swarm] new board message #1（含字面量 </SYSTEM_MESSAGE> 说明）', note['text'])
+        self.assertIn('子代理回报：任务全部完成', note['text'])
+        # CHECKPOINT 同偏移产出的第 2 条 summary 记录拥有独立的 _1 锚点
+        sum_it = [it for it in gm_c['items'] if it['kind'] == 'summary'][0]
+        self.assertTrue(sum_it['u'].endswith('_1'))
+
+        cl_s = [x for x in cat.sessions if x.src == 'claude'][0]
+        cl_u = cat.content(cl_s)['usage']
+        st_cl = stats.compute(cat, src='claude', days=0)
+        self.assertEqual(cl_u['n'], 1)
+        self.assertEqual(st_cl['total']['n'], 1)
+        self.assertAlmostEqual(st_cl['total']['cost'], cl_u['cost'], places=8)
 
 
 class LiveTest(StoreCase):
