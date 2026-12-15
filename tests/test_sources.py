@@ -359,6 +359,88 @@ class CodexTest(StoreCase):
         self.assertEqual(q0['trend_mode'], 'last_active')
         self.assertGreaterEqual(len(q0['trend']), 2)
 
+    def test_codex_0177_token_usage_record_agent_message_and_tools(self):
+        parent_id = '01a270eb-1111-7000-8000-000000000001'
+        child_id = '01a27315-2222-7000-8000-000000000002'
+        sub_src = {'subagent': {'thread_spawn': {
+            'parent_thread_id': parent_id, 'depth': 1, 'agent_path': '/root/models', 'agent_nickname': 'Boyle'}}}
+        js_patch = "await tools.apply_patch('*** Begin Patch\\n*** Update File: src/new_v2.py\\n@@\\n-a\\n+b\\n*** End Patch')"
+        self.rollout([
+            cx(0, 'session_meta', {'id': parent_id, 'cwd': 'C:\\work\\cx177', 'originator': 'Codex Desktop',
+                                   'cli_version': '0.177.4', 'creator_account_id': 'acct-cx177'}),
+            cx(1, 'turn_context', {'model': 'gpt-6.3-astra', 'effort': 'max'}),
+            cx(2, 'response_item', {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '执行多代理升级'}]}),
+            cx(3, 'response_item', {'type': 'function_call', 'name': 'js', 'call_id': 'c_js1',
+                                    'arguments': json.dumps({'title': '检查模块状态', 'code': 'console.log(1)'})}),
+            cx(4, 'response_item', {'type': 'function_call', 'name': 'js', 'call_id': 'c_js2',
+                                    'arguments': json.dumps({'code': js_patch})}),
+            cx(5, 'response_item', {'type': 'function_call', 'name': 'wait_agent', 'call_id': 'c_wa',
+                                    'arguments': json.dumps({'timeout_ms': 30000})}),
+            cx(6, 'response_item', {'type': 'function_call', 'name': 'list_agents', 'call_id': 'c_la', 'arguments': '{}'}),
+            cx(7, 'response_item', {'type': 'function_call', 'name': 'list_agent_models', 'call_id': 'c_lm', 'arguments': '{}'}),
+            # 正常 API 调用：先有 token_usage_record，再有重复的 token_count（不能重复计费，但额度仍要记）
+            cx(8, 'token_usage_record', {
+                'response_id': 'resp_001', 'model': 'gpt-6.3-astra',
+                'usage': {'input_tokens': 100000, 'cached_input_tokens': 80000, 'cache_write_input_tokens': 10000,
+                          'output_tokens': 5000, 'reasoning_output_tokens': 1200, 'total_tokens': 105000},
+                'thread_token_usage': {'total_tokens': 105000}}),
+            cx(9, 'event_msg', dict(tokens(105000, 100000, 80000, 5000), rate_limits={
+                'primary': {'used_percent': 33.0, 'window_minutes': 10080, 'resets_at': 1800000000},
+                'plan_type': 'prolite'})),
+            cx(10, 'event_msg', tokens(105000, 100000, 80000, 5000)),
+            # 上下文压缩调用：token_count 将 last_token_usage 清零，仅 token_usage_record 保留真实压缩消耗
+            cx(11, 'token_usage_record', {
+                'response_id': 'resp_002', 'model': 'gpt-6.3-astra',
+                'usage': {'input_tokens': 200000, 'cached_input_tokens': 190000, 'cache_write_input_tokens': 0,
+                          'output_tokens': 4000, 'reasoning_output_tokens': 0, 'total_tokens': 204000},
+                'thread_token_usage': {'total_tokens': 309000}}),
+            cx(12, 'event_msg', {'type': 'token_count', 'info': {
+                'last_token_usage': {'input_tokens': 0, 'cached_input_tokens': 0, 'output_tokens': 0, 'total_tokens': 30000},
+                'total_token_usage': {'total_tokens': 105000}}}),
+            # Codex 0.177+ 子代理回报消息（response_item: agent_message）
+            cx(13, 'response_item', {'type': 'agent_message', 'id': 'am_1', 'author': '/root/models', 'recipient': '/root',
+                                     'content': [{'type': 'input_text', 'text': '模型模块回归全部通过'},
+                                                 {'type': 'encrypted_content', 'encrypted_content': 'enc'}]}),
+            cx(14, 'response_item', {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '全部完成'}]}),
+        ], name=parent_id)
+        self.rollout([
+            cx(0, 'session_meta', {'id': child_id, 'cwd': 'C:\\work\\cx177', 'source': sub_src}),
+            cx(1, 'turn_context', {'model': 'gpt-6.3-astra', 'effort': 'high'}),
+            cx(2, 'response_item', {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '检查模型'}]}),
+            cx(3, 'response_item', {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '已通过'}]}),
+        ], name=child_id)
+
+        cat = self.open()
+        self.assertEqual(len(cat.sessions), 1)
+        s = cat.sessions[0]
+        self.assertEqual((s.origin, s.version, s.model, s.effort), ('Codex Desktop', '0.177.4', 'gpt-6.3-astra', 'max'))
+        c = cat.content(s)
+        u = c['usage']
+        # 2 次 API 调用（含压缩），未缓存输入 (10k + 10k)=20k，读缓存 270k，写缓存 10k，输出 9k，零未计价
+        self.assertEqual((u['n'], u['unpriced'], u['input'], u['cache_read'], u['cache_write'], u['output'], u['thinking']),
+                         (2, 0, 20000, 270000, 10000, 9000, 1200))
+        expected = (20000 * 8 + 9000 * 40 + 270000 * 0.4 + 10000 * 10) / 1e6
+        self.assertAlmostEqual(u['cost'], expected, places=7)
+        tools = [t for it in c['items'] if it['kind'] == 'tools' for t in it['tools']]
+        by_name = {t['name']: t['hint'] for t in tools}
+        self.assertEqual(by_name['js'], '检查模块状态')
+        self.assertEqual(by_name['apply_patch'], 'src/new_v2.py')
+        self.assertEqual(by_name['wait_agent'], '30s')
+        self.assertEqual(by_name['list_agents'], '全部子代理')
+        self.assertEqual(by_name['list_agent_models'], '可用模型列表')
+        self.assertEqual([p for p, _, _ in c['changed']], ['src/new_v2.py'])
+        notes = [it for it in c['items'] if it['kind'] == 'note']
+        self.assertEqual(len(notes), 1)
+        self.assertEqual((notes[0]['origin'], notes[0]['agents']), ('peer', [child_id]))
+        self.assertIn('[/root/models → /root]', notes[0]['text'])
+        self.assertIn('模型模块回归全部通过', notes[0]['text'])
+        page = render.session_page(s, c, render.ServerMode(cat.agents, cat.agent_labels), info=cat.info(s))
+        self.assertIn('子代理消息 ·', page)
+        self.assertIn('href="/agent/%s"' % child_id, page)
+        st = stats.compute(cat, src='codex')
+        self.assertEqual(len(st['quota']), 1)
+        self.assertEqual((st['quota'][0]['seven_day'], st['quota'][0]['plan']), (33.0, 'Pro Lite'))
+
 
 class GeminiTest(StoreCase):
     def gwrite(self, cid, steps, flavor='antigravity', mode='w'):
@@ -574,6 +656,8 @@ class GeminiTest(StoreCase):
              'input_tokens': 1000, 'cache_read_tokens': 2000, 'output_tokens': 300, 'content': '第一步'},
             {'step_index': 2, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'created_at': ts(3),
              'content': '第二步'},
+            {'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'created_at': ts(4),
+             'model': 'MODEL_PLACEHOLDER_M535', 'input_tokens': 400, 'cache_read_tokens': 1000, 'output_tokens': 80, 'content': '第三步'},
         ])
         cdb = os.path.join(self.tmp.name, 'gemini', 'antigravity', 'conversations', cid + '.db')
         os.makedirs(os.path.dirname(cdb), exist_ok=True)
@@ -583,15 +667,18 @@ class GeminiTest(StoreCase):
                     (gen_blob([1], 'gemini-3.8-flash-tiered', '', 1000, 300, 2000, 180),))
         con.execute('INSERT INTO gen_metadata VALUES(1, ?)',
                     (gen_blob([2], 'gemini-4-argon-trial', 'Gemini 4 Argon (High)', 500, 120, 4000, 90),))
+        con.execute('INSERT INTO gen_metadata VALUES(2, ?)',
+                    (gen_blob([3], 'MODEL_PLACEHOLDER_M535', 'Gemini 4 Neon (XHigh)', 400, 80, 1000, 30),))
         con.commit()
         con.close()
+        self.assertEqual(gemini.parse_model('MODEL_PLACEHOLDER_M535'), ('', ''))
         cat = self.open()
         s = [x for x in cat.sessions if x.cli_ids[0] == cid][0]
         u = cat.content(s)['usage']
-        self.assertEqual((u['n'], u['unpriced'], u['thinking']), (2, 0, 270))
-        self.assertEqual({m['name'] for m in u['models']}, {'Gemini 3.8 Flash', 'Gemini 4 Argon'})
-        self.assertEqual({e['effort'] for e in u['efforts']}, {'default', 'high'})
-        self.assertEqual((s.model, s.effort), ('gemini-4-argon', 'high'))
+        self.assertEqual((u['n'], u['unpriced'], u['thinking']), (3, 0, 300))
+        self.assertEqual({m['name'] for m in u['models']}, {'Gemini 3.8 Flash', 'Gemini 4 Argon', 'Gemini 4 Neon'})
+        self.assertEqual({e['effort'] for e in u['efforts']}, {'default', 'high', 'xhigh'})
+        self.assertEqual((s.model, s.effort), ('gemini-4-neon', 'xhigh'))
 
     def test_empty_stubs_skipped_and_unknown_projects_and_models_handled(self):
         # Claude 空占位文件（仅含 file-history-snapshot）和 Codex 仅含 session_meta 的空文件不生成空会话
@@ -913,11 +1000,14 @@ class PricingTest(StoreCase):
         self.assertEqual(pricing.key('gpt-5-codex'), 'gpt-5-codex')
         self.assertEqual(pricing.key('gpt-6-astra'), 'gpt-6-astra')
         self.assertEqual(pricing.key('gpt6astra'), 'gpt-6-astra')
+        self.assertEqual(pricing.key('gpt-6.3-astra'), 'gpt-6.3-astra')
+        self.assertEqual(pricing.key('gpt63astra'), 'gpt-6.3-astra')
         self.assertEqual(pricing.key('gpt-6.2-astra'), 'gpt-6.2-astra')
         self.assertEqual(pricing.key('gpt62astra'), 'gpt-6.2-astra')
         self.assertEqual(pricing.key('gpt-6.2-sol'), 'gpt-6.2-sol')
         self.assertEqual(pricing.key('gpt-6.1-terra'), 'gpt-6.1-terra')
         self.assertEqual(pricing.key('gpt-6-luna'), 'gpt-6-luna')
+        self.assertEqual(pricing.key('gemini-3.6-flash'), 'gemini-3.6-flash')
         self.assertEqual(pricing.key('gpt-5.4'), 'gpt-5.4')
         self.assertEqual(pricing.key('gpt-5.3-codex'), 'gpt-5.3-codex')
         self.assertEqual(pricing.key('gpt-6-astra-2026-10-01'), 'gpt-6-astra')
@@ -925,6 +1015,9 @@ class PricingTest(StoreCase):
         self.assertEqual(pricing.parts('claude-fable-5-2', '', 100000, 10000, 100000, 0, 0, 0)[:3], (0.8, 0.4, 0.02))
         self.assertEqual(pricing.parts('claude-fable-5-2', 'fast', 100000, 10000, 100000, 0, 0, 0)[:3], (1.6, 0.8, 0.04))
         self.assertEqual(pricing.parts('claude-sonnet-5-5', '', 100000, 10000, 100000, 0, 0, 0)[:3], (0.2, 0.1, 0.01))
+        self.assertEqual(pricing.parts('gpt-6.3-astra', '', 100000, 10000, 100000, 0, 0, 0)[:3], (0.8, 0.4, 0.04))
+        self.assertEqual(pricing.parts('gpt-6.3-astra', '', 200000, 10000, 100000, 0, 0, 0)[:3], (3.2, 0.6, 0.08))
+        self.assertEqual(pricing.parts('gpt-6.3-astra', 'fast', 100000, 10000, 100000, 0, 0, 0)[:3], (1.6, 0.8, 0.08))
         self.assertEqual(pricing.parts('gpt-6.2-astra', '', 100000, 10000, 100000, 0, 0, 0)[:3], (0.8, 0.4, 0.04))
         self.assertEqual(pricing.parts('gpt-6.2-astra', '', 200000, 10000, 100000, 0, 0, 0)[:3], (3.2, 0.6, 0.08))
         self.assertEqual(pricing.parts('gpt-6.2-astra', 'fast', 100000, 10000, 100000, 0, 0, 0)[:3], (1.6, 0.8, 0.08))

@@ -113,6 +113,8 @@ def parse_model(raw):
         if tail in EFFORTS:
             effort = tail
     low = s.lower()
+    if low.startswith('model_placeholder_'):
+        return '', effort
     if ' ' in low:
         if low.startswith('claude '):
             low = low.replace('.', '-')
@@ -602,6 +604,11 @@ def parse_line(d, ctx, gen_meta=None):
         return [('user', rec, '', '')], None
 
     if t == 'CHECKPOINT':
+        if gm:
+            if gm[0] and not ctx.get('model'):
+                ctx['model'] = gm[0]
+            if gm[1] and not ctx.get('effort'):
+                ctx['effort'] = gm[1]
         recs = [('compact', {'trigger': 'auto', 'pre': None, 'post': None}, '', '')]
         body = (d.get('content') or '').strip()
         if body:

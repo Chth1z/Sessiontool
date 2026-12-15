@@ -15,7 +15,7 @@ from . import providers
 from .claude import is_agent_file
 from .util import load_json_dict
 
-SCHEMA = 15
+SCHEMA = 16
 
 DDL = """
 CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT UNIQUE, src TEXT, cli TEXT, size INT, mtime INT, off INT, guard TEXT,

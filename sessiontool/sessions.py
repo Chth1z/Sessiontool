@@ -241,7 +241,7 @@ def assemble(recs, links, own_ids, forked, has_branches=True, resolve_agent=None
                 target.append({'kind': 'summary', 'ts': ts, 'u': u, 'text': body})
             elif d.get('origin') in ('task-notification', 'peer') or body.startswith(NOTE_PREFIX):
                 note_ags = norm_agents(d.get('agents') or ())
-                item = {'kind': 'note', 'ts': ts, 'text': body}
+                item = {'kind': 'note', 'ts': ts, 'text': body, 'origin': d.get('origin') or ''}
                 if note_ags:
                     item['agents'] = note_ags
                 target.append(item)

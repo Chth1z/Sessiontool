@@ -14,7 +14,7 @@
   const STATUS = { completed: '已完成', review_ready: '等你过目', blocked: '受阻', in_progress: '进行中', needs_input: '等你处理', failed: '失败' };
   const ORIGIN = {
     codex_exec: '命令行（codex exec）', exec: '命令行（codex exec）', 'codex-tui': '终端界面', codex_cli_rs: '命令行',
-    vscode: 'VS Code 扩展', codex_vscode: 'VS Code 扩展', subagent: '子代理',
+    'Codex Desktop': 'Codex 桌面应用', vscode: 'VS Code 扩展', codex_vscode: 'VS Code 扩展', subagent: '子代理',
     cli: '命令行（Claude Code）', 'sdk-cli': '命令行（SDK）', 'claude-vscode': 'VS Code 扩展',
     'claude-desktop': 'Claude 桌面应用', 'claude-desktop-3p': 'Claude 桌面应用', 'local-agent': 'Claude 桌面应用', local_agent: 'Claude 桌面应用',
     antigravity: 'Antigravity 应用', 'antigravity-cli': '命令行（Antigravity CLI）',

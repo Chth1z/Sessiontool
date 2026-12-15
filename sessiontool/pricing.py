@@ -11,7 +11,7 @@ import json
 import os
 import re
 
-# Anthropic 官方价目（2026-11）。写缓存：保留 5 分钟是输入价的 1.25 倍，1 小时是 2 倍
+# Anthropic 官方价目（2026-12）。写缓存：保留 5 分钟是输入价的 1.25 倍，1 小时是 2 倍
 CLAUDE = {
     'claude-fable-5-2': (8, 40, 0.2, 10, 16),
     'claude-mythos-5-2': (8, 40, 0.2, 10, 16),
@@ -36,9 +36,10 @@ CLAUDE = {
     'claude-haiku-4-5': (1, 5, 0.1, 1.25, 2),
     'claude-3-5-haiku': (0.8, 4, 0.08, 1, 1.6),
 }
-# OpenAI（Codex 用的模型）官方价目（2026-11）：GPT-6.1/6.2 写缓存 30 分钟为输入价 1.25 倍、12 小时为 2.5 倍；
+# OpenAI（Codex 用的模型）官方价目（2026-12）：GPT-6.1/6.2/6.3 写缓存 30 分钟为输入价 1.25 倍、12 小时为 2.5 倍；
 # GPT-5 与早期模型不单收写缓存费用，按输入价计
 OPENAI = {
+    'gpt-6.3-astra': (8, 40, 0.4, 10, 20),
     'gpt-6.2-astra': (8, 40, 0.4, 10, 20),
     'gpt-6.2-sol': (2, 10, 0.1, 2.5, 5),
     'gpt-6.1-sol': (2, 10, 0.1, 2.5, 5),
@@ -65,7 +66,7 @@ OPENAI = {
     'o3': (2, 8, 0.5, 2, 2),
     'gpt-4.1': (2, 8, 0.5, 2, 2),
 }
-# Google Gemini 官方价目（2026-11 标准价）。Gemini 4 隐式缓存读取按输入价的 5% 计；不单收写缓存费用，按输入价计
+# Google Gemini 官方价目（2026-12 标准价）。Gemini 4 隐式缓存读取按输入价的 5% 计；不单收写缓存费用，按输入价计
 GEMINI = {
     'gemini-4-neon': (3, 15, 0.15, 3, 3),
     'gemini-4-argon': (4, 20, 0.2, 4, 4),
@@ -73,6 +74,7 @@ GEMINI = {
     'gemini-4-hydrogen': (1.5, 7.5, 0.075, 1.5, 1.5),
     'gemini-3.8-flash': (1.5, 7.5, 0.15, 1.5, 1.5),
     'gemini-3.7-flash': (1.5, 7.5, 0.15, 1.5, 1.5),
+    'gemini-3.6-flash': (1.5, 7.5, 0.15, 1.5, 1.5),
     'gemini-3.5-flash-lite': (0.3, 2.5, 0.03, 0.3, 0.3),
     'gemini-3.1-pro': (2, 12, 0.2, 2, 2),
     'gemini-3.1-flash-lite': (0.25, 1.5, 0.025, 0.25, 0.25),
@@ -85,6 +87,7 @@ GEMINI = {
 # 一次请求的提示词（输入 + 缓存）超过这么多 token 时整次改用另一档价格
 TIERS = {
     'claude-haiku-5-5': (100000, (0.5, 2.5, 0.05, 0.625, 1)),
+    'gpt-6.3-astra': (272000, (16, 60, 0.8, 20, 40)),
     'gpt-6.2-astra': (272000, (16, 60, 0.8, 20, 40)),
     'gpt-6.2-sol': (272000, (4, 15, 0.2, 5, 10)),
     'gpt-6.1-sol': (272000, (4, 15, 0.2, 5, 10)),
@@ -98,11 +101,12 @@ TIERS = {
 FAST = {
     'claude-fable-5-2': 2, 'claude-mythos-5-2': 2, 'claude-fable-5-1': 2, 'claude-mythos-5-1': 2,
     'claude-opus-5-5': 2, 'claude-opus-5': 2,
-    'gpt-6.2-astra': 2, 'gpt-6.2-sol': 2, 'gpt-6.1-sol': 2, 'gpt-6.1-terra': 2, 'gpt-6-astra': 2,
+    'gpt-6.3-astra': 2, 'gpt-6.2-astra': 2, 'gpt-6.2-sol': 2, 'gpt-6.1-sol': 2, 'gpt-6.1-terra': 2, 'gpt-6-astra': 2,
 }   # 快速模式的倍数
 WEB_SEARCH = 0.01                                         # 每次网页搜索
 ALIASES = {
     'gpt6astra': 'gpt-6-astra',
+    'gpt63astra': 'gpt-6.3-astra',
     'gpt62astra': 'gpt-6.2-astra',
     'gpt62sol': 'gpt-6.2-sol',
     'gpt61sol': 'gpt-6.1-sol',

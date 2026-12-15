@@ -166,6 +166,12 @@ def describe(name, inp):
         if tools:
             return tools[0], _first_meaningful(code), []
         return name, _first_meaningful(code), []
+    if name == 'js':
+        js_code = inp.get('code') if isinstance(inp.get('code'), str) else code
+        paths = list(dict.fromkeys(p.strip().replace('\\\\', '\\') for p in PATCH_FILE_JS.findall(js_code))) if js_code else []
+        title = str(inp.get('title') or '').strip()
+        hint = first(title) if title else (_first_meaningful(js_code) if js_code else '')
+        return ('apply_patch' if paths else name), (paths[0] if paths and not title else hint), paths
     if name in ('shell', 'shell_command', 'local_shell', 'container.exec'):
         return name, first(shell_line(inp.get('command'))), []
     if name == 'wait':
@@ -201,8 +207,13 @@ def describe(name, inp):
         to = inp.get('target') or inp.get('id') or inp.get('ids')
         if isinstance(to, list):
             to = ', '.join(str(x) for x in to[:4] if x)
-        if to:
-            return name, first(to), []
+        bits = [b for b in (first(to) if to else '', _fmt_ms(inp.get('timeout_ms')) if name == 'wait_agent' else '') if b]
+        if bits:
+            return name, ' · '.join(bits), []
+    if name == 'list_agents':
+        return name, first(inp.get('path_prefix') or '全部子代理'), []
+    if name == 'list_agent_models':
+        return name, '可用模型列表', []
     return name, tool_hint(inp), []
 
 
@@ -212,7 +223,7 @@ def content(d):
     if not isinstance(p, dict):
         return None
     t = p.get('type')
-    if t == 'message':
+    if t in ('message', 'agent_message'):
         return [item(c) for c in p.get('content') or []]
     if t in CALLS:
         name, inp = call(p)
@@ -223,22 +234,40 @@ def content(d):
     return None
 
 
+def _build_usage(u, mid, model, ctx):
+    n = lambda x: int(x) if isinstance(x, (int, float)) else 0
+    inp, cr, cw = n(u.get('input_tokens')), n(u.get('cached_input_tokens')), n(u.get('cache_write_input_tokens'))
+    out = n(u.get('output_tokens'))
+    if not (inp or out or cr or cw):
+        return None
+    return {'mid': mid, 'model': model or ctx.get('model') or '',
+            'effort': ctx.get('effort') or '', 'speed': ctx.get('speed') or '', 'inp': max(0, inp - cr - cw),
+            'out': out, 'cr': cr, 'cw5': cw, 'cw1h': 0, 'web': 0,
+            'think': n(u.get('reasoning_output_tokens'))}
+
+
 def token_usage(p, ctx):
     """token_count 事件 → 一次回复的用量。OpenAI 的输入数里含了读、写缓存的部分，这里拆开；输出数里含推理。
     同一次回复的事件可能记两遍：编号用会话至今的累计总数，重复的自然合并。"""
     info = p.get('info') or {}
     last, total = info.get('last_token_usage') or {}, info.get('total_token_usage') or {}
-    n = lambda x: int(x) if isinstance(x, (int, float)) else 0
-    if not last or not n(total.get('total_tokens')):
+    tot = int(total.get('total_tokens')) if isinstance(total.get('total_tokens'), (int, float)) else 0
+    if not last or not tot:
         return None
-    inp, cr, cw = n(last.get('input_tokens')), n(last.get('cached_input_tokens')), n(last.get('cache_write_input_tokens'))
-    out = n(last.get('output_tokens'))
-    if not (inp or out or cr or cw):
+    return _build_usage(last, 'codex:%s:%d' % (ctx.get('sid') or '', tot), '', ctx)
+
+
+def usage_record(p, ctx):
+    """Codex 0.177+ token_usage_record → 单次 API 调用的精确用量（含 response_id、model 与上下文压缩调用）。"""
+    u = p.get('usage')
+    if not isinstance(u, dict):
         return None
-    return {'mid': 'codex:%s:%d' % (ctx.get('sid') or '', n(total.get('total_tokens'))), 'model': ctx.get('model') or '',
-            'effort': ctx.get('effort') or '', 'speed': ctx.get('speed') or '', 'inp': max(0, inp - cr - cw),
-            'out': out, 'cr': cr, 'cw5': cw, 'cw1h': 0, 'web': 0,
-            'think': n(last.get('reasoning_output_tokens'))}
+    rid = p.get('response_id')
+    tot = (p.get('thread_token_usage') or {}).get('total_tokens')
+    mid = ('codex:resp:' + rid) if isinstance(rid, str) and rid else (
+        'codex:%s:%d' % (ctx.get('sid') or '', int(tot) if isinstance(tot, (int, float)) else 0))
+    model = p.get('model') if isinstance(p.get('model'), str) and p['model'] else ''
+    return _build_usage(u, mid, model, ctx)
 
 
 def rate_limit(p, ctx, ts):
@@ -341,13 +370,16 @@ def parse_line(d, ctx, extra=None):
         if msg.strip():
             recs.append(('user', {'b': [['text', msg]], 'compact': 1}, '', ''))
         return recs, None
+    if t == 'token_usage_record':
+        ctx['has_tur'] = 1
+        return [], usage_record(p, ctx)
     if t == 'event_msg':
         et = p.get('type')
         if et == 'token_count':
             q = rate_limit(p, ctx, d.get('timestamp') or '')
             if q:
                 ctx['_quota'] = q
-            return [], token_usage(p, ctx)
+            return [], None if ctx.get('has_tur') else token_usage(p, ctx)
         if et == 'thread_settings_applied':
             ts = p.get('thread_settings')
             if isinstance(ts, dict):
@@ -384,6 +416,24 @@ def parse_line(d, ctx, extra=None):
         if not blocks:
             return [], None
         return [(role, {'b': blocks} if role == 'user' else {'b': blocks, 'model': model}, '\n'.join(texts), '')], None
+    if pt == 'agent_message':
+        raw_c = p.get('content')
+        if isinstance(raw_c, str):
+            texts = [raw_c] if raw_c.strip() else []
+        else:
+            texts = [c.get('text') for c in (raw_c or ())
+                     if isinstance(c, dict) and c.get('type') in ('input_text', 'output_text', 'text') and (c.get('text') or '').strip()]
+        if not texts:
+            return [], None
+        author, recipient = str(p.get('author') or '').strip(), str(p.get('recipient') or '').strip()
+        route = ('%s → %s' % (author, recipient)) if author and recipient else (author or recipient)
+        body = ('[%s]\n%s' % (route, '\n\n'.join(texts))) if route else '\n\n'.join(texts)
+        self_path = (ctx.get('agent_path') or '/root').strip()
+        ags = ['path:' + ep for ep in dict.fromkeys((author, recipient)) if ep and ep != '/root' and ep != self_path]
+        rec = {'b': [['text', body]], 'origin': 'peer'}
+        if ags:
+            rec['agents'] = ags
+        return [('user', rec, '', '')], None
     if pt == 'reasoning':
         texts = [s.get('text') for s in p.get('summary') or [] if isinstance(s, dict) and s.get('text')]
         texts += [s.get('text') for s in p.get('content') or [] if isinstance(s, dict) and s.get('text')]
@@ -392,11 +442,11 @@ def parse_line(d, ctx, extra=None):
         name, inp = call(p)
         shown, hint, paths = describe(name, inp)
         cid = p.get('call_id') or p.get('id')
-        code = inp.get('input') if isinstance(inp.get('input'), str) else ''
+        code = inp.get('input') if isinstance(inp.get('input'), str) else (inp.get('code') if isinstance(inp.get('code'), str) else '')
         extra_blk = {}
         if paths:
             extra_blk['paths'] = paths
-        if cid and (shown == 'spawn_agent' or (name == 'exec' and JS_SPAWN.search(code))):
+        if cid and (shown == 'spawn_agent' or (name in ('exec', 'js') and JS_SPAWN.search(code))):
             sp = ctx.setdefault('_spawns', [])
             sp.append(cid)
             if len(sp) > 32:

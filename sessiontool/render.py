@@ -520,8 +520,9 @@ class Renderer:
             pre = '<pre>%s</pre>' % esc(it['text'][:5000])
             if not self.mode.standalone:
                 pre = '<template class="lazy-b">%s</template>' % pre
-            return '<details class="fold sys"><summary>系统通知 · %s%s%s</summary>%s</details>' % (
-                fmt(it['ts'], '%H:%M'), hint, nbadges, pre)
+            label = '子代理消息' if it.get('origin') == 'peer' else '系统通知'
+            return '<details class="fold sys"><summary>%s · %s%s%s</summary>%s</details>' % (
+                label, fmt(it['ts'], '%H:%M'), hint, nbadges, pre)
         if k == 'cmd':
             pre = '<pre>%s</pre>' % esc(it['out'])
             if not self.mode.standalone:

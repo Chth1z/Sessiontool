@@ -100,6 +100,13 @@ def describe_tool(name, inp):
             v = inp.get(k)
             if isinstance(v, str) and v.strip():
                 return first(v)
+    if name == 'mcp__ccd_session__start_session':
+        for k in ('title', 'name', 'prompt'):
+            v = inp.get(k)
+            if isinstance(v, str) and v.strip():
+                return first(v)
+    if name == 'mcp__ccd_session_mgmt__get_usage' and not inp:
+        return '查看会话用量'
     if name == 'SubagentHandback':
         for k in ('message', 'summary'):
             v = inp.get(k)
