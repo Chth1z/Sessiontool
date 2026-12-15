@@ -18,7 +18,7 @@ import threading
 from . import providers
 from .util import file_stamp, load_json_dict
 
-SCHEMA = 19
+SCHEMA = 20
 BULK_MIN_FILES = 16
 BULK_MIN_BYTES = 8 * 1024 * 1024
 
@@ -43,7 +43,8 @@ DDL_INDEXES = (
     ('usage_mid', 'CREATE INDEX IF NOT EXISTS usage_mid ON usage(mid)'),
     ('quota_file', 'CREATE INDEX IF NOT EXISTS quota_file ON quota(file)'),
 )
-FTS_TABLE = "CREATE VIRTUAL TABLE search_fts USING fts5(text, content='search_text', content_rowid='rec_id', tokenize='trigram')"
+FTS_TABLE = "CREATE VIRTUAL TABLE search_fts USING fts5(text, content='search_text', content_rowid='rec_id', tokenize='trigram', detail='none')"
+FTS_PG_STMT = "INSERT INTO search_fts(search_fts, rank) VALUES('pgsz', 16384)"
 FTS_TRIGGERS = (
     "CREATE TRIGGER IF NOT EXISTS search_text_ai AFTER INSERT ON search_text BEGIN "
     "INSERT INTO search_fts(rowid, text) VALUES (new.rec_id, new.text); END",
@@ -51,6 +52,21 @@ FTS_TRIGGERS = (
     "INSERT INTO search_fts(search_fts, rowid, text) VALUES('delete', old.rec_id, old.text); END",
 )
 FTS_STMTS = (FTS_TABLE,) + FTS_TRIGGERS
+
+
+def _fts_term_grams(term):
+    """将 >=3 字符搜索词拆为至多 4 个等距 3-gram 精确词元：兼容 FTS5 detail=none（禁用短语位置表），配合外层 LIKE 保证 100% 精确等价。"""
+    s = term.lower()
+    n = len(s)
+    if n < 3 or '\x00' in s:
+        return ()
+    if n == 3:
+        grams = (s,)
+    else:
+        m = n - 3
+        starts = range(m + 1) if m <= 3 else sorted({0, m // 3, (m * 2) // 3, m})
+        grams = tuple(dict.fromkeys(s[i:i + 3] for i in starts))
+    return tuple('"' + g.replace('"', '""') + '"' for g in grams)
 USAGE_COLS = ('mid', 'ts', 'sid', 'model', 'effort', 'speed', 'inp', 'out', 'cr', 'cw5', 'cw1h', 'web', 'think')
 _USAGE_COLS_ALL = ','.join(USAGE_COLS)
 # 同一次回复（mid 相同）可能因流式增量或跨文件复制出现多行：优先取非零且输出最完整的一行，平局取最早文件 / 靠后偏移
@@ -107,7 +123,7 @@ def _parse_file_chunk(fid, path, src, cli, start, ctx, meta, last_ts, is_subagen
         idx = local_idx
         local_idx += 1
         raw_rows.append((idx, fid, off, uuid, parent, ts, sid, kind,
-                         json.dumps(data, ensure_ascii=False) if data is not None else None))
+                         json.dumps(data, ensure_ascii=False, separators=(',', ':')) if data is not None else None))
         if not (sidechain or ctx.get('source') == 'subagent') and kind in SEARCH_KINDS and not (isinstance(data, dict) and data.get('meta')):
             if text:
                 raw_stexts.append((idx, fid, ts, text))
@@ -170,7 +186,7 @@ def _parse_file_chunk(fid, path, src, cli, start, ctx, meta, last_ts, is_subagen
             off += len(line)
     prov.module.finalize_meta(ctx, meta, last_ts)
     guard = _file_guard(path, off)
-    ctx_json = json.dumps(ctx, ensure_ascii=False) if ctx else None
+    ctx_json = json.dumps(ctx, ensure_ascii=False, separators=(',', ':')) if ctx else None
     return off, guard, meta, ctx_json, raw_rows, raw_stexts, raw_stools, uses, quotas
 
 
@@ -286,7 +302,10 @@ class Index:
                 con.execute(stmt)
             self.has_fts = False
             try:
-                for stmt in FTS_STMTS:
+                con.execute(FTS_TABLE)
+                with contextlib.suppress(sqlite3.OperationalError):
+                    con.execute(FTS_PG_STMT)
+                for stmt in FTS_TRIGGERS:
                     con.execute(stmt)
                 self.has_fts = True
             except sqlite3.OperationalError:
@@ -641,6 +660,19 @@ class Index:
         return self.con().execute('SELECT id,file,off,uuid,parent,ts,sid,kind,data FROM rec WHERE file=? AND off>=? ORDER BY off',
                                   (file_id, start)).fetchall()
 
+    def collab_events(self, files):
+        """仅读取含子代理派生或对等通信标记的记录行（SQLite C 层过滤掉 99.7% 普通行，免除大规模子代理全量装配）。"""
+        if not files:
+            return []
+        where = ','.join('%d' % int(f) for f in files)
+        sql = (
+            'SELECT file, off, ts, kind, data FROM rec WHERE file IN (' + where + ") "
+            "AND kind IN ('user','assistant') "
+            'AND (data LIKE \'%"rel":%\' OR data LIKE \'%"has_ag":1%\' OR data LIKE \'%"origin":"peer"%\') '
+            'ORDER BY file, off'
+        )
+        return self.con().execute(sql).fetchall()
+
     def raw(self, file_id, off):
         """按索引里登记过的位置，从原文件读回完整的一行。返回 (这一行, 来源)。"""
         con = self.con()
@@ -716,11 +748,11 @@ class Index:
         esc_like = lambda t: '%' + t.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
         con = self.con()
         if not tools:
-            fts_terms = [t for t in terms if len(t) >= 3]
+            fts_grams = list(dict.fromkeys(g for t in terms if len(t) >= 3 for g in _fts_term_grams(t)))
             conds = ["st.text LIKE ? ESCAPE '\\'" for _ in terms]
             args = [esc_like(t) for t in terms]
-            if self.has_fts and fts_terms:
-                match = ' '.join('"' + t.replace('"', '""') + '"' for t in fts_terms)
+            if self.has_fts and fts_grams:
+                match = ' '.join(fts_grams)
                 sql = ("WITH m AS (SELECT st.rec_id, st.file, st.ts, st.text "
                        "FROM search_fts fts JOIN search_text st ON st.rec_id=fts.rowid "
                        "WHERE search_fts MATCH ? AND " + ' AND '.join(conds)
@@ -742,10 +774,11 @@ class Index:
         f_sub_and = (' AND st.file IN (%s)' % ','.join('%d' % int(f) for f in files)) if files is not None else ''
         f_tool_and = (' AND file IN (%s)' % ','.join('%d' % int(f) for f in files)) if files is not None else ''
         cand_args = []
-        if self.has_fts and len(t0) >= 3:
+        t0_grams = _fts_term_grams(t0) if self.has_fts and len(t0) >= 3 else ()
+        if t0_grams:
             text_q = ("SELECT st.rec_id, st.ts FROM search_fts fts JOIN search_text st ON st.rec_id=fts.rowid "
                       "WHERE search_fts MATCH ? AND st.text LIKE ? ESCAPE '\\'" + f_sub_and)
-            cand_args += ['"' + t0.replace('"', '""') + '"', lk0]
+            cand_args += [' '.join(t0_grams), lk0]
         else:
             text_q = "SELECT st.rec_id, st.ts FROM search_text st WHERE st.text LIKE ? ESCAPE '\\'" + f_sub_and
             cand_args += [lk0]

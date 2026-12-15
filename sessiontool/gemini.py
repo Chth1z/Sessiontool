@@ -14,7 +14,10 @@ import re
 import sqlite3
 from urllib.parse import unquote, urlsplit
 
-from .util import UUID_RE, compact_line, norm_plan_status, readonly_sqlite, tool_hint, tool_search_text, url_domain
+from .util import (
+    UUID_RE, compact_line, norm_plan_status, readonly_sqlite,
+    tool_hint, tool_search_text, trim_peer_text, url_domain,
+)
 
 USER_REQ_TAG = re.compile(r'<(/?)USER_REQUEST>')
 USER_META = re.compile(r'\s*<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b[^>]*>.*?</\1>\s*', re.S)
@@ -27,7 +30,7 @@ SYS_SPLIT = re.compile(
 SYS_CLOSE = re.compile(r'\s*</SYSTEM_MESSAGE>\s*$')
 STEP_TS = re.compile(r'^(?:(?:Created|Completed) At: [^\r\n]*\r?\n)+')
 EFFORTS = frozenset(('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'thinking'))
-MAX_NOTE = 8000
+MAX_NOTE = 5000
 EDIT_ARGS = {
     'edit_file': ('Path',),
     'write_file': ('Path',),
@@ -602,7 +605,7 @@ def parse_line(d, ctx, gen_meta=None):
                 extra_blk['paths'] = paths
             if name in ('invoke_subagent', 'run_workflow') or (name == 'swarm' and str(inp.get('action') or '').strip() == 'add'):
                 extra_blk['rel'] = 'spawn'
-                pmsg = compact_line(inp.get('Prompt') or inp.get('brief') or inp.get('Description') or '', 240)
+                pmsg = trim_peer_text(inp.get('Prompt') or inp.get('brief') or inp.get('Description') or '', 1200)
                 if pmsg:
                     extra_blk['peer_msg'] = pmsg
             elif name == 'swarm':
@@ -613,12 +616,12 @@ def parse_line(d, ctx, gen_meta=None):
                 if UUID_RE.fullmatch(rcp):
                     extra_blk['agent_ref'] = rcp.lower()
                     extra_blk['peer_to'] = rcp.lower()
-                pmsg = compact_line(inp.get('Message') or '', 240)
+                pmsg = trim_peer_text(inp.get('Message') or '', 1200)
                 if pmsg:
                     extra_blk['peer_msg'] = pmsg
             elif name == 'post_message':
                 extra_blk['rel'] = 'peer'
-                pmsg = compact_line(inp.get('text') or '', 240)
+                pmsg = trim_peer_text(inp.get('text') or '', 1200)
                 if pmsg:
                     extra_blk['peer_msg'] = pmsg
             elif name == 'manage_subagents' and isinstance(inp.get('ConversationIds'), list):
@@ -662,10 +665,11 @@ def parse_line(d, ctx, gen_meta=None):
                     if len(uuids) > 1:
                         agents = uuids
             img_idx = list(range(1, 1 + len(imgs)))
-            res_blk = ['res', cid, 0, text[:300], len(text), img_idx, is_error, [], agent]
+            res_blk = ['res', cid, 0, '', len(text), img_idx, is_error, [], agent]
             if agents:
                 res_blk.append(agents)
-            return [('user', {'b': [res_blk]}, '', text[:2400])], None
+            rec_data = {'b': [res_blk], 'has_ag': 1} if agent else {'b': [res_blk]}
+            return [('user', rec_data, '', text[:1000])], None
         if text:
             return [('user', {'b': [['text', _trim_note(text)]], 'origin': 'task-notification'}, '', '')], None
         return [], None

@@ -10,7 +10,10 @@ import json
 import os
 import re
 
-from .util import UUID_RE, compact_line, norm_plan_status, tool_hint, tool_search_text, url_domain
+from .util import (
+    UUID_RE, compact_line, is_opaque_cipher, norm_plan_status,
+    tool_hint, tool_search_text, trim_peer_text, url_domain,
+)
 
 TS_KEY = 'timestamp'
 CALLS = ('function_call', 'custom_tool_call', 'local_shell_call', 'web_search_call', 'tool_search_call', 'image_generation_call')
@@ -300,13 +303,19 @@ def describe(name, inp):
     if name == 'spawn_agent':
         tn = str(inp.get('task_name') or inp.get('role') or '').strip()
         msg = str(inp.get('message') or inp.get('prompt') or '').strip()
+        if is_opaque_cipher(msg):
+            msg = ''
         if tn or msg:
             return name, first((tn + ': ' + msg) if tn and msg else (tn or msg)), []
+        return name, '', []
     if name in ('send_message', 'followup_task'):
         to = str(inp.get('target') or inp.get('id') or '').strip()
         msg = str(inp.get('message') or '').strip()
+        if is_opaque_cipher(msg):
+            msg = ''
         if to or msg:
             return name, first((to + ': ' + msg) if to and msg else (to or msg)), []
+        return name, '', []
     if name in ('wait_agent', 'close_agent'):
         to = inp.get('target') or inp.get('id') or inp.get('ids')
         if isinstance(to, list):
@@ -553,7 +562,9 @@ def parse_line(d, ctx, extra=None):
             rec['peer_from'] = author
         if recipient:
             rec['peer_to'] = recipient
-        rec['peer_msg'] = compact_line(joined, 240)
+        pmsg = trim_peer_text(joined, 1200)
+        if pmsg:
+            rec['peer_msg'] = pmsg
         if ags:
             rec['agents'] = ags
         return [('user', rec, '', '')], None
@@ -578,9 +589,12 @@ def parse_line(d, ctx, extra=None):
             tn = inp.get('task_name')
             if isinstance(tn, str) and tn.strip():
                 extra_blk['agent_ref'] = 'path:' + tn.strip()
-            pmsg = compact_line(inp.get('message') or inp.get('prompt') or '', 240)
+            raw_m = inp.get('message') or inp.get('prompt') or ''
+            pmsg = trim_peer_text(raw_m, 1200)
             if pmsg:
                 extra_blk['peer_msg'] = pmsg
+            elif is_opaque_cipher(raw_m):
+                extra_blk['cipher'] = 1
         elif shown in ('send_message', 'followup_task'):
             extra_blk['rel'] = 'peer'
             to = inp.get('target') or inp.get('id')
@@ -589,9 +603,12 @@ def parse_line(d, ctx, extra=None):
                 extra_blk['peer_to'] = s_to
                 if s_to != '/root':
                     extra_blk['agent_ref'] = s_to.lower() if UUID_RE.fullmatch(s_to) else ('path:' + s_to)
-            pmsg = compact_line(inp.get('message') or '', 240)
+            raw_m = inp.get('message') or ''
+            pmsg = trim_peer_text(raw_m, 1200)
             if pmsg:
                 extra_blk['peer_msg'] = pmsg
+            elif is_opaque_cipher(raw_m):
+                extra_blk['cipher'] = 1
         elif shown in ('wait_agent', 'close_agent'):
             extra_blk['rel'] = 'ctrl'
             to = inp.get('target') or inp.get('id')
@@ -645,10 +662,11 @@ def parse_line(d, ctx, extra=None):
                     tn = rj.get('task_name') or rj.get('agent_path')
                     if isinstance(tn, str) and tn.strip():
                         agent = 'path:' + tn.strip()
-        res_blk = ['res', cid, 0, text[:300], len(text), images, error, [], agent]
+        res_blk = ['res', cid, 0, '', len(text), images, error, [], agent]
         if agents:
             res_blk.append(agents)
-        return [('user', {'b': [res_blk]}, '', text[:2400])], None
+        rec_data = {'b': [res_blk], 'has_ag': 1} if agent else {'b': [res_blk]}
+        return [('user', rec_data, '', '' if is_opaque_cipher(text) else text[:1000])], None
     return [], None
 
 

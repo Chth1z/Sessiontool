@@ -10,7 +10,6 @@
 """
 import collections
 import dataclasses
-import hashlib
 import json
 import os
 import re
@@ -19,7 +18,7 @@ import time
 import zlib
 
 from . import claude as claude_mod, codex as codex_mod, gemini as gemini_mod, pricing, providers
-from .util import load_json_dict, parse_iso_local as local_time
+from .util import is_opaque_cipher, load_json_dict, parse_iso_local as local_time, trim_peer_text
 
 SUMMARY_KEYS = ('first', 'last', 'n_user', 'n_asst', 'n_tools', 'n_shots', 'n_images', 'n_sent',
                 'n_compact', 'n_branch', 'nfiles', 'first_prompt', 'last_prompt', 'usage', 'day_counts')
@@ -363,17 +362,29 @@ def stats(items, forked=False):
     sent = [it for it in items if it['kind'] == 'sent']
     if sent:
         names['SendUserFile'] += len(sent)
-    # 统计页按天汇总提问和工具调用次数；复刻会话只计复刻点之后的
+    # 统计页按天汇总提问和工具调用次数；复刻会话只计复刻点之后的（按 UTC 分钟前缀缓存本地日期，免除十万级重复时区转换）
     day_counts = {}
+    min_dk = {}
     fork_i = next((i for i, it in enumerate(items) if it['kind'] == 'fork'), None) if forked else None
     for it in items[fork_i + 1:] if fork_i is not None else items:
         k = it['kind']
         if k not in ('user', 'tools'):
             continue
-        dt = local_time(it.get('ts'))
-        if not dt:
+        ts = it.get('ts')
+        if not ts:
             continue
-        dk = dt.date().isoformat()
+        if len(ts) >= 17 and ts[-1] == 'Z' and ts[10] == 'T' and ts[13] == ':':
+            mk = ts[:16]
+            dk = min_dk.get(mk)
+            if dk is None:
+                dt = local_time(mk + ':00Z')
+                dk = dt.date().isoformat() if dt else ''
+                min_dk[mk] = dk
+        else:
+            dt = local_time(ts)
+            dk = dt.date().isoformat() if dt else ''
+        if not dk:
+            continue
         slot = day_counts.get(dk)
         if slot is None:
             slot = [0, 0]
@@ -1130,7 +1141,7 @@ class Catalog:
         """各份记录读到的位置。默认连子代理的记录也算：子代理在跑时，会话的用量跟着变（对话内容不变）。"""
         return tuple((f['id'], f['off']) for f in self.lineage(s) + (list(s.agent_files) if agents else []))
 
-    def spend(self, s, by_file=None):
+    def spend(self, s, by_file=None, sort=True):
         """这个会话自己花的用量，按真实时间排：各份记录和它调用的子代理里、由它自己的记录产生的回复。
         复刻会话里从原会话带来的那段（编号是原会话的）不算，那是原会话的花费。"""
         own = set(s.cli_ids) | {a['cli'] for a in s.agent_files if a['src'] in ('gemini', 'codex')}
@@ -1144,10 +1155,12 @@ class Catalog:
                     if (is_ag or r['sid'] in own) and r['mid'] not in seen:
                         seen.add(r['mid'])
                         rows.append(r)
-            rows.sort(key=lambda r: (ts_us(r['ts']), r['ts'] or ''))
+            if sort:
+                rows.sort(key=lambda r: (ts_us(r['ts']), r['ts'] or ''))
             return rows
         rows = [r for r in self.index.usage(fids) if r['file'] in ag_fids or r['sid'] in own]
-        rows.sort(key=lambda r: (ts_us(r['ts']), r['ts'] or ''))
+        if sort:
+            rows.sort(key=lambda r: (ts_us(r['ts']), r['ts'] or ''))
         return rows
 
     def _title_of(self, s, first_prompt):
@@ -1231,8 +1244,8 @@ class Catalog:
                     by_file[r['file']].append(r)
             computed, to_save = [], []
             for s, isig, sig, isig_s, sig_s, key in missed:
-                st = self._assemble_stats(s, snap)
-                st['usage'] = summary(self.spend(s, by_file))
+                st = self._assemble_stats(s, snap, extras=False)
+                st['usage'] = summary(self.spend(s, by_file, sort=False))
                 base = self._pack_summary(st)
                 out[s.id] = dict(base, title=self._title_of(s, base['first_prompt']))
                 blob = json.dumps(base, ensure_ascii=False, separators=(',', ':'))
@@ -1395,10 +1408,12 @@ class Catalog:
         """(记录, 父子关系)：父会话里更早的部分 + 自己的各份记录，去重后按真实时间（或分段主干/旧分支序）排序。
 
         记录文件只会追加：自己的各份记录只是变长了的话，只读新增的那些行，接在上次的结果后面；
-        以 64 位紧凑摘要替代原文字符串驻留，大幅降低大对话缓存的内存占用。"""
+        以 64 位紧凑摘要替代原文字符串驻留，单文件线性无父会话直接跳过哈希去重。"""
         sig = self.signature(s, agents=False)
         is_codex = s.src == 'codex'
+        is_linear = s.src in ('codex', 'gemini')
         cutoffs = _segment_cutoffs(s.files) if is_codex else None
+        fast_single = is_linear and len(s.files) == 1 and not s.parent
         with self._cache_lock:
             hit = self._merged.get_lru(s.id)
             if hit and hit['sig'] == sig:
@@ -1409,8 +1424,36 @@ class Catalog:
                          and all(read[k] >= v for k, v in hit['read'].items()))
             if grown:
                 out, links = list(hit['out']), dict(hit['links'])
-                seen_u, seen_c, prev_read = set(hit['seen_u']), set(hit['seen_c']), dict(hit['read'])
+                seen_u = set(hit['seen_u']) if hit['seen_u'] is not None else None
+                seen_c = set(hit['seen_c']) if hit['seen_c'] is not None else None
+                prev_read = dict(hit['read'])
+        if fast_single:
+            if grown:
+                new = self._records(s.files, links, prev_read, cutoffs=cutoffs, segmented=is_codex, need_hash=False)
+            else:
+                links = {}
+                out = []
+                new = self._records(s.files, links, cutoffs=cutoffs, segmented=is_codex, need_hash=False)
+            prev_key = (out[-1].get('seg_ord', 0), ts_us(out[-1]['ts'])) if out else (-2, -1)
+            need_sort = False
+            for r in new:
+                cur_key = (r.get('seg_ord', 0), ts_us(r['ts']))
+                if not need_sort and cur_key < prev_key:
+                    need_sort = True
+                prev_key = cur_key
+                out.append(r)
+            if need_sort:
+                out.sort(key=lambda r: (r.get('seg_ord', 0), ts_us(r['ts'])))
+            with self._cache_lock:
+                self._merged.put_lru(s.id, {'sig': sig, 'read': read, 'cutoffs': cutoffs, 'out': out,
+                                            'links': links, 'seen_u': None, 'seen_c': None})
+            return out, links
+
         if grown:
+            if seen_u is None:
+                seen_u = {r['uuid'] for r in out if r['uuid']}
+            if seen_c is None:
+                seen_c = {(r['kind'], r['ts'], r.get('_h')) for r in out}
             new = self._records(s.files, links, prev_read, cutoffs=cutoffs, segmented=is_codex)
         else:
             links = {}
@@ -1440,6 +1483,9 @@ class Catalog:
         need_sort = not grown
         for r in new:
             digest = r.pop('h', None) or r.get('_h')
+            if digest is None:
+                raw_s = json.dumps(r['d'], ensure_ascii=False, separators=(',', ':'))
+                digest = (len(raw_s), hash(raw_s))
             key = (r['kind'], r['ts'], digest)
             if (r['uuid'] and r['uuid'] in seen_u) or key in seen_c:
                 continue
@@ -1460,23 +1506,25 @@ class Catalog:
                                         'links': links, 'seen_u': seen_u, 'seen_c': seen_c})
         return out, links
 
-    def _records(self, files, links, since=None, cutoffs=None, segmented=False):
+    def _records(self, files, links, since=None, cutoffs=None, segmented=False, need_hash=True):
         """各份记录里（since：{文件: 位置} 之后新增的）的记录；只起连接作用的行记进 links。"""
         out = []
+        json_loads = json.loads
         for idx, f in enumerate(files):
             fid = f['id']
             cut = cutoffs.get(fid) if cutoffs else None
             for row in self.index.rows(fid, (since or {}).get(fid, 0)):
                 if row['kind'] == 'link':
-                    links.setdefault(row['uuid'], row['parent'])
+                    if need_hash:
+                        links.setdefault(row['uuid'], row['parent'])
                 else:
                     raw = row['data'] or ''
-                    raw_b = raw.encode('utf-8')
-                    digest = (len(raw_b), int.from_bytes(hashlib.blake2b(raw_b, digest_size=8).digest(), 'little'))
                     is_br = cut is not None and row['off'] >= cut
                     rec = {'file': row['file'], 'off': row['off'], 'uuid': row['uuid'], 'parent': row['parent'],
-                           'ts': row['ts'] or '', 'sid': row['sid'], 'kind': row['kind'], 'h': digest,
-                           'd': json.loads(raw)}
+                           'ts': row['ts'] or '', 'sid': row['sid'], 'kind': row['kind'],
+                           'd': json_loads(raw)}
+                    if need_hash:
+                        rec['h'] = (len(raw), hash(raw))
                     if is_br:
                         rec['seg_branch'] = 'seg_%d' % fid
                     if segmented:
@@ -1533,8 +1581,67 @@ class Catalog:
             row['is_swarm'] = True
         return row
 
+    def _agent_costs_and_fast_parents(self, s, ag_ids, sw, snap):
+        """轻量计算子代理花费与派生父指针（单条 usage SQL + 内存元数据，绝不触发子代理对话装配）。"""
+        ag_set = set(ag_ids)
+        fid_to_aid = {}
+        for aid in ag_ids:
+            for af in (snap.agent_files_by_id.get(aid) or ([snap.agents[aid]] if aid in snap.agents else ())):
+                fid_to_aid[af['id']] = aid
+        cost_by_aid = collections.defaultdict(float)
+        if fid_to_aid:
+            for r in self.index.usage(list(fid_to_aid)):
+                aid = fid_to_aid.get(r['file'])
+                if aid:
+                    cost_by_aid[aid] += sum(pricing.row_parts(r) or ())
+        parent_aid = {}
+        for aid in ag_ids:
+            p = (snap.agent_meta.get(aid) or {}).get('parent') or ''
+            if p in ag_set and p != aid:
+                parent_aid[aid] = p
+        if sw and sw.get('board'):
+            mid_to_aid = {}
+            for mname, minfo in (sw.get('members') or {}).items():
+                mcid = minfo.get('cid') or ''
+                if mname != 'coordinator' and mcid in ag_set:
+                    mid_to_aid[mname] = mcid
+            for b in sw['board']:
+                if b.get('kind') != 'brief':
+                    continue
+                sender = b.get('agent') or ''
+                p_aid = mid_to_aid.get(sender)
+                if not p_aid:
+                    continue
+                for mt in dict.fromkeys(MENTION_RE.findall(b.get('text') or '')):
+                    c_aid = mid_to_aid.get(mt)
+                    if c_aid and c_aid != p_aid and c_aid not in parent_aid:
+                        parent_aid[c_aid] = p_aid
+        return dict(cost_by_aid), parent_aid
+
+    def _agent_first_readable_prompt(self, aid, snap):
+        """当 Codex spawn_agent 入参被加密时，按需只读该子代理前几行提取可读首条指令。"""
+        afs = snap.agent_files_by_id.get(aid) or ([snap.agents[aid]] if aid in snap.agents else ())
+        if not afs:
+            return ''
+        prov = providers.get(afs[0]['src'])
+        rows = self.index.con().execute(
+            "SELECT data FROM rec WHERE file=? AND kind='user' ORDER BY off LIMIT 5", (afs[0]['id'],)
+        ).fetchall()
+        for r in rows:
+            d = load_json_dict(r['data'])
+            if d.get('meta') or d.get('compact') or d.get('origin') in ('task-notification', 'peer'):
+                continue
+            blks = d.get('b') or ()
+            if any(b[0] == 'res' for b in blks):
+                continue
+            txt = prov.clean_prompt('\n\n'.join(b[1] for b in blks if b[0] == 'text'))
+            cleaned = trim_peer_text(txt, 1200)
+            if cleaned and not INTERRUPT.fullmatch(cleaned) and not cleaned.startswith(NOTE_PREFIX):
+                return cleaned
+        return ''
+
     def _collab_bundle(self, s, snap=None):
-        """统一构建并缓存会话的多代理/Swarm 协作图谱：同时产出真父子树、对等通信统计、collab_summary 与 /api/collab 全量载荷。"""
+        """统一构建并缓存会话的多代理/Swarm 协作图谱：由 SQLite C 层预筛的 collab_events 驱动，无需装配全部子代理对话。"""
         snap = snap or self._snap
         cur_cli = s.cli_ids[-1] if s.cli_ids else ''
         sw = snap.swarms.get(cur_cli) if s.src == 'gemini' and cur_cli else None
@@ -1549,34 +1656,23 @@ class Catalog:
             return hit[1]
 
         ag_set = set(ag_ids)
-        fid_to_aid = {}
-        for aid in ag_ids:
-            for af in (snap.agent_files_by_id.get(aid) or ([snap.agents[aid]] if aid in snap.agents else ())):
-                fid_to_aid[af['id']] = aid
-        cost_by_aid = collections.defaultdict(float)
-        if fid_to_aid:
-            for r in self.index.usage(list(fid_to_aid)):
-                aid = fid_to_aid.get(r['file'])
-                if aid:
-                    cost_by_aid[aid] += sum(pricing.row_parts(r) or ())
+        cost_by_aid, parent_aid = self._agent_costs_and_fast_parents(s, ag_ids, sw, snap)
         own_sids = set(s.cli_ids)
         root_fids = [f['id'] for f in s.files]
         root_cost = sum(sum(pricing.row_parts(r) or ()) for r in self.index.usage(root_fids) if r['sid'] in own_sids) if root_fids else 0.0
 
-        parent_aid = {}
-        for aid in ag_ids:
-            p = (snap.agent_meta.get(aid) or {}).get('parent') or ''
-            if p in ag_set and p != aid:
-                parent_aid[aid] = p
-
-        # 扫描主会话与各子代理的已装配条目，提取 spawn 派生边与 peer 对等通信
         pmap = self._path_map(s, snap)
-        root_items = self.content(s)['items']
-        items_by_actor = [('', root_items)]
-        for aid in ag_ids:
-            ac = self.agent_content(aid)
-            if ac:
-                items_by_actor.append((aid, ac['items']))
+        resolve_fn = self._agent_resolver(s, snap)
+
+        def norm_agents(raw):
+            out = []
+            for x in raw:
+                if not isinstance(x, str) or not x:
+                    continue
+                v = resolve_fn(x)
+                if v and v not in out:
+                    out.append(v)
+            return out
 
         def resolve_ep(raw):
             if not isinstance(raw, str) or not raw.strip():
@@ -1601,48 +1697,159 @@ class Catalog:
                 cur = parent_aid.get(cur, '')
             return False
 
-        raw_spawn_msgs = []
-        raw_peer_msgs = []
-        has_outgoing_peer = set()
-        incoming_notes = []
-        for actor_aid, items in items_by_actor:
-            for it in items:
-                if it['kind'] == 'tools':
-                    for t in it['tools']:
-                        rel = t.get('rel')
-                        if rel == 'spawn':
-                            targets = [x for x in (t.get('agents') or ([t['agent']] if t.get('agent') else ()))
-                                       if x in ag_set and x != actor_aid]
-                            for tgt in targets:
-                                if actor_aid and tgt not in parent_aid and not creates_cycle(tgt, actor_aid):
-                                    parent_aid[tgt] = actor_aid
-                            if targets and (t.get('peer_msg') or t.get('hint')):
-                                raw_spawn_msgs.append((it.get('ts') or '', actor_aid, targets, t.get('peer_msg') or t.get('hint') or ''))
-                        elif rel == 'peer':
-                            targets = [x for x in (t.get('agents') or ([t['agent']] if t.get('agent') else ()))
-                                       if x in ag_set and x != actor_aid]
-                            if not targets and t.get('peer_to'):
-                                ep = resolve_ep(t['peer_to'])
-                                if ep is not None and ep != actor_aid:
-                                    targets = [ep]
-                            if targets:
-                                has_outgoing_peer.add(actor_aid)
-                                raw_peer_msgs.append((it.get('ts') or '', actor_aid, targets, t.get('peer_msg') or t.get('hint') or ''))
-                elif it['kind'] == 'note' and it.get('origin') == 'peer':
-                    src_ep = resolve_ep(it.get('peer_from') or '')
-                    dst_ep = resolve_ep(it.get('peer_to') or '')
-                    if dst_ep is None:
-                        dst_ep = actor_aid
-                    if src_ep is None and it.get('agents'):
-                        cands = [x for x in it['agents'] if x in ag_set and x != dst_ep]
-                        if len(cands) == 1:
-                            src_ep = cands[0]
-                    if src_ep is not None and src_ep != dst_ep:
-                        incoming_notes.append((it.get('ts') or '', src_ep, [dst_ep], it.get('peer_msg') or it.get('text', '')[:240]))
+        # 单次 SQL 扫描主会话与全部子代理文件里的派生/对等通信事件（自动剔除分段回退尾支与重启重复块）
+        fid_actor = {}
+        fid_cutoffs = {}
+        if s.files:
+            for f in s.files:
+                fid_actor[f['id']] = ''
+            if s.src == 'codex':
+                fid_cutoffs.update(_segment_cutoffs(s.files))
+        for aid in ag_ids:
+            afs = snap.agent_files_by_id.get(aid) or ([snap.agents[aid]] if aid in snap.agents else ())
+            for af in afs:
+                fid_actor[af['id']] = aid
+            if afs and afs[0]['src'] == 'codex':
+                fid_cutoffs.update(_segment_cutoffs(afs))
 
-        for ts_v, src_ep, dsts, txt in incoming_notes:
-            if src_ep not in has_outgoing_peer:
-                raw_peer_msgs.append((ts_v, src_ep, dsts, txt))
+        calls_by_key = {}
+        ordered_calls = []
+        seen_notes = set()
+        incoming_notes = []
+        json_loads = json.loads
+        for row in self.index.collab_events(list(fid_actor)):
+            fid = row['file']
+            cut = fid_cutoffs.get(fid)
+            if cut is not None and row['off'] >= cut:
+                continue
+            actor_aid = fid_actor[fid]
+            d = json_loads(row['data'] or '{}')
+            if d.get('meta'):
+                continue
+            rk, rts = row['kind'], row['ts'] or ''
+            if rk == 'assistant':
+                for blk in d.get('b') or ():
+                    if blk[0] != 'use':
+                        continue
+                    cid = blk[1]
+                    extra = blk[5] or {}
+                    rel = extra.get('rel') or ''
+                    if cid and (actor_aid, cid) in calls_by_key:
+                        continue
+                    raw_use = list(extra.get('agent_refs') or ())
+                    if extra.get('agent_ref'):
+                        raw_use.insert(0, extra['agent_ref'])
+                    entry = {
+                        'actor': actor_aid, 'ts': rts, 'rel': rel, 'hint': blk[3] or '',
+                        'agents': norm_agents(raw_use),
+                        'peer_to': extra.get('peer_to') or '',
+                        'peer_msg': extra.get('peer_msg') or '',
+                        'cipher': bool(extra.get('cipher')),
+                    }
+                    if cid:
+                        calls_by_key[(actor_aid, cid)] = entry
+                    ordered_calls.append(entry)
+            elif rk == 'user':
+                for blk in d.get('b') or ():
+                    if blk[0] == 'res':
+                        tu = calls_by_key.get((actor_aid, blk[1]))
+                        if tu is not None:
+                            raw_res = list(blk[9]) if len(blk) > 9 and isinstance(blk[9], list) else ([blk[8]] if blk[8] else [])
+                            res_ags = norm_agents(raw_res)
+                            for x in res_ags:
+                                if x not in tu['agents']:
+                                    tu['agents'].append(x)
+                            if res_ags and not tu['rel']:
+                                tu['rel'] = 'spawn'
+                if d.get('origin') == 'peer':
+                    pmsg = trim_peer_text(d.get('peer_msg') or '')
+                    if not pmsg:
+                        raw_txt = '\n\n'.join(b[1] for b in (d.get('b') or ()) if b[0] == 'text')
+                        pmsg = trim_peer_text(raw_txt)
+                    nkey = (actor_aid, rts, pmsg)
+                    if pmsg and nkey not in seen_notes:
+                        seen_notes.add(nkey)
+                        src_ep = resolve_ep(d.get('peer_from') or '')
+                        dst_ep = resolve_ep(d.get('peer_to') or '')
+                        if dst_ep is None:
+                            dst_ep = actor_aid
+                        if src_ep is None:
+                            note_ags = norm_agents(d.get('agents') or ())
+                            cands = [x for x in note_ags if x in ag_set and x != dst_ep]
+                            if len(cands) == 1:
+                                src_ep = cands[0]
+                        if src_ep is not None and src_ep != dst_ep:
+                            incoming_notes.append((rts, src_ep, dst_ep, pmsg))
+
+        raw_spawn_msgs = []
+        plain_out = collections.defaultdict(list)
+        cipher_out = collections.defaultdict(list)
+        plain_in = collections.defaultdict(list)
+
+        for ts_v, src_ep, dst_ep, pmsg in incoming_notes:
+            plain_in[(src_ep, dst_ep)].append((ts_v, pmsg))
+
+        for tu in ordered_calls:
+            rel = tu['rel']
+            actor_aid = tu['actor']
+            if rel == 'spawn':
+                targets = [x for x in tu['agents'] if x in ag_set and x != actor_aid]
+                for tgt in targets:
+                    if actor_aid and tgt not in parent_aid and not creates_cycle(tgt, actor_aid):
+                        parent_aid[tgt] = actor_aid
+                if targets:
+                    s_txt = tu['peer_msg']
+                    if not s_txt and len(targets) == 1 and not (sw and sw.get('board')):
+                        s_txt = self._agent_first_readable_prompt(targets[0], snap)
+                    if not s_txt and not tu['cipher'] and tu['hint'] and not is_opaque_cipher(tu['hint']):
+                        s_txt = tu['hint']
+                    if not s_txt and tu['cipher']:
+                        # 加密 spawn_agent 无可读首问时，若已有接收端明文往来则不输出纯路径占位，避免噪声卡片
+                        if not any(plain_in.get((actor_aid, t)) for t in targets):
+                            role = (snap.agent_meta.get(targets[0]) or {}).get('role') or '' if len(targets) == 1 else ''
+                            s_txt = ('派生子代理（%s）' % role) if role else '派生子代理'
+                    if s_txt:
+                        raw_spawn_msgs.append((tu['ts'], actor_aid, targets, s_txt))
+            elif rel == 'peer':
+                targets = [x for x in tu['agents'] if x in ag_set and x != actor_aid]
+                if not targets and tu['peer_to']:
+                    ep = resolve_ep(tu['peer_to'])
+                    if ep is not None and ep != actor_aid:
+                        targets = [ep]
+                for tgt in targets:
+                    pair = (actor_aid, tgt)
+                    if tu['peer_msg'] and not tu['cipher']:
+                        plain_out[pair].append((tu['ts'], tu['peer_msg']))
+                    else:
+                        h_clean = '' if is_opaque_cipher(tu['hint']) else tu['hint']
+                        cipher_out[pair].append((tu['ts'], h_clean, tu['cipher']))
+
+        # 明文优先合并：接收方有明文 agent_message 时优先采用明文并彻底丢弃发送方 Fernet 密文；仅在确实无任何明文时降级提示
+        raw_peer_msgs = []
+        for pair in dict.fromkeys(list(plain_out) + list(plain_in) + list(cipher_out)):
+            src_aid, dst_aid = pair
+            p_out = plain_out.get(pair, ())
+            p_in = plain_in.get(pair, ())
+            c_out = cipher_out.get(pair, ())
+            if p_out and not c_out:
+                chosen = p_out if len(p_out) >= len(p_in) else p_in
+                for ts_v, txt in chosen:
+                    raw_peer_msgs.append((ts_v, src_aid, [dst_aid], txt))
+            elif p_in:
+                for ts_v, txt in p_in:
+                    raw_peer_msgs.append((ts_v, src_aid, [dst_aid], txt))
+                for ts_v, txt in p_out:
+                    raw_peer_msgs.append((ts_v, src_aid, [dst_aid], txt))
+                for ts_v, h_clean, is_ciph in c_out[len(p_in):]:
+                    fallback = '（该条代理消息正文已被 Codex 加密）' if is_ciph else (h_clean or '（代理通信）')
+                    raw_peer_msgs.append((ts_v, src_aid, [dst_aid], fallback))
+            elif p_out:
+                for ts_v, txt in p_out:
+                    raw_peer_msgs.append((ts_v, src_aid, [dst_aid], txt))
+            elif c_out:
+                for ts_v, h_clean, is_ciph in c_out:
+                    fallback = '（该条代理消息正文已被 Codex 加密）' if is_ciph else (h_clean or '（代理通信）')
+                    raw_peer_msgs.append((ts_v, src_aid, [dst_aid], fallback))
 
         is_swarm = bool(sw)
         members = []
@@ -1868,15 +2075,16 @@ class Catalog:
             return b['collab']
         return {'is_swarm': False, 'title': '', 'goal': None, 'threads': [], 'members': [], 'edges': [], 'messages': []}
 
-    def _assemble_stats(self, s, snap=None):
+    def _assemble_stats(self, s, snap=None, extras=True):
         prov = providers.get(s.src)
         recs, links = self.merged(s)
         items = assemble(recs, links, set(s.cli_ids), bool(s.parent), has_branches=prov.has_branches,
                          resolve_agent=self._agent_resolver(s, snap), clean_fn=prov.clean_prompt)
         st = stats(items, bool(s.parent))
-        plan, webs = _extract_plan_and_web(items)
-        st['plan'] = plan
-        st['web_sources'] = webs
+        if extras:
+            plan, webs = _extract_plan_and_web(items)
+            st['plan'] = plan
+            st['web_sources'] = webs
         st['items'] = items
         st['nfiles'] = len(self.lineage(s))
         return st
@@ -1917,10 +2125,47 @@ class Catalog:
         prov = providers.get(s.src)
         no_app = s.unlisted or s.orphan or s.src != 'claude'
         ag_ids = s.agent_ids or tuple(dict.fromkeys(re.sub(r'^agent-', '', a['cli']) for a in s.agent_files))
-        cb = self._collab_bundle(s, snap)
-        cost_map = cb['cost_by_aid'] if cb else {}
-        parent_map = cb['parent_aid'] if cb else {}
-        is_sw = cb['is_swarm'] if cb else False
+        sw = snap.swarms.get(current) if s.src == 'gemini' and current else None
+        cb = None
+        if sw or ag_ids:
+            sw_sig = (sw['title'], sw['board_n'], tuple((k, v['state'], v['model']) for k, v in sw['members'].items())) if sw else None
+            sig_key = (snap.ver, self.signature(s), pricing.signature(), sw_sig)
+            with self._cache_lock:
+                hit = self._collab.get_lru(s.id)
+            if hit and hit[0] == sig_key:
+                cb = hit[1]
+        if cb is not None:
+            cost_map = cb['cost_by_aid']
+            parent_map = cb['parent_aid']
+            is_sw = cb['is_swarm']
+            collab_sum = cb['summary']
+        elif sw or ag_ids:
+            # 打开会话页轻量路径：不扫全量子代理记录，仅由内存快照与单条 usage SQL 生成工作区概览，拓扑详情留待 /api/collab 按需计算
+            cost_map, parent_map = self._agent_costs_and_fast_parents(s, ag_ids, sw, snap)
+            is_sw = bool(sw)
+            running_n = sum(1 for aid in ag_ids if (snap.agent_meta.get(aid) or {}).get('state') == 'running')
+            if is_sw:
+                sw_mems = sw.get('members') or {}
+                sw_cids = {v.get('cid') for k, v in sw_mems.items() if k != 'coordinator' and v.get('cid')}
+                n_members = max(1, len(sw_mems)) + sum(1 for aid in ag_ids if aid not in sw_cids)
+                n_msgs = sw.get('board_n', 0)
+            else:
+                n_members = 1 + len(ag_ids)
+                n_msgs = sum(
+                    1 for it in c['items']
+                    if (it['kind'] == 'note' and it.get('origin') == 'peer')
+                    or (it['kind'] == 'tools' and any(t.get('rel') == 'peer' for t in it['tools']))
+                )
+            collab_sum = {
+                'is_swarm': is_sw,
+                'title': (sw.get('title') if sw else '') or '',
+                'members': n_members,
+                'running': running_n,
+                'edges': max(0, n_members - 1),
+                'messages': n_msgs,
+            }
+        else:
+            cost_map, parent_map, is_sw, collab_sum = {}, {}, False, None
         subagents = [(aid, self._subagent_row(aid, snap, cost=cost_map.get(aid, 0.0),
                                               parent=parent_map.get(aid, ''), is_swarm=is_sw))
                      for aid in ag_ids]
@@ -1963,7 +2208,7 @@ class Catalog:
             'agents': len(ag_ids), 'subagents': ordered_subs,
             'plan': c.get('plan'), 'changed': _format_changed_info(c.get('changed'), s.cwd),
             'web_sources': c.get('web_sources') or [],
-            'collab_summary': cb['summary'] if cb else None,
+            'collab_summary': collab_sum,
             'created': s.created or None, 'first': c['first'], 'last': c['last'],
             'model': s.model, 'model_name': pricing.model_name(s.model) if s.model else '', 'effort': s.effort,
             'permission': s.permission, 'turns': s.turns, 'branches': s.branches,

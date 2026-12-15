@@ -11,6 +11,25 @@ from urllib.request import pathname2url
 
 HINT_KEYS = ('description', 'file_path', 'command', 'cmd', 'pattern', 'query', 'url', 'skill', 'prompt', 'path')
 UUID_RE = re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b', re.I)
+FERNET_RE = re.compile(r'^gAAAAA[A-Za-z0-9_=-]{40,}$')
+
+
+def is_opaque_cipher(s):
+    """识别 Codex 0.177+ 进程间代理通信使用的 Fernet 密文（gAAAAA…），避免将密文当作可读摘要或消息展示。"""
+    if not isinstance(s, str):
+        return False
+    st = s.strip()
+    return len(st) >= 46 and st.startswith('gAAAAA') and bool(FERNET_RE.fullmatch(st))
+
+
+def trim_peer_text(s, limit=1200):
+    """整理跨代理通信正文：拒绝密文，保留自然段落换行并裁剪至合理长度。"""
+    if not isinstance(s, str):
+        return ''
+    st = s.strip()
+    if not st or is_opaque_cipher(st):
+        return ''
+    return st if len(st) <= limit else st[:limit].rstrip() + '…'
 
 
 def norm_plan_status(raw):
@@ -38,12 +57,12 @@ def url_domain(url):
     return host[4:] if host.startswith('www.') else host
 
 
-def tool_search_text(inp, limit=2000):
-    """深度优先提取工具入参的前 limit 字符可检索文本：在拷贝超长字符串前就地切片并早停，免除大文件 JSON 序列化开销。"""
+def tool_search_text(inp, limit=1000):
+    """深度优先提取工具入参的前 limit 字符可检索文本：跳过不可检索密文，并在拷贝超长字符串前就地切片早停。"""
     if inp is None:
         return ''
     if isinstance(inp, str):
-        return inp[:limit]
+        return '' if is_opaque_cipher(inp) else inp[:limit]
     parts, total = [], 0
     stack = [inp]
     while stack and total < limit:
@@ -58,7 +77,7 @@ def tool_search_text(inp, limit=2000):
                 stack.append(v)
         elif cur is not None:
             s = cur if isinstance(cur, str) else str(cur)
-            if s:
+            if s and not is_opaque_cipher(s):
                 chunk = s[:limit - total]
                 parts.append(chunk)
                 total += len(chunk) + 1
@@ -112,9 +131,13 @@ def tool_hint(inp):
     if not isinstance(inp, dict):
         return ''
     for k in HINT_KEYS:
-        if inp.get(k):
+        val = inp.get(k)
+        if val:
+            s = str(val)
+            if is_opaque_cipher(s):
+                continue
             # 路径要完整保留（用来汇总改过的文件），其余只是一行提示
-            return str(inp[k]).replace('\n', ' ')[:400 if k in ('file_path', 'path') else 120]
+            return s.replace('\n', ' ')[:400 if k in ('file_path', 'path') else 120]
     return ''
 
 

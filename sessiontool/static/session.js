@@ -623,6 +623,8 @@
     const d = readInfo();
     const collabTab = $('[data-it="collab"]', inspEl);
     if (collabTab) collabTab.hidden = !d?.collab_summary;
+    const runDot = $('.tab-dot', inspEl);
+    if (runDot) runDot.hidden = !(d?.subagents || []).some(a => a.state === 'running');
     if (inspTab === 'collab' && !d?.collab_summary) inspTab = 'ws';
     for (const b of $$('[data-it]', inspEl)) {
       const on = b.dataset.it === inspTab;

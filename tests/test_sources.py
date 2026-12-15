@@ -144,7 +144,7 @@ class CodexTest(StoreCase):
         prompt = c['items'][0]
         self.assertEqual(load_image(self.app.index, prompt['imgs'][0]), (PNG, 'image/png'))
         shell, patch = c['items'][2]['tools']
-        self.assertEqual((shell['name'], shell['hint'], shell['error'], shell['preview']), ('shell', 'pytest -q', True, '1 failed'))
+        self.assertEqual((shell['name'], shell['hint'], shell['error']), ('shell', 'pytest -q', True))
         self.assertEqual((patch['name'], patch['hint']), ('apply_patch', 'src/a.py'))
         self.assertEqual([p for p, _, _ in c['changed']], ['src/a.py', 'src/b.py'])
         d = load_tool(self.app.index, self.app.sources, shell['use'], shell['res'])
@@ -787,6 +787,76 @@ class CodexTest(StoreCase):
         exp = export_html(cat, s)
         self.assertIn('<script type="application/json" id="collab">', exp)
 
+    def test_codex_fernet_ciphertext_stripped_and_reconciled_with_receiver_plaintext(self):
+        root_tid = '01a29000-0000-7000-8000-000000000001'
+        alpha_tid = '01a29000-1111-7000-8000-000000000011'
+        beta_tid = '01a29000-2222-7000-8000-000000000022'
+        fernet_spawn_a = 'gAAAAABp9xK7' + ('A1b2C3d4_-' * 12) + '=='
+        fernet_spawn_b = 'gAAAAABp9xK8' + ('E5f6G7h8_-' * 12) + '=='
+        fernet_peer_ab = 'gAAAAABp9xL2' + ('J9k0L1m2_-' * 12) + '=='
+        fernet_unrecv = 'gAAAAABp9xM9' + ('N3p4Q5r6_-' * 12) + '=='
+
+        self.rollout([
+            cx(0, 'session_meta', {'id': root_tid, 'cwd': 'C:\\work\\cxcipher'}),
+            cx(1, 'turn_context', {'model': 'gpt-6.3-astra', 'effort': 'high'}),
+            cx(2, 'response_item', {'type': 'message', 'role': 'user',
+                                    'content': [{'type': 'input_text', 'text': '测试加密子代理通信净化'}]}),
+            cx(3, 'response_item', {'type': 'function_call', 'name': 'spawn_agent', 'call_id': 'sp_a',
+                                    'arguments': json.dumps({'task_name': '/root/alpha', 'message': fernet_spawn_a})}),
+            cx(3, 'response_item', {'type': 'function_call_output', 'call_id': 'sp_a', 'output': alpha_tid}),
+            cx(4, 'response_item', {'type': 'function_call', 'name': 'spawn_agent', 'call_id': 'sp_b',
+                                    'arguments': json.dumps({'task_name': '/root/beta', 'message': fernet_spawn_b})}),
+            cx(4, 'response_item', {'type': 'function_call_output', 'call_id': 'sp_b', 'output': beta_tid}),
+            # 发送给 beta 但接收方尚未落盘 agent_message 的孤立加密催办
+            cx(8, 'response_item', {'type': 'function_call', 'name': 'followup_task', 'call_id': 'fu_b',
+                                    'arguments': json.dumps({'target': '/root/beta', 'message': fernet_unrecv})}),
+            cx(8, 'response_item', {'type': 'function_call_output', 'call_id': 'fu_b', 'output': 'ok'}),
+            cx(9, 'response_item', {'type': 'message', 'role': 'assistant',
+                                    'content': [{'type': 'output_text', 'text': '完成'}]}),
+        ], name=root_tid)
+
+        self.rollout([
+            cx(3, 'session_meta', {'id': alpha_tid, 'cwd': 'C:\\work\\cxcipher', 'source': {'subagent': {'thread_spawn': {
+                'parent_thread_id': root_tid, 'agent_path': '/root/alpha', 'agent_nickname': 'Alpha'}}}}),
+            cx(4, 'response_item', {'type': 'message', 'role': 'user',
+                                    'content': [{'type': 'input_text', 'text': 'Alpha 首问明文：审计存储引擎\n\n保持零回归'}]}),
+            cx(5, 'response_item', {'type': 'function_call', 'name': 'send_message', 'call_id': 'sm_ab',
+                                    'arguments': json.dumps({'target': '/root/beta', 'message': fernet_peer_ab})}),
+            cx(5, 'response_item', {'type': 'function_call_output', 'call_id': 'sm_ab', 'output': 'sent'}),
+        ], name=alpha_tid)
+
+        multiline_plain = '审计结论第一段：FTS5 detail=none 可省 100MB。\n\n审计结论第二段：用 LIKE 做精确复核。'
+        self.rollout([
+            cx(4, 'session_meta', {'id': beta_tid, 'cwd': 'C:\\work\\cxcipher', 'source': {'subagent': {'thread_spawn': {
+                'parent_thread_id': root_tid, 'agent_path': '/root/beta', 'agent_nickname': 'Beta'}}}}),
+            cx(4, 'response_item', {'type': 'message', 'role': 'user',
+                                    'content': [{'type': 'input_text', 'text': 'Beta 首问明文：复核检索精度'}]}),
+            cx(6, 'response_item', {'type': 'agent_message', 'author': '/root/alpha', 'recipient': '/root/beta',
+                                    'content': [{'type': 'input_text', 'text': multiline_plain}]}),
+        ], name=beta_tid)
+
+        cat = self.open()
+        s = {x.id: x for x in cat.sessions}['codex_' + root_tid]
+        c = cat.content(s)
+        all_hints = [t['hint'] for it in c['items'] if it['kind'] == 'tools' for t in it['tools']]
+        self.assertTrue(all('gAAAAA' not in h for h in all_hints), all_hints)
+        self.assertEqual(all_hints, ['/root/alpha', '/root/beta', '/root/beta'])
+        # 含工具检索绝不命中 Fernet 密文碎片
+        self.assertEqual(cat.search('gAAAAABp9x', tools=True), [])
+
+        cb = cat.collab(s)
+        cb_dump = json.dumps(cb, ensure_ascii=False)
+        self.assertNotIn('gAAAAA', cb_dump)
+        # spawn_agent 密文回退到子代理可读首问；send_message 密文与接收方多段明文 agent_message 合并为 1 条完整明文；无明文时显示加密提示
+        msg_texts = [m['text'] for m in cb['messages']]
+        self.assertIn('Alpha 首问明文：审计存储引擎\n\n保持零回归', msg_texts)
+        self.assertIn(multiline_plain, msg_texts)
+        self.assertIn('（该条代理消息正文已被 Codex 加密）', msg_texts)
+        peer_edges = {(e['from'], e['to']): e['count'] for e in cb['edges'] if e['kind'] == 'peer'}
+        self.assertEqual(peer_edges[(alpha_tid, beta_tid)], 1)
+        self.assertEqual(peer_edges[('root', beta_tid)], 1)
+        self.assertNotIn('gAAAAA', render.session_page(s, c, render.ServerMode(cat.agents, cat.agent_labels), info=cat.info(s)))
+
 
 class GeminiTest(StoreCase):
     def gwrite(self, cid, steps, flavor='antigravity', mode='w'):
@@ -901,7 +971,8 @@ class GeminiTest(StoreCase):
         self.assertIsNone(load_image(self.app.index, prompt['imgs'][1]))
         # 工具调用配对、修改过的文件、失败输出、截图与子代理链接
         ed, cmd, sub_call = c['items'][2]['tools']
-        self.assertEqual((ed['name'], ed['hint'], ed['preview']), ('edit_file', 'd:\\work\\gmproj\\app.py', 'Edited app.py'))
+        self.assertEqual((ed['name'], ed['hint']), ('edit_file', 'd:\\work\\gmproj\\app.py'))
+        self.assertEqual(load_tool(self.app.index, self.app.sources, ed['use'], ed['res'])['result'], 'Edited app.py')
         self.assertEqual([p for p, _, _ in c['changed']], ['d:\\work\\gmproj\\app.py'])
         self.assertEqual((cmd['name'], cmd['hint'], cmd['error'], cmd['nimg']), ('run_command', '运行测试', True, 1))
         self.assertEqual(sub_call['agent'], GSUB)

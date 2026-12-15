@@ -769,18 +769,20 @@ def inspector_aside(info):
     if not info:
         return ''
     has_collab = '' if info.get('collab_summary') else ' hidden'
+    subs = info.get('subagents') or []
+    has_run = '' if any(a.get('state') == 'running' for a in subs) else ' hidden'
     return (
         '<aside class="insp" id="insp" aria-label="会话工作区">'
         '<div class="insp-head">'
         '<div class="insp-tabs" role="tablist">'
-        '<button type="button" role="tab" data-it="ws" class="on">工作区</button>'
+        '<button type="button" role="tab" data-it="ws" class="on">工作区<i class="tab-dot"%s></i></button>'
         '<button type="button" role="tab" data-it="collab"%s>协作图</button>'
         '<button type="button" role="tab" data-it="info">详情</button>'
         '</div>'
         '<button type="button" class="ib sm" data-act="panel" title="收起右侧面板（]）" aria-label="收起右侧面板">%s</button>'
         '</div>'
         '<div class="insp-body" id="insp-body"></div>'
-        '</aside>' % (has_collab, icon('x'))
+        '</aside>' % (has_run, has_collab, icon('x'))
     )
 
 
@@ -918,8 +920,7 @@ def session_view(s, c, mode, parent=None, state='', back=None, info=None, cache=
             '<button type="button" data-act="thinks">折叠全部思考</button>')
     tools = ''
     if info:
-        tools += ibutton('info', '会话详情（I）', ' data-act="info"')
-        tools += ibutton('panel', '右侧工作区面板（]）', ' data-act="panel" aria-expanded="false"')
+        tools += ibutton('panel', '右侧面板（] 开关 · I 详情）', ' data-act="panel" aria-expanded="false"')
     if live:
         tools = LIVE + ibutton('refresh', '立刻重读磁盘（R）', ' data-act="refresh"') + tools
         if info.get('link'):

@@ -279,7 +279,8 @@ class MergeTest(Case):
         s, c = self.content(self.open(), 'file_aaaa1111')
         self.assertEqual(c['n_branch'], 0)
         tools = [t for it in c['items'] if it['kind'] == 'tools' for t in it['tools']]
-        self.assertEqual([t['preview'] for t in tools], ['out 1', 'out 2'])
+        self.assertEqual([load_tool(self.app.index, self.app.sources, t['use'], t['res'])['result'] for t in tools],
+                         ['out 1', 'out 2'])
 
     def test_message_queued_during_a_reply_is_shown(self):
         queued = lambda uuid, prompt, mode, origin, n: {
@@ -1542,6 +1543,47 @@ class Milestone2And3Test(Case):
                          [('subB', '审稿专家', 1, 0, 1)])
         collab1 = json.loads(get('/api/collab?page=' + by['file_bulk0001'].page)[1])
         self.assertIn({'from': 'subA', 'to': 'subB', 'kind': 'peer', 'count': 1}, collab1['edges'])
+
+    def test_fts_detail_none_precision_and_decoupled_fast_info(self):
+        # 验证 SCHEMA 20 FTS5 detail='none' + 等距 3-gram 采样 + LIKE 精确复核（零假阴性与零 3-gram 乱序假阳性）
+        self.write('fts00001', [
+            user('u1', None, '排查 SQLite FTS5 detail=none 在 C:\\work\\proj\\db_engine.py 里的 "phrase" 边界与 100% 召回率', 1, 'fts00001'),
+            asst('a1', 'u1', [
+                {'type': 'text', 'text': '包含 alpha_token 与 beta_token 两段独立标记，以及跨语言混合检索验证。'},
+                {'type': 'tool_use', 'id': 'tu1', 'name': 'Bash', 'input': {'command': 'pytest tests/test_fts_gram_precision.py -q'}},
+            ], 2, 'fts00001'),
+            user('r1', 'a1', [{'type': 'tool_result', 'tool_use_id': 'tu1', 'content': 'tool_output_unique_marker_98765 passed'}], 3, 'fts00001'),
+        ])
+        sub_dir = os.path.join(self.root, 'proj', 'fts00001', 'subagents')
+        os.makedirs(sub_dir, exist_ok=True)
+        for aid in ('fastSub1', 'fastSub2'):
+            with open(os.path.join(sub_dir, 'agent-%s.jsonl' % aid), 'w', encoding='utf-8') as f:
+                for row in [user('su1', None, '子任务 ' + aid, 2, 'fts00001'), asst('sa1', 'su1', '完成 ' + aid, 3, 'fts00001')]:
+                    f.write(json.dumps(row, ensure_ascii=False) + '\n')
+
+        cat = self.open()
+        # 长英文词、中文短语、反斜杠路径、双引号、百分号通配符均精确命中
+        for q in ('SQLite FTS5 detail=none', 'C:\\work\\proj\\db_engine.py', '"phrase"', '100% 召回率', '跨语言混合检索验证', '排查'):
+            hits = cat.search(q)
+            self.assertEqual([g['session'].id for g in hits], ['file_fts00001'], msg=q)
+        # 单一连续词内的 3-gram 乱序/跨段拼接假阳性（detail=none 无位置信息，但全部采样 3-gram 都在该行出现）必须被 LIKE 拦截为 0 命中
+        self.assertEqual(cat.search('alp_token'), [])
+        self.assertEqual(cat.search('alpha_token_nonexistent_tail'), [])
+        # 工具输入与输出仅在 tools=True 时命中
+        self.assertEqual(cat.search('tool_output_unique_marker_98765', tools=False), [])
+        self.assertEqual([g['session'].id for g in cat.search('tool_output_unique_marker_98765', tools=True)], ['file_fts00001'])
+        self.assertEqual([g['session'].id for g in cat.search('test_fts_gram_precision.py', tools=True)], ['file_fts00001'])
+
+        # 验证 info(s) 与 _collab_bundle 解耦：调用 info(s) 不触发重型 _collab 缓存构建，但子代理列表与概览立即可用
+        s = cat.sessions[0]
+        cat._collab.clear()
+        info = cat.info(s)
+        self.assertIsNone(cat._collab.get(s.id))
+        self.assertEqual(len(info['subagents']), 2)
+        self.assertEqual(info['collab_summary']['members'], 3)
+        cb = cat.collab(s)
+        self.assertIsNotNone(cat._collab.get(s.id))
+        self.assertEqual(len(cb['members']), 3)
 
 
 class MarkdownTest(unittest.TestCase):

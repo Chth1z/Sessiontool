@@ -9,7 +9,10 @@ import json
 import os
 import re
 
-from .util import compact_line, flatten_result, is_base64_image, norm_plan_status, tool_hint, tool_search_text, url_domain
+from .util import (
+    compact_line, flatten_result, is_base64_image, norm_plan_status,
+    tool_hint, tool_search_text, trim_peer_text, url_domain,
+)
 
 TS_KEY = 'timestamp'
 _SKIP_BLOB_TYPES = (
@@ -208,6 +211,7 @@ def parse_record(d, sidechain=False):
         if not isinstance(content_val, list):
             return link
         blocks, texts, tools = [], [], []
+        has_ag = False
         for i, b in enumerate(content_val):
             if not isinstance(b, dict):
                 continue
@@ -237,7 +241,7 @@ def parse_record(d, sidechain=False):
                         extra_blk['caption'] = str(inp.get('caption') or '')[:500]
                     elif name in ('Agent', 'Task'):
                         extra_blk['rel'] = 'spawn'
-                        pmsg = compact_line(inp.get('description') or inp.get('prompt') or '', 240)
+                        pmsg = trim_peer_text(inp.get('prompt') or inp.get('description') or '')
                         if pmsg:
                             extra_blk['peer_msg'] = pmsg
                     elif name in ('SendMessage', 'SubagentHandback'):
@@ -246,7 +250,7 @@ def parse_record(d, sidechain=False):
                         if to:
                             extra_blk['peer_to'] = to
                             extra_blk['agent_ref'] = to if re.fullmatch(r'[0-9a-f-]{6,36}', to, re.I) else ('name:' + to)
-                        pmsg = compact_line(inp.get('summary') or inp.get('message') or inp.get('content') or '', 240)
+                        pmsg = trim_peer_text(inp.get('message') or inp.get('content') or inp.get('summary') or '')
                         if pmsg:
                             extra_blk['peer_msg'] = pmsg
                     elif name in ('TaskOutput', 'TaskStop'):
@@ -306,12 +310,19 @@ def parse_record(d, sidechain=False):
                 local = LOCAL_IMAGE.findall(text)[:20]
                 result = d.get('toolUseResult')
                 agent = result.get('agentId') if isinstance(result, dict) else None
-                blocks.append(['res', b.get('tool_use_id'), i, text[:300], len(text), images,
-                               bool(b.get('is_error')), local, agent if isinstance(agent, str) else None])
-                tools.append(text[:2400])
+                ag_str = agent if isinstance(agent, str) and agent else None
+                if ag_str:
+                    has_ag = True
+                head80 = text[:80]
+                res_pv = head80 if ('#' in head80 and 'task' in head80.lower()) else ''
+                blocks.append(['res', b.get('tool_use_id'), i, res_pv, len(text), images,
+                               bool(b.get('is_error')), local, ag_str])
+                tools.append(text[:1000])
         if not blocks:
             return link
         data = {'b': blocks}
+        if has_ag:
+            data['has_ag'] = 1
         if d.get('isMeta'):
             data['meta'] = 1
         if d.get('isCompactSummary'):

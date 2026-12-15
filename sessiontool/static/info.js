@@ -629,12 +629,13 @@
       card.appendChild(hd);
 
       if (cs?.title) card.appendChild(el('div', 'ic-sub', cs.title));
-      if (cs && (cs.is_swarm || cs.edges > 0 || cs.messages > 0 || subs.length >= 2)) {
+      if (cs && (cs.is_swarm || cs.edges > 0 || cs.messages > 0 || subs.length >= 1)) {
         const actRow = el('div', 'ic-acts');
         const bGraph = el('button', 'ic-btn primary');
         bGraph.type = 'button';
         bGraph.dataset.act = 'swarm';
-        bGraph.append(ST.icon('swarm'), el('span', null, cs.messages ? `协作拓扑 & 留言板（${cs.messages}）` : '查看协作拓扑图'));
+        const lbl = cs.messages ? `协作拓扑 & 留言板（${cs.messages}）` : (cs.is_swarm ? '查看 Swarm 协作图' : '查看多代理协作图');
+        bGraph.append(ST.icon('swarm'), el('span', null, lbl));
         const bWide = ibtn('open', '全屏打开协作全景图', 'sm');
         bWide.dataset.act = 'swarm';
         bWide.dataset.wide = '1';
@@ -780,68 +781,148 @@
     }
   };
 
-  /* ---- 交互式 Swarm / 多代理 SVG 协作拓扑图 ---- */
+  /* ---- 交互式 Swarm / 多代理 SVG 协作拓扑图（环形协作网 / 层级派生树双模式） ---- */
+
+  const textWidthEst = (s, chPx) => {
+    let w = 0;
+    for (const ch of String(s || '')) w += ch.charCodeAt(0) > 255 ? chPx * 1.45 : chPx;
+    return w;
+  };
+  const clipToBox = (box, tx, ty, pad = 3) => {
+    const dx = tx - box.cx, dy = ty - box.cy;
+    if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) return [box.cx, box.cy];
+    const hw = box.w / 2 + pad, hh = box.h / 2 + pad;
+    const s = Math.min(
+      Math.abs(dx) > 0.01 ? hw / Math.abs(dx) : 1e9,
+      Math.abs(dy) > 0.01 ? hh / Math.abs(dy) : 1e9,
+    );
+    return [box.cx + dx * s, box.cy + dy * s];
+  };
+  const quadPt = (sx, sy, cx, cy, ex, ey, t) => {
+    const u = 1 - t;
+    return [u * u * sx + 2 * u * t * cx + t * t * ex, u * u * sy + 2 * u * t * cy + t * t * ey];
+  };
+
   const renderTopologySVG = (collab, opt = {}) => {
     const members = collab.members || [], edges = collab.edges || [];
     const compact = !!opt.compact;
+    const mode = opt.mode === 'tree' ? 'tree' : 'ring';
     const byId = new Map(members.map(m => [m.id, m]));
-    // 计算层级：根节点 level 0，按 spawn 边（或 member.parent）向下展开
-    const level = new Map();
-    const roots = members.filter(m => m.is_root || !m.parent || !byId.has(m.parent));
-    const q = [];
-    for (const r of (roots.length ? roots : members.slice(0, 1))) { level.set(r.id, 0); q.push(r.id); }
-    const childMap = new Map();
-    for (const m of members) {
-      if (m.parent && byId.has(m.parent) && m.parent !== m.id) {
-        if (!childMap.has(m.parent)) childMap.set(m.parent, []);
-        childMap.get(m.parent).push(m.id);
-      }
-    }
-    for (const e of edges) {
-      if (e.kind === 'spawn' && byId.has(e.from) && byId.has(e.to) && e.from !== e.to) {
-        if (!childMap.has(e.from)) childMap.set(e.from, []);
-        if (!childMap.get(e.from).includes(e.to)) childMap.get(e.from).push(e.to);
-      }
-    }
-    while (q.length) {
-      const cur = q.shift(), lv = level.get(cur);
-      for (const ch of (childMap.get(cur) || [])) {
-        if (!level.has(ch)) { level.set(ch, lv + 1); q.push(ch); }
-      }
-    }
-    for (const m of members) if (!level.has(m.id)) level.set(m.id, 1);
-
-    const rows = [];
-    const maxPerRow = compact ? 3 : 5;
-    const byLv = new Map();
-    for (const m of members) {
-      const lv = level.get(m.id);
-      if (!byLv.has(lv)) byLv.set(lv, []);
-      byLv.get(lv).push(m);
-    }
-    for (const lv of Array.from(byLv.keys()).sort((a, b) => a - b)) {
-      const arr = byLv.get(lv);
-      for (let i = 0; i < arr.length; i += maxPerRow) rows.push(arr.slice(i, i + maxPerRow));
-    }
-
-    const nodeW = compact ? 84 : 138, nodeH = compact ? 38 : 48;
-    const gapX = compact ? 14 : 26, gapY = compact ? 44 : 58;
-    const maxCols = Math.max(1, ...rows.map(r => r.length));
-    const W = Math.max(compact ? 276 : 560, maxCols * nodeW + (maxCols - 1) * gapX + 36);
-    const H = Math.max(130, rows.length * nodeH + Math.max(0, rows.length - 1) * gapY + 36);
-
     const pos = new Map();
-    rows.forEach((row, rIdx) => {
-      const rowW = row.length * nodeW + (row.length - 1) * gapX;
-      const x0 = (W - rowW) / 2;
-      const y = 18 + rIdx * (nodeH + gapY);
-      row.forEach((m, cIdx) => pos.set(m.id, { x: x0 + cIdx * (nodeW + gapX), y, cx: x0 + cIdx * (nodeW + gapX) + nodeW / 2, cy: y + nodeH / 2 }));
-    });
+    let W, H;
 
-    const svgEl = ST.svg('svg', { class: 'sw-svg', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': '代理协作拓扑图' });
+    const nodeH = compact ? 24 : (mode === 'ring' ? 38 : 42);
+    const nodeRx = compact ? 12 : (mode === 'ring' ? 19 : 11);
+    const calcNodeW = m => {
+      if (compact) {
+        const lbl = m.name.length > 10 ? m.name.slice(0, 9) + '…' : m.name;
+        return Math.max(58, Math.min(92, Math.round(textWidthEst(lbl, 6.4) + 22)));
+      }
+      const lbl = m.name.length > 15 ? m.name.slice(0, 14) + '…' : m.name;
+      const sub = m.model || m.role || (m.is_root ? '主控' : '');
+      const sl = sub.length > 18 ? sub.slice(0, 17) + '…' : sub;
+      return Math.max(108, Math.min(150, Math.round(Math.max(textWidthEst(lbl, 7.2) + 28, textWidthEst(sl, 5.8) + 22))));
+    };
+    const widths = new Map(members.map(m => [m.id, calcNodeW(m)]));
+    const maxNW = Math.max(compact ? 72 : 120, ...Array.from(widths.values()));
+
+    if (mode === 'ring') {
+      const rootM = members.find(m => m.is_root) || members[0];
+      const others = members.filter(m => m !== rootM);
+      const n = members.length;
+      if (compact) {
+        W = 296;
+        H = n <= 2 ? 132 : Math.max(226, Math.min(286, 200 + n * 7));
+      } else {
+        W = 820;
+        H = n <= 2 ? 210 : Math.max(400, Math.min(520, 350 + n * 10));
+      }
+      const cx = W / 2, cy = H / 2;
+      if (n === 1 && rootM) {
+        const nw = widths.get(rootM.id);
+        pos.set(rootM.id, { x: cx - nw / 2, y: cy - nodeH / 2, w: nw, h: nodeH, cx, cy, ang: -Math.PI / 2 });
+      } else if (n === 2 && rootM && others[0]) {
+        const padY = compact ? 16 : 28;
+        const rw = widths.get(rootM.id), ow = widths.get(others[0].id);
+        pos.set(rootM.id, { x: cx - rw / 2, y: padY, w: rw, h: nodeH, cx, cy: padY + nodeH / 2, ang: -Math.PI / 2 });
+        pos.set(others[0].id, { x: cx - ow / 2, y: H - padY - nodeH, w: ow, h: nodeH, cx, cy: H - padY - nodeH / 2, ang: Math.PI / 2 });
+      } else if (rootM) {
+        const ring = [rootM, ...others];
+        const rx = Math.max(compact ? 78 : 220, W / 2 - maxNW / 2 - (compact ? 6 : 16));
+        const ry = Math.max(compact ? 72 : 148, H / 2 - nodeH / 2 - (compact ? 10 : 18));
+        ring.forEach((m, i) => {
+          const ang = -Math.PI / 2 + (2 * Math.PI * i) / ring.length;
+          const mcx = cx + rx * Math.cos(ang), mcy = cy + ry * Math.sin(ang);
+          const nw = widths.get(m.id);
+          pos.set(m.id, { x: mcx - nw / 2, y: mcy - nodeH / 2, w: nw, h: nodeH, cx: mcx, cy: mcy, ang });
+        });
+      }
+    } else {
+      // 派生树（严格层级布局，无横向兄弟穿框）
+      const level = new Map();
+      const roots = members.filter(m => m.is_root || !m.parent || !byId.has(m.parent));
+      const q = [];
+      for (const r of (roots.length ? roots : members.slice(0, 1))) { level.set(r.id, 0); q.push(r.id); }
+      const childMap = new Map();
+      for (const m of members) {
+        if (m.parent && byId.has(m.parent) && m.parent !== m.id) {
+          if (!childMap.has(m.parent)) childMap.set(m.parent, []);
+          childMap.get(m.parent).push(m.id);
+        }
+      }
+      for (const e of edges) {
+        if (e.kind === 'spawn' && byId.has(e.from) && byId.has(e.to) && e.from !== e.to) {
+          if (!childMap.has(e.from)) childMap.set(e.from, []);
+          if (!childMap.get(e.from).includes(e.to)) childMap.get(e.from).push(e.to);
+        }
+      }
+      while (q.length) {
+        const cur = q.shift(), lv = level.get(cur);
+        for (const ch of (childMap.get(cur) || [])) {
+          if (!level.has(ch)) { level.set(ch, lv + 1); q.push(ch); }
+        }
+      }
+      for (const m of members) if (!level.has(m.id)) level.set(m.id, 1);
+
+      const rows = [], byLv = new Map();
+      const maxPerRow = compact ? 3 : 5;
+      for (const m of members) {
+        const lv = level.get(m.id);
+        if (!byLv.has(lv)) byLv.set(lv, []);
+        byLv.get(lv).push(m);
+      }
+      for (const lv of Array.from(byLv.keys()).sort((a, b) => a - b)) {
+        const arr = byLv.get(lv);
+        for (let i = 0; i < arr.length; i += maxPerRow) rows.push(arr.slice(i, i + maxPerRow));
+      }
+      const gapX = compact ? 10 : 20, gapY = compact ? 38 : 54;
+      const maxRowW = Math.max(
+        compact ? 270 : 620,
+        ...rows.map(r => r.reduce((acc, m) => acc + widths.get(m.id), 0) + Math.max(0, r.length - 1) * gapX + 24),
+      );
+      W = maxRowW;
+      H = Math.max(compact ? 116 : 160, rows.length * nodeH + Math.max(0, rows.length - 1) * gapY + 32);
+      rows.forEach((row, rIdx) => {
+        const rowW = row.reduce((acc, m) => acc + widths.get(m.id), 0) + Math.max(0, row.length - 1) * gapX;
+        let x = (W - rowW) / 2;
+        const y = 16 + rIdx * (nodeH + gapY);
+        for (const m of row) {
+          const nw = widths.get(m.id);
+          pos.set(m.id, { x, y, w: nw, h: nodeH, cx: x + nw / 2, cy: y + nodeH / 2, ang: 0 });
+          x += nw + gapX;
+        }
+      });
+    }
+
+    const svgEl = ST.svg('svg', {
+      class: 'sw-svg' + (compact ? ' compact' : '') + ' mode-' + mode,
+      viewBox: `0 0 ${W} ${H}`,
+      role: 'img',
+      'aria-label': mode === 'ring' ? '代理协作网络图' : '代理派生层级图',
+    });
     const defs = ST.svg('defs');
     const mkArrow = (id, cls) => {
-      const mk = ST.svg('marker', { id, viewBox: '0 0 10 10', refX: 8, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' });
+      const mk = ST.svg('marker', { id, viewBox: '0 0 10 10', refX: 8, refY: 5, markerWidth: 5.5, markerHeight: 5.5, orient: 'auto-start-reverse' });
       mk.appendChild(ST.svg('path', { d: 'M1 1.5L9 5L1 8.5Z', class: cls }));
       return mk;
     };
@@ -850,86 +931,234 @@
     svgEl.appendChild(defs);
 
     const edgeG = ST.svg('g', { class: 'g-edges' });
-    const peerPair = new Map();
-    for (const e of edges) {
-      if (e.kind !== 'peer') continue;
-      const k = [e.from, e.to].sort().join('\0');
-      peerPair.set(k, (peerPair.get(k) || 0) + 1);
-    }
-    const peerSeen = new Map();
-    for (const e of edges) {
-      const a = pos.get(e.from), b = pos.get(e.to);
-      if (!a || !b || e.from === e.to) continue;
-      const isSpawn = e.kind === 'spawn';
-      let dStr, lx, ly;
-      if (isSpawn) {
-        const x1 = a.cx, y1 = a.y + nodeH, x2 = b.cx, y2 = b.y;
+    const lblG = ST.svg('g', { class: 'g-labels' });
+
+    const peerEdges = edges.filter(e => e.kind === 'peer' && pos.has(e.from) && pos.has(e.to) && e.from !== e.to);
+    const spawnEdges = edges.filter(e => e.kind === 'spawn' && pos.has(e.from) && pos.has(e.to) && e.from !== e.to);
+
+    if (mode === 'tree') {
+      for (const e of spawnEdges) {
+        const a = pos.get(e.from), b = pos.get(e.to);
+        const x1 = a.cx, y1 = a.y + a.h, x2 = b.cx, y2 = b.y;
         const my = (y1 + y2) / 2;
-        dStr = `M${x1},${y1} C${x1},${my} ${x2},${my} ${x2},${y2 - 2}`;
-      } else {
-        const pairKey = [e.from, e.to].sort().join('\0');
-        const idx = peerSeen.get(pairKey) || 0;
-        peerSeen.set(pairKey, idx + 1);
-        const dx = b.cx - a.cx, dy = b.cy - a.cy, dist = Math.hypot(dx, dy) || 1;
-        const nx = -dy / dist, ny = dx / dist;
-        const bend = (Math.abs(dy) < 10 ? 22 : 16) * (idx % 2 === 0 ? 1 : -1) * (1 + Math.floor(idx / 2) * 0.6);
-        const sx = a.cx + (dx / dist) * (nodeW * 0.36), sy = a.cy + (dy / dist) * (nodeH * 0.48);
-        const ex = b.cx - (dx / dist) * (nodeW * 0.36), ey = b.cy - (dy / dist) * (nodeH * 0.48);
-        const cx = (sx + ex) / 2 + nx * bend, cy = (sy + ey) / 2 + ny * bend;
-        dStr = `M${sx.toFixed(1)},${sy.toFixed(1)} Q${cx.toFixed(1)},${cy.toFixed(1)} ${ex.toFixed(1)},${ey.toFixed(1)}`;
-        lx = 0.25 * sx + 0.5 * cx + 0.25 * ex;
-        ly = 0.25 * sy + 0.5 * cy + 0.25 * ey;
+        const dStr = `M${x1.toFixed(1)},${y1.toFixed(1)} C${x1.toFixed(1)},${my.toFixed(1)} ${x2.toFixed(1)},${my.toFixed(1)} ${x2.toFixed(1)},${(y2 - 2).toFixed(1)}`;
+        edgeG.appendChild(ST.svg('path', {
+          d: dStr, class: 'g-spawn', 'data-from': e.from, 'data-to': e.to, 'marker-end': `url(#as-${uid})`,
+        }));
       }
-      const path = ST.svg('path', {
-        d: dStr,
-        class: isSpawn ? 'g-spawn' : 'g-peer',
-        'data-from': e.from,
-        'data-to': e.to,
-        'marker-end': `url(#${isSpawn ? 'as' : 'ap'}-${uid})`,
-      });
-      edgeG.appendChild(path);
-      if (!isSpawn && e.count > 0 && lx != null) {
-        const bg = ST.svg('g', { class: 'g-badge', 'data-from': e.from, 'data-to': e.to });
-        const txt = String(e.count);
-        const bw = Math.max(16, txt.length * 7 + 8);
-        bg.append(
-          ST.svg('rect', { x: lx - bw / 2, y: ly - 8, width: bw, height: 16, rx: 8 }),
-          ST.svg('text', { x: lx, y: ly + 3.5, 'text-anchor': 'middle' }, txt),
-        );
-        edgeG.appendChild(bg);
+    } else {
+      // 环形模式：已存在对等通信弦的节点对不再重复叠画派生线；仅对无对等边的成员画浅色派生细线
+      const peerPairs = new Set(peerEdges.map(e => [e.from, e.to].sort().join('\0')));
+      for (const e of spawnEdges) {
+        const pk = [e.from, e.to].sort().join('\0');
+        if (peerPairs.has(pk)) continue;
+        const a = pos.get(e.from), b = pos.get(e.to);
+        const [sx, sy] = clipToBox(a, b.cx, b.cy, 2);
+        const [ex, ey] = clipToBox(b, a.cx, a.cy, 4);
+        edgeG.appendChild(ST.svg('path', {
+          d: `M${sx.toFixed(1)},${sy.toFixed(1)} L${ex.toFixed(1)},${ey.toFixed(1)}`,
+          class: 'g-spawn faint', 'data-from': e.from, 'data-to': e.to, 'marker-end': `url(#as-${uid})`,
+        }));
+      }
+
+      // 紧凑侧栏或边数密集时合并双向边为单一权重弦，极大减少交叉噪点；全屏且边数适中时保留双向分弧展示精确流向
+      const mergeBidir = compact || peerEdges.length > 26;
+      const drawList = [];
+      if (mergeBidir) {
+        const byPair = new Map();
+        for (const e of peerEdges) {
+          const [u, v] = [e.from, e.to].sort();
+          const k = u + '\0' + v;
+          let rec = byPair.get(k);
+          if (!rec) { rec = { a: u, b: v, ab: 0, ba: 0 }; byPair.set(k, rec); }
+          if (e.from === u) rec.ab += e.count || 1;
+          else rec.ba += e.count || 1;
+        }
+        for (const r of byPair.values()) {
+          const forward = r.ab >= r.ba;
+          drawList.push({
+            from: forward ? r.a : r.b,
+            to: forward ? r.b : r.a,
+            count: r.ab + r.ba,
+            bidir: r.ab > 0 && r.ba > 0,
+            ab: forward ? r.ab : r.ba,
+            ba: forward ? r.ba : r.ab,
+            bendSign: 0,
+          });
+        }
+      } else {
+        const pairCnt = new Map();
+        for (const e of peerEdges) {
+          const k = [e.from, e.to].sort().join('\0');
+          pairCnt.set(k, (pairCnt.get(k) || 0) + 1);
+        }
+        const seenPair = new Map();
+        for (const e of peerEdges) {
+          const k = [e.from, e.to].sort().join('\0');
+          const totalInPair = pairCnt.get(k) || 1;
+          const idx = seenPair.get(k) || 0;
+          seenPair.set(k, idx + 1);
+          drawList.push({
+            from: e.from,
+            to: e.to,
+            count: e.count || 1,
+            bidir: false,
+            ab: e.count || 1,
+            ba: 0,
+            bendSign: totalInPair > 1 ? (idx % 2 === 0 ? 1 : -1) : 0,
+          });
+        }
+      }
+
+      const hideIdleLabels = compact && drawList.length > 5;
+      const centerX = W / 2, centerY = H / 2;
+      const placedLbls = [];
+      const pickClearLabelPt = (sx, sy, cx, cy, ex, ey, baseT) => {
+        const cands = [baseT, 0.23, 0.37, 0.19, 0.43, 0.66, 0.74];
+        for (const t of cands) {
+          const [px, py] = quadPt(sx, sy, cx, cy, ex, ey, t);
+          if (!placedLbls.some(([ox, oy]) => Math.abs(px - ox) < 22 && Math.abs(py - oy) < 14)) {
+            placedLbls.push([px, py]);
+            return [px, py, t];
+          }
+        }
+        const [px, py] = quadPt(sx, sy, cx, cy, ex, ey, baseT);
+        placedLbls.push([px, py]);
+        return [px, py, baseT];
+      };
+      for (const item of drawList) {
+        const a = pos.get(item.from), b = pos.get(item.to);
+        const [sx, sy] = clipToBox(a, b.cx, b.cy, item.bidir ? 4 : 2);
+        const [ex, ey] = clipToBox(b, a.cx, a.cy, 4);
+        const dx = ex - sx, dy = ey - sy, dist = Math.hypot(dx, dy) || 1;
+        const nx = -dy / dist, ny = dx / dist;
+        // 无双向分弧时向圆心微弯，双向分弧时向两侧对称分离
+        let cx, cy;
+        if (item.bendSign !== 0) {
+          const bend = (compact ? 11 : 17) * item.bendSign;
+          cx = (sx + ex) / 2 + nx * bend;
+          cy = (sy + ey) / 2 + ny * bend;
+        } else {
+          const mx = (sx + ex) / 2, my = (sy + ey) / 2;
+          const pull = compact ? 0.12 : 0.14;
+          cx = mx + (centerX - mx) * pull;
+          cy = my + (centerY - my) * pull;
+        }
+        const sw = Math.min(compact ? 3.2 : 4.2, 1.0 + Math.log2(1 + item.count) * (compact ? 0.45 : 0.58));
+        const dStr = `M${sx.toFixed(1)},${sy.toFixed(1)} Q${cx.toFixed(1)},${cy.toFixed(1)} ${ex.toFixed(1)},${ey.toFixed(1)}`;
+        const attrs = {
+          d: dStr,
+          class: 'g-peer',
+          'data-from': item.from,
+          'data-to': item.to,
+          style: `stroke-width:${sw.toFixed(2)}`,
+          'marker-end': `url(#ap-${uid})`,
+        };
+        if (item.bidir) attrs['marker-start'] = `url(#ap-${uid})`;
+        const path = ST.svg('path', attrs);
+        const fn = byId.get(item.from)?.name || item.from, tn = byId.get(item.to)?.name || item.to;
+        path.appendChild(ST.svg('title', null, item.bidir ? `${fn} ↔ ${tn}：共 ${item.count} 条（${item.ab}/${item.ba}）` : `${fn} → ${tn}：${item.count} 条`));
+        edgeG.appendChild(path);
+
+        // 2D 避碰采样定位 + 无框描边光晕文字（仿原生 Swarm 图），彻底杜绝数字粘连碰撞
+        const baseT = item.bendSign !== 0 ? 0.30 : (hideIdleLabels ? 0.34 : 0.32);
+        const [lx, ly, usedT] = hideIdleLabels
+          ? [...quadPt(sx, sy, cx, cy, ex, ey, baseT), baseT]
+          : pickClearLabelPt(sx, sy, cx, cy, ex, ey, baseT);
+        const lblTxt = String(item.count);
+        const lt = ST.svg('text', {
+          x: lx.toFixed(1),
+          y: (ly + 3.5).toFixed(1),
+          'text-anchor': 'middle',
+          class: 'g-lbl' + (hideIdleLabels ? ' auto-hide' : ''),
+          'data-from': item.from,
+          'data-to': item.to,
+          'data-t': usedT.toFixed(2),
+          'data-sx': sx.toFixed(1), 'data-sy': sy.toFixed(1),
+          'data-cx': cx.toFixed(1), 'data-cy': cy.toFixed(1),
+          'data-ex': ex.toFixed(1), 'data-ey': ey.toFixed(1),
+        }, lblTxt);
+        lblG.appendChild(lt);
       }
     }
-    svgEl.appendChild(edgeG);
+    svgEl.append(edgeG, lblG);
 
     const nodeG = ST.svg('g', { class: 'g-nodes' });
     for (const m of members) {
       const p = pos.get(m.id);
       if (!p) continue;
       const hue = agentHue(m.name);
+      const isInactive = m.state === 'killed' || m.state === 'finished';
       const g = ST.svg('g', {
-        class: 'g-node' + (m.is_root ? ' root' : '') + (opt.selected === m.id ? ' sel' : '') + (m.state === 'running' ? ' run' : ''),
+        class: 'g-node' + (m.is_root ? ' root' : '') + (opt.selected === m.id ? ' sel' : '') + (m.state === 'running' ? ' run' : '') + (isInactive ? ' off' : ''),
         'data-mid': m.id,
         style: `--nh:${hue}`,
       });
-      g.appendChild(ST.svg('rect', { x: p.x, y: p.y, width: nodeW, height: nodeH, rx: 10 }));
-      g.appendChild(ST.svg('circle', { cx: p.x + 12, cy: p.y + (compact ? 14 : 17), r: 3.5, class: 'ndot ' + (m.state || '') }));
-      const maxCh = compact ? 9 : 15;
-      const lbl = m.name.length > maxCh ? m.name.slice(0, maxCh - 1) + '…' : m.name;
-      g.appendChild(ST.svg('text', { x: p.x + 21, y: p.y + (compact ? 18 : 21), class: 'nname' }, lbl));
-      const sub = m.model || m.role || (m.is_root ? '主控' : '');
-      if (sub) {
-        const maxSub = compact ? 11 : 18;
-        const sl = sub.length > maxSub ? sub.slice(0, maxSub - 1) + '…' : sub;
-        g.appendChild(ST.svg('text', { x: p.x + 11, y: p.y + (compact ? 31 : 38), class: 'nsub' }, sl));
+      g.appendChild(ST.svg('rect', { x: p.x.toFixed(1), y: p.y.toFixed(1), width: p.w, height: p.h, rx: nodeRx }));
+      if (compact) {
+        const lbl = m.name.length > 10 ? m.name.slice(0, 9) + '…' : m.name;
+        g.appendChild(ST.svg('circle', { cx: (p.x + 11).toFixed(1), cy: (p.y + p.h / 2).toFixed(1), r: 3.2, class: 'ndot ' + (m.state || '') }));
+        g.appendChild(ST.svg('text', { x: (p.x + 19).toFixed(1), y: (p.y + p.h / 2 + 3.8).toFixed(1), class: 'nname' }, lbl));
+      } else {
+        const lbl = m.name.length > 15 ? m.name.slice(0, 14) + '…' : m.name;
+        const sub = m.model || m.role || (m.is_root ? '主控' : '');
+        const hasSub = !!sub;
+        g.appendChild(ST.svg('circle', { cx: (p.x + 14).toFixed(1), cy: (p.y + (hasSub ? 14 : p.h / 2)).toFixed(1), r: 3.6, class: 'ndot ' + (m.state || '') }));
+        g.appendChild(ST.svg('text', { x: (p.x + 23).toFixed(1), y: (p.y + (hasSub ? 17.5 : p.h / 2 + 4)).toFixed(1), class: 'nname' }, lbl));
+        if (hasSub) {
+          const sl = sub.length > 18 ? sub.slice(0, 17) + '…' : sub;
+          g.appendChild(ST.svg('text', { x: (p.x + 23).toFixed(1), y: (p.y + 31).toFixed(1), class: 'nsub' }, sl));
+        }
       }
-      const title = ST.svg('title', null, [m.name, m.role, m.model, ST.agentState(m.state), m.cost ? ST.money(m.cost) : ''].filter(Boolean).join(' · '));
-      g.appendChild(title);
+      g.appendChild(ST.svg('title', null, [m.name, m.role, m.model, ST.agentState(m.state), m.cost ? ST.money(m.cost) : ''].filter(Boolean).join(' · ')));
       g.onclick = () => opt.onSelect?.(m);
       g.ondblclick = () => { if (m.aid && ST.served) openAgent(m.aid, false); };
+      g.onmouseenter = () => opt.onHover?.(m.id);
+      g.onmouseleave = () => opt.onHover?.('');
       nodeG.appendChild(g);
     }
     svgEl.appendChild(nodeG);
     return svgEl;
+  };
+
+  const applySvgFocus = (svgRoot, focusId) => {
+    if (!svgRoot) return;
+    const activeNodes = new Set(focusId ? [focusId] : []);
+    for (const p of $$('.g-edges path', svgRoot)) {
+      if (!focusId) {
+        p.classList.remove('dim', 'hot');
+      } else {
+        const hit = p.dataset.from === focusId || p.dataset.to === focusId;
+        p.classList.toggle('dim', !hit);
+        p.classList.toggle('hot', hit);
+        if (hit) { activeNodes.add(p.dataset.from); activeNodes.add(p.dataset.to); }
+      }
+    }
+    for (const lt of $$('.g-labels .g-lbl', svgRoot)) {
+      if (!focusId) {
+        lt.classList.remove('dim', 'hot');
+        // 恢复避碰后的初始位置
+        if (lt.dataset.sx) {
+          const [lx, ly] = quadPt(+lt.dataset.sx, +lt.dataset.sy, +lt.dataset.cx, +lt.dataset.cy, +lt.dataset.ex, +lt.dataset.ey, +(lt.dataset.t || 0.30));
+          lt.setAttribute('x', lx.toFixed(1));
+          lt.setAttribute('y', (ly + 3.5).toFixed(1));
+        }
+      } else {
+        const hit = lt.dataset.from === focusId || lt.dataset.to === focusId;
+        lt.classList.toggle('dim', !hit);
+        lt.classList.toggle('hot', hit);
+        // 聚焦时把标签放到靠近对端节点的错峰位置（出边 t=0.62、入边 t=0.28），各对端角度与弧线双向错开保证零碰撞
+        if (hit && lt.dataset.sx) {
+          const t = lt.dataset.from === focusId ? 0.62 : 0.28;
+          const [lx, ly] = quadPt(+lt.dataset.sx, +lt.dataset.sy, +lt.dataset.cx, +lt.dataset.cy, +lt.dataset.ex, +lt.dataset.ey, t);
+          lt.setAttribute('x', lx.toFixed(1));
+          lt.setAttribute('y', (ly + 3.5).toFixed(1));
+        }
+      }
+    }
+    for (const gn of $$('.g-nodes .g-node', svgRoot)) {
+      gn.classList.toggle('dim', !!focusId && !activeNodes.has(gn.dataset.mid));
+    }
   };
 
   const formatBoardText = text => {
@@ -956,11 +1185,17 @@
     }
     const nameOf = new Map(members.map(m => [m.id, m.name]));
     const aidOf = new Map(members.map(m => [m.id, m.aid]));
+    const hasPeers = edges.some(e => e.kind === 'peer');
     let selected = opt.selected || '';
+    let hovered = '';
+    let graphMode = opt.mode || (hasPeers || members.length >= 3 ? 'ring' : 'tree');
+    let hideInactive = false;
     let showAllNodes = false;
-    const nodeCap = compact ? 15 : 35;
+    let msgDir = 'all';       // all | out | in
+    let msgQuery = '';
+    let msgLimit = compact ? 40 : 100;
+    const nodeCap = compact ? 12 : 24;
 
-    // 超大 Swarm（如 200+ 历史成员）默认聚焦核心节点（主控 + 运行/待命 + 有对等通信/高频发帖的成员），可一键展开全部
     const peerDeg = new Map(), msgCnt = new Map();
     for (const e of edges) {
       if (e.kind === 'peer') {
@@ -972,6 +1207,8 @@
       msgCnt.set(msg.from, (msgCnt.get(msg.from) || 0) + 1);
       for (const t of (msg.to || [])) msgCnt.set(t, (msgCnt.get(t) || 0) + 1);
     }
+    const isMemberInactive = m => !m.is_root && (m.state === 'killed' || (m.state === 'finished' && !(peerDeg.get(m.id) || 0) && !(msgCnt.get(m.id) || 0)));
+    const hasInactive = members.some(isMemberInactive);
     const scoreOf = m => (m.is_root ? 1e6 : 0) + (m.state === 'running' ? 1e5 : 0) + (m.state === 'waiting' ? 5e4 : 0)
       + (peerDeg.get(m.id) || 0) * 100 + (msgCnt.get(m.id) || 0) * 10 + (m.state !== 'killed' ? 5 : 0);
 
@@ -992,69 +1229,111 @@
     }
     host.appendChild(top);
 
-    const legend = el('div', 'sw-leg');
-    legend.append(
-      el('span', 'leg-spawn', '实线：派生子代理'),
-      el('span', 'leg-peer', '虚线：对等通信（数字为次数）'),
-    );
+    const ctrlBar = el('div', 'sw-ctrl');
+    const modeSeg = el('div', 'sw-seg');
+    const bRing = el('button', null, '协作网');
+    const bTree = el('button', null, '派生树');
+    bRing.type = bTree.type = 'button';
+    bRing.dataset.gm = 'ring';
+    bTree.dataset.gm = 'tree';
+    modeSeg.append(bRing, bTree);
+    ctrlBar.appendChild(modeSeg);
+    let bHide = null;
+    if (hasInactive) {
+      bHide = el('button', 'sw-tog', '仅看活跃');
+      bHide.type = 'button';
+      ctrlBar.appendChild(bHide);
+    }
+
     const graphCapBar = el('div', 'sw-cap');
     const graphBox = el('div', 'sw-graph');
+    const legend = el('div', 'sw-leg');
     const boardHost = el('div', 'sw-feed');
+    let curSvg = null;
 
-    const paintDynamic = () => {
-      let gCollab = collab;
+    const paintGraph = () => {
+      bRing.classList.toggle('on', graphMode === 'ring');
+      bTree.classList.toggle('on', graphMode === 'tree');
+      if (bHide) bHide.classList.toggle('on', hideInactive);
+
+      let baseMembers = hideInactive ? members.filter(m => !isMemberInactive(m) || m.id === selected) : members;
+      if (!baseMembers.length) baseMembers = members;
+      let gCollab = { ...collab, members: baseMembers, edges: edges.filter(e => baseMembers.some(m => m.id === e.from) && baseMembers.some(m => m.id === e.to)) };
+
       graphCapBar.textContent = '';
-      graphCapBar.hidden = members.length <= nodeCap;
-      if (members.length > nodeCap) {
+      graphCapBar.hidden = baseMembers.length <= nodeCap;
+      if (baseMembers.length > nodeCap) {
         if (!showAllNodes) {
           const picked = new Set(
-            [...members].sort((a, b) => scoreOf(b) - scoreOf(a)).slice(0, nodeCap).map(m => m.id),
+            [...baseMembers].sort((a, b) => scoreOf(b) - scoreOf(a)).slice(0, nodeCap).map(m => m.id),
           );
           if (selected) {
             picked.add(selected);
-            const sm = members.find(x => x.id === selected);
+            const sm = baseMembers.find(x => x.id === selected);
             if (sm?.parent) picked.add(sm.parent);
           }
-          const visMembers = members.filter(m => picked.has(m.id));
+          const visMembers = baseMembers.filter(m => picked.has(m.id));
           const visEdges = edges.filter(e => picked.has(e.from) && picked.has(e.to));
           gCollab = { ...collab, members: visMembers, edges: visEdges };
-          graphCapBar.appendChild(el('span', null, `共 ${members.length} 个成员，拓扑聚焦核心 ${visMembers.length} 个`));
-          const btn = el('button', 'ic-btn sm', '显示全部节点');
+          graphCapBar.appendChild(el('span', null, `共 ${baseMembers.length} 个成员，聚焦核心 ${visMembers.length} 个`));
+          const btn = el('button', 'ic-btn sm', '显示全部');
           btn.type = 'button';
-          btn.onclick = () => { showAllNodes = true; paintDynamic(); };
+          btn.onclick = () => { showAllNodes = true; paintGraph(); };
           graphCapBar.appendChild(btn);
         } else {
-          graphCapBar.appendChild(el('span', null, `已展开全部 ${members.length} 个成员`));
-          const btn = el('button', 'ic-btn sm', `收起至核心 ${nodeCap} 个`);
+          graphCapBar.appendChild(el('span', null, `已展开全部 ${baseMembers.length} 个成员`));
+          const btn = el('button', 'ic-btn sm', `收起至 ${nodeCap} 个`);
           btn.type = 'button';
-          btn.onclick = () => { showAllNodes = false; paintDynamic(); };
+          btn.onclick = () => { showAllNodes = false; paintGraph(); };
           graphCapBar.appendChild(btn);
-        }
-      }
-      graphBox.textContent = '';
-      graphBox.appendChild(renderTopologySVG(gCollab, {
-        compact,
-        selected,
-        onSelect: m => {
-          selected = selected === m.id ? '' : m.id;
-          paintDynamic();
-        },
-      }));
-      // 高亮选中节点关联边
-      if (selected) {
-        for (const p of $$('.g-edges path, .g-edges .g-badge', graphBox)) {
-          const hit = p.dataset.from === selected || p.dataset.to === selected;
-          p.classList.toggle('dim', !hit);
-          p.classList.toggle('hot', hit);
         }
       }
 
+      graphBox.textContent = '';
+      curSvg = renderTopologySVG(gCollab, {
+        compact,
+        mode: graphMode,
+        selected,
+        onSelect: m => {
+          selected = selected === m.id ? '' : m.id;
+          msgDir = 'all';
+          msgLimit = compact ? 40 : 100;
+          paintGraph();
+          paintFeed();
+        },
+        onHover: mid => {
+          hovered = mid;
+          applySvgFocus(curSvg, hovered || selected);
+        },
+      });
+      graphBox.appendChild(curSvg);
+      applySvgFocus(curSvg, hovered || selected);
+
+      legend.textContent = '';
+      if (graphMode === 'ring') {
+        legend.append(
+          el('span', 'leg-peer', '连线粗细 = 通信频次（悬停节点查看精确往来）'),
+          el('span', 'leg-hint', '单击筛选 · 双击读对话'),
+        );
+      } else {
+        legend.append(
+          el('span', 'leg-spawn', '实线箭头：父代理派生子代理'),
+          el('span', 'leg-hint', '单击筛选 · 双击读对话'),
+        );
+      }
+    };
+
+    bRing.onclick = () => { if (graphMode !== 'ring') { graphMode = 'ring'; paintGraph(); } };
+    bTree.onclick = () => { if (graphMode !== 'tree') { graphMode = 'tree'; paintGraph(); } };
+    if (bHide) bHide.onclick = () => { hideInactive = !hideInactive; paintGraph(); };
+
+    const paintFeed = () => {
       boardHost.textContent = '';
       if (selected) {
         const m = members.find(x => x.id === selected);
         if (m) {
           const selBar = el('div', 'sw-sel');
-          selBar.appendChild(el('span', null, `已筛：${m.name}${m.model ? ' · ' + m.model : ''}`));
+          const selInfo = el('span', 'sw-sel-t', `已筛：${m.name}${m.model ? ' · ' + m.model : ''}`);
           const acts = el('span', 'sw-sel-a');
           if (m.aid && ST.served) {
             const openBtn = el('button', 'ic-btn sm primary', '打开对话');
@@ -1062,12 +1341,21 @@
             openBtn.onclick = () => openAgent(m.aid, false);
             acts.appendChild(openBtn);
           }
-          const clr = el('button', 'ic-btn sm', '清除筛选');
+          const clr = el('button', 'ic-btn sm', '清除');
           clr.type = 'button';
-          clr.onclick = () => { selected = ''; paintDynamic(); };
+          clr.onclick = () => { selected = ''; msgDir = 'all'; msgLimit = compact ? 40 : 100; paintGraph(); paintFeed(); };
           acts.appendChild(clr);
-          selBar.appendChild(acts);
+          selBar.append(selInfo, acts);
           boardHost.appendChild(selBar);
+
+          const dirBar = el('div', 'sw-dirs');
+          for (const [k, label] of [['all', '全部往来'], ['out', '发出'], ['in', '收到']]) {
+            const db = el('button', 'sw-tag' + (msgDir === k ? ' on' : ''), label);
+            db.type = 'button';
+            db.onclick = () => { msgDir = k; msgLimit = compact ? 40 : 100; paintFeed(); };
+            dirBar.appendChild(db);
+          }
+          boardHost.appendChild(dirBar);
         }
       }
 
@@ -1083,7 +1371,7 @@
             for (const tk of th.tasks) {
               const b = el('button', 'sw-tag' + (selected === tk ? ' on' : ''), nameOf.get(tk) || tk);
               b.type = 'button';
-              b.onclick = () => { selected = selected === tk ? '' : tk; paintDynamic(); };
+              b.onclick = () => { selected = selected === tk ? '' : tk; msgDir = 'all'; paintGraph(); paintFeed(); };
               tags.appendChild(b);
             }
             card.appendChild(tags);
@@ -1093,52 +1381,124 @@
         boardHost.appendChild(thBox);
       }
 
-      const shown = selected
-        ? msgs.filter(msg => msg.from === selected || (msg.to || []).includes(selected))
-        : msgs;
-      const feedHead = el('div', 'sw-sec-h', `${collab.is_swarm ? 'Swarm 留言板' : '代理通信记录'}（${shown.length}${selected ? '/' + msgs.length : ''}）`);
-      boardHost.appendChild(feedHead);
+      let shown = msgs;
+      if (selected) {
+        shown = shown.filter(msg => {
+          const isOut = msg.from === selected;
+          const isIn = (msg.to || []).includes(selected);
+          return msgDir === 'out' ? isOut : msgDir === 'in' ? isIn : (isOut || isIn);
+        });
+      }
+      const qWords = ST.terms(msgQuery);
+      if (qWords.length) {
+        shown = shown.filter(msg => {
+          const hay = `${nameOf.get(msg.from) || msg.from} ${(msg.to || []).map(x => nameOf.get(x) || x).join(' ')} ${msg.text || ''}`.toLowerCase();
+          return qWords.every(w => hay.includes(w));
+        });
+      }
 
-      if (!shown.length) {
-        boardHost.appendChild(el('p', 'sw-none', selected ? '该成员暂无直接通信记录。' : '暂无通信记录。'));
-        return;
+      const feedHeadRow = el('div', 'sw-feed-h');
+      const filtered = !!(selected || qWords.length);
+      feedHeadRow.appendChild(el('div', 'sw-sec-h', `${collab.is_swarm ? 'Swarm 留言板' : '代理通信记录'}（${shown.length}${filtered ? '/' + msgs.length : ''}）`));
+      boardHost.appendChild(feedHeadRow);
+
+      if (msgs.length > 12) {
+        const sInp = el('input', 'sub-filter sw-search');
+        sInp.type = 'search';
+        sInp.placeholder = '搜索通信内容或成员…';
+        sInp.value = msgQuery;
+        sInp.oninput = ST.debounce(() => { msgQuery = sInp.value; msgLimit = compact ? 40 : 100; paintMessagesOnly(); }, 160);
+        boardHost.appendChild(sInp);
       }
-      const list = el('div', 'sw-board');
-      const limit = compact ? 40 : 200;
-      const slice = shown.length > limit ? shown.slice(-limit) : shown;
-      if (shown.length > limit) {
-        list.appendChild(el('div', 'sw-trim', `仅展示最近 ${limit} 条（共 ${shown.length} 条）`));
-      }
-      for (const msg of slice) {
-        const row = el('article', 'sw-msg' + (msg.kind === 'spawn' ? ' spawn' : ''));
-        const mh = el('header');
-        const fromName = nameOf.get(msg.from) || msg.from;
-        const fromAid = aidOf.get(msg.from);
-        const who = el(fromAid && ST.served ? 'a' : 'span', 'sw-who');
-        who.style.setProperty('--mh', agentHue(fromName));
-        if (fromAid && ST.served) {
-          who.href = '/agent/' + encodeURIComponent(fromAid);
-          who.dataset.agent = fromAid;
+
+      const listWrap = el('div', 'sw-board-wrap');
+      boardHost.appendChild(listWrap);
+
+      const paintMessagesOnly = () => {
+        listWrap.textContent = '';
+        let cur = msgs;
+        if (selected) {
+          cur = cur.filter(msg => {
+            const isOut = msg.from === selected;
+            const isIn = (msg.to || []).includes(selected);
+            return msgDir === 'out' ? isOut : msgDir === 'in' ? isIn : (isOut || isIn);
+          });
         }
-        who.append(el('i'), el('b', null, fromName));
-        mh.appendChild(who);
-        if (msg.to?.length) {
-          mh.appendChild(el('span', 'sw-to', '→ ' + msg.to.map(x => nameOf.get(x) || x).join(', ')));
+        const qw = ST.terms(msgQuery);
+        if (qw.length) {
+          cur = cur.filter(msg => {
+            const hay = `${nameOf.get(msg.from) || msg.from} ${(msg.to || []).map(x => nameOf.get(x) || x).join(' ')} ${msg.text || ''}`.toLowerCase();
+            return qw.every(w => hay.includes(w));
+          });
         }
-        if (msg.seq) mh.appendChild(el('span', 'sw-seq', `#${msg.seq}`));
-        if (msg.time) mh.appendChild(el('time', null, String(msg.time).slice(5, 19)));
-        row.appendChild(mh);
-        const bodyDiv = el('div', 'sw-txt');
-        const txt = compact && (msg.text || '').length > 260 ? msg.text.slice(0, 260) + '…' : (msg.text || '');
-        bodyDiv.appendChild(formatBoardText(txt));
-        row.appendChild(bodyDiv);
-        list.appendChild(row);
-      }
-      boardHost.appendChild(list);
+        feedHeadRow.firstChild.textContent = `${collab.is_swarm ? 'Swarm 留言板' : '代理通信记录'}（${cur.length}${(selected || qw.length) ? '/' + msgs.length : ''}）`;
+        if (!cur.length) {
+          listWrap.appendChild(el('p', 'sw-none', (selected || qw.length) ? '没有匹配的通信记录。' : '暂无通信记录。'));
+          return;
+        }
+        const list = el('div', 'sw-board');
+        const remain = Math.max(0, cur.length - msgLimit);
+        const slice = remain > 0 ? cur.slice(-msgLimit) : cur;
+        if (remain > 0) {
+          const moreRow = el('div', 'sw-more-row');
+          moreRow.appendChild(el('span', 'sw-trim', `显示最近 ${slice.length} / ${cur.length} 条`));
+          const moreBtn = el('button', 'ic-btn sm', `加载更早 ${Math.min(100, remain)} 条`);
+          moreBtn.type = 'button';
+          moreBtn.onclick = () => { msgLimit += 100; paintMessagesOnly(); };
+          moreRow.appendChild(moreBtn);
+          list.appendChild(moreRow);
+        }
+        const clampLen = compact ? 320 : 680;
+        for (const msg of slice) {
+          const rawTxt = String(msg.text || '');
+          const isEnc = rawTxt.startsWith('（该条代理消息') || rawTxt.startsWith('（Codex 已加密');
+          const row = el('article', 'sw-msg' + (msg.kind === 'spawn' ? ' spawn' : '') + (isEnc ? ' enc' : ''));
+          const mh = el('header');
+          const fromName = nameOf.get(msg.from) || msg.from;
+          const fromAid = aidOf.get(msg.from);
+          const who = el(fromAid && ST.served ? 'a' : 'span', 'sw-who');
+          who.style.setProperty('--mh', agentHue(fromName));
+          if (fromAid && ST.served) {
+            who.href = '/agent/' + encodeURIComponent(fromAid);
+            who.dataset.agent = fromAid;
+          }
+          who.append(el('i'), el('b', null, fromName));
+          mh.appendChild(who);
+          if (msg.to?.length) {
+            mh.appendChild(el('span', 'sw-to', '→ ' + msg.to.map(x => nameOf.get(x) || x).join(', ')));
+          }
+          if (msg.seq) mh.appendChild(el('span', 'sw-seq', `#${msg.seq}`));
+          if (msg.time) mh.appendChild(el('time', null, String(msg.time).slice(5, 19)));
+          row.appendChild(mh);
+          const bodyDiv = el('div', 'sw-txt');
+          if (rawTxt.length > clampLen) {
+            let openFull = false;
+            const txtSpan = el('span');
+            const togBtn = el('button', 'sw-exp', '展开全文');
+            togBtn.type = 'button';
+            const syncTxt = () => {
+              txtSpan.textContent = '';
+              txtSpan.appendChild(formatBoardText(openFull ? rawTxt : rawTxt.slice(0, clampLen) + '…'));
+              togBtn.textContent = openFull ? '收起' : '展开全文';
+            };
+            togBtn.onclick = () => { openFull = !openFull; syncTxt(); };
+            syncTxt();
+            bodyDiv.append(txtSpan, togBtn);
+          } else {
+            bodyDiv.appendChild(formatBoardText(rawTxt));
+          }
+          row.appendChild(bodyDiv);
+          list.appendChild(row);
+        }
+        listWrap.appendChild(list);
+      };
+
+      paintMessagesOnly();
     };
 
-    host.append(graphCapBar, graphBox, legend, boardHost);
-    paintDynamic();
+    host.append(ctrlBar, graphCapBar, graphBox, legend, boardHost);
+    paintGraph();
+    paintFeed();
   };
 
   let collabCache = { sig: '', data: null };
