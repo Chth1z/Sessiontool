@@ -624,16 +624,23 @@
       const card = el('section', 'icard ic-ag');
       const hd = el('div', 'ic-h');
       const titleWrap = el('div', 'ic-t');
-      titleWrap.append(ST.icon(cs?.is_swarm ? 'swarm' : 'agents'), el('h3', null, cs?.is_swarm ? 'Swarm 协作' : '子代理'));
+      const isCollabNet = !!(cs?.is_swarm || cs?.edges > 0 || subs.length >= 2);
+      titleWrap.append(ST.icon(isCollabNet ? 'swarm' : 'agents'), el('h3', null, cs?.is_swarm ? 'Swarm 协作' : (isCollabNet ? '多代理协作' : '子代理')));
       const runN = subs.filter(a => a.state === 'running').length;
+      const killedN = subs.filter(a => a.state === 'killed').length;
+      const activeN = subs.length - killedN;
       const stat = el('span', 'ic-stat' + (runN ? ' run' : ''));
       const dots = el('span', 'ag-dots');
-      for (const a of subs.slice(0, 5)) {
+      const dotSubs = [...subs].sort((a, b) => ((a.state === 'killed') - (b.state === 'killed')) || ((b.state === 'running') - (a.state === 'running')));
+      for (const a of dotSubs.slice(0, 5)) {
         const dt = el('i');
         dt.style.background = `hsl(${agentHue(a.name)} 58% 54%)`;
         dots.appendChild(dt);
       }
-      stat.append(dots, document.createTextNode(runN ? `${runN} 运行中 · 共 ${subs.length}` : `${subs.length} 个`));
+      const statText = runN
+        ? `${runN} 运行中 · 共 ${subs.length}`
+        : (killedN > 0 && activeN > 0 ? `${activeN} 活跃 / 共 ${subs.length}` : `${subs.length} 个`);
+      stat.append(dots, document.createTextNode(statText));
       hd.append(titleWrap, stat);
       card.appendChild(hd);
 
@@ -665,8 +672,9 @@
       const subIdSet = new Set(subs.map(a => a.id));
       const maxSubCost = Math.max(0, ...subs.map(a => (typeof a.cost === 'number' && a.cost > 0 ? a.cost : 0)));
       const hasNested = subs.some(a => a.parent && subIdSet.has(a.parent));
-      const orderedSubs = (!hasNested && maxSubCost > 0)
-        ? [...subs].sort((a, b) => ((b.state === 'running') - (a.state === 'running')) || ((b.cost || 0) - (a.cost || 0)))
+      const stateRank = st => (st === 'running' ? 0 : (st === 'waiting' || st === 'open' || !st ? 1 : (st === 'finished' ? 2 : 3)));
+      const orderedSubs = !hasNested
+        ? [...subs].sort((a, b) => (stateRank(a.state) - stateRank(b.state)) || ((b.cost || 0) - (a.cost || 0)))
         : subs;
       const ul = el('ul', 'ag-list');
       for (const a of orderedSubs) {
@@ -676,7 +684,7 @@
         const fullQ = subagentMeta(a);
         li.dataset.q = `${a.name} ${fullQ} ${a.id.slice(0, 8)}`.toLowerCase();
         const isTopCost = hasCost && maxSubCost > 0 && a.cost >= maxSubCost * 0.65;
-        const item = el(ST.served ? 'a' : 'div', 'ag-row' + (a.state === 'running' ? ' run' : '') + (isTopCost ? ' top' : '') + (agentLiveId === a.id ? ' on' : ''));
+        const item = el(ST.served ? 'a' : 'div', 'ag-row' + (a.state === 'running' ? ' run' : '') + (a.state === 'killed' ? ' off' : '') + (isTopCost ? ' top' : '') + (agentLiveId === a.id ? ' on' : ''));
         const ah = agentHue(a.name);
         item.style.setProperty('--ah', ah);
         if (ST.served) {
@@ -867,7 +875,7 @@
     const labelStr = String(opts.text ?? grp.dataset.cnt ?? '');
     txtEl.textContent = labelStr;
     const showArr = opts.showArr !== false && grp.dataset.bidir !== '1';
-    const numW = Math.max(12, labelStr.length * (compact ? 6.0 : 6.9));
+    const numW = Math.max(12, Math.ceil(textWidthEst(labelStr, compact ? 5.8 : 6.7)));
     if (!showArr) {
       const totW = Math.round(numW + (compact ? 10 : 12));
       bg.setAttribute('x', (-totW / 2).toFixed(1));
@@ -938,12 +946,13 @@
       return m.is_root ? '主控' : '';
     };
 
-    const nodeH = compact ? 27 : (mode === 'ring' ? 42 : 44);
-    const nodeRx = compact ? 13.5 : (mode === 'ring' ? 21 : 11);
+    const nMembers = members.length;
+    const nodeH = compact ? 27 : (mode === 'ring' ? (nMembers > 14 ? 38 : 42) : 44);
+    const nodeRx = compact ? 13.5 : (mode === 'ring' ? nodeH / 2 : 11);
     const calcNodeW = m => {
       if (compact) {
-        const lbl = m.name.length > 10 ? m.name.slice(0, 9) + '…' : m.name;
-        return Math.max(60, Math.min(94, Math.round(textWidthEst(lbl, 6.4) + 22)));
+        const lbl = m.name.length > 12 ? m.name.slice(0, 11) + '…' : m.name;
+        return Math.max(60, Math.min(106, Math.round(textWidthEst(lbl, 6.2) + 23)));
       }
       const lbl = m.name.length > 15 ? m.name.slice(0, 14) + '…' : m.name;
       const sub = subTextOf(m);
@@ -952,38 +961,65 @@
       return Math.max(m.is_root ? 128 : 112, Math.min(168, Math.round(base)));
     };
     const widths = new Map(members.map(m => [m.id, calcNodeW(m)]));
-    const maxNW = Math.max(compact ? 74 : 128, ...Array.from(widths.values()));
+    const maxNW = Math.max(compact ? 76 : 128, ...Array.from(widths.values()));
 
     if (mode === 'ring') {
       const rootM = members.find(m => m.is_root) || members[0];
       const others = members.filter(m => m !== rootM);
       const n = members.length;
-      if (compact) {
-        W = 296;
-        H = n <= 2 ? 136 : Math.max(230, Math.min(290, 204 + n * 7));
-      } else {
-        W = 840;
-        H = n <= 2 ? 210 : Math.max(384, Math.min(484, 330 + n * 10));
-      }
-      const cx = W / 2, cy = H / 2;
-      if (n === 1 && rootM) {
-        const nw = widths.get(rootM.id);
+      if (n <= 1 && rootM) {
+        W = compact ? 296 : 808;
+        H = compact ? 136 : 210;
+        const cx = W / 2, cy = H / 2, nw = widths.get(rootM.id);
         pos.set(rootM.id, { x: cx - nw / 2, y: cy - nodeH / 2, w: nw, h: nodeH, cx, cy, ang: -Math.PI / 2 });
       } else if (n === 2 && rootM && others[0]) {
-        const padY = compact ? 16 : 28;
+        W = compact ? 296 : 808;
+        H = compact ? 136 : 210;
+        const cx = W / 2, padY = compact ? 16 : 28;
         const rw = widths.get(rootM.id), ow = widths.get(others[0].id);
         pos.set(rootM.id, { x: cx - rw / 2, y: padY, w: rw, h: nodeH, cx, cy: padY + nodeH / 2, ang: -Math.PI / 2 });
         pos.set(others[0].id, { x: cx - ow / 2, y: H - padY - nodeH, w: ow, h: nodeH, cx, cy: H - padY - nodeH / 2, ang: Math.PI / 2 });
       } else if (rootM) {
+        // 精确全对无重叠椭圆半径求解：任意两节点保证横向或纵向严格留白，彻底消除顶/底与对角胶囊互压
         const ring = [rootM, ...others];
-        const rx = Math.max(compact ? 78 : 230, W / 2 - maxNW / 2 - (compact ? 6 : 18));
-        const ry = Math.max(compact ? 72 : 142, H / 2 - nodeH / 2 - (compact ? 10 : 18));
-        ring.forEach((m, i) => {
-          const ang = -Math.PI / 2 + (2 * Math.PI * i) / ring.length;
-          const mcx = cx + rx * Math.cos(ang), mcy = cy + ry * Math.sin(ang);
+        const gapX = compact ? 7 : 10, gapY = compact ? 6 : 8;
+        const padX = compact ? 8 : 18, padY = compact ? 10 : 18;
+        const aspectK = compact ? 1.18 : 1.75;
+        const baseRx = compact ? 96 : 310, baseRy = compact ? 84 : 150;
+        const hh = nodeH + gapY;
+        let reqRy = baseRy;
+        for (let i = 0; i < n; i++) {
+          const a1 = -Math.PI / 2 + (2 * Math.PI * i) / n;
+          const wi = widths.get(ring[i].id);
+          for (let j = i + 1; j < n; j++) {
+            const a2 = -Math.PI / 2 + (2 * Math.PI * j) / n;
+            const hw = (wi + widths.get(ring[j].id)) / 2 + gapX;
+            const ux = Math.abs(Math.cos(a2) - Math.cos(a1)) * aspectK;
+            const uy = Math.abs(Math.sin(a2) - Math.sin(a1));
+            const sep = Math.max(ux / hw, uy / hh);
+            if (sep > 1e-6) reqRy = Math.max(reqRy, 1 / sep);
+          }
+        }
+        const ry = Math.ceil(reqRy);
+        const rx = Math.max(baseRx, Math.ceil(ry * aspectK));
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        const rawPts = ring.map((m, i) => {
+          const ang = -Math.PI / 2 + (2 * Math.PI * i) / n;
+          const mcx = rx * Math.cos(ang), mcy = ry * Math.sin(ang);
           const nw = widths.get(m.id);
-          pos.set(m.id, { x: mcx - nw / 2, y: mcy - nodeH / 2, w: nw, h: nodeH, cx: mcx, cy: mcy, ang });
+          minX = Math.min(minX, mcx - nw / 2);
+          maxX = Math.max(maxX, mcx + nw / 2);
+          minY = Math.min(minY, mcy - nodeH / 2);
+          maxY = Math.max(maxY, mcy + nodeH / 2);
+          return { m, mcx, mcy, nw, ang };
         });
+        W = Math.max(compact ? 304 : 808, Math.ceil(maxX - minX + padX * 2));
+        H = Math.max(compact ? 216 : 376, Math.ceil(maxY - minY + padY * 2));
+        const ox = (W - (maxX + minX)) / 2, oy = (H - (maxY + minY)) / 2;
+        for (const pt of rawPts) {
+          const mcx = pt.mcx + ox, mcy = pt.mcy + oy;
+          pos.set(pt.m.id, { x: mcx - pt.nw / 2, y: mcy - nodeH / 2, w: pt.nw, h: nodeH, cx: mcx, cy: mcy, ang: pt.ang });
+        }
       }
     } else {
       // 派生树（严格层级布局，无横向兄弟穿框）
@@ -1098,48 +1134,27 @@
         }));
       }
 
-      const mergeBidir = compact || peerEdges.length > 26;
+      // 统一全端（Codex / Gemini Swarm / Claude，全屏与缩略一致）单弦双向表达：每对代理仅画 1 条干净直弦，聚焦时双色对向箭头 + 发X/收Y 胶囊
       const drawList = [];
-      if (mergeBidir) {
-        const byPair = new Map();
-        for (const e of peerEdges) {
-          const [u, v] = [e.from, e.to].sort();
-          const k = u + '\0' + v;
-          let rec = byPair.get(k);
-          if (!rec) { rec = { a: u, b: v, ab: 0, ba: 0 }; byPair.set(k, rec); }
-          if (e.from === u) rec.ab += e.count || 1;
-          else rec.ba += e.count || 1;
-        }
-        for (const r of byPair.values()) {
-          const forward = r.ab >= r.ba;
-          drawList.push({
-            from: forward ? r.a : r.b,
-            to: forward ? r.b : r.a,
-            count: r.ab + r.ba,
-            bidir: r.ab > 0 && r.ba > 0,
-            ab: forward ? r.ab : r.ba,
-            ba: forward ? r.ba : r.ab,
-            isBidirPair: false,
-          });
-        }
-      } else {
-        const pairCnt = new Map();
-        for (const e of peerEdges) {
-          const k = [e.from, e.to].sort().join('\0');
-          pairCnt.set(k, (pairCnt.get(k) || 0) + 1);
-        }
-        for (const e of peerEdges) {
-          const k = [e.from, e.to].sort().join('\0');
-          drawList.push({
-            from: e.from,
-            to: e.to,
-            count: e.count || 1,
-            bidir: false,
-            ab: e.count || 1,
-            ba: 0,
-            isBidirPair: (pairCnt.get(k) || 1) > 1,
-          });
-        }
+      const byPair = new Map();
+      for (const e of peerEdges) {
+        const [u, v] = [e.from, e.to].sort();
+        const k = u + '\0' + v;
+        let rec = byPair.get(k);
+        if (!rec) { rec = { a: u, b: v, ab: 0, ba: 0 }; byPair.set(k, rec); }
+        if (e.from === u) rec.ab += e.count || 1;
+        else rec.ba += e.count || 1;
+      }
+      for (const r of byPair.values()) {
+        const forward = r.ab >= r.ba;
+        drawList.push({
+          from: forward ? r.a : r.b,
+          to: forward ? r.b : r.a,
+          count: r.ab + r.ba,
+          bidir: r.ab > 0 && r.ba > 0,
+          ab: forward ? r.ab : r.ba,
+          ba: forward ? r.ba : r.ab,
+        });
       }
 
       // 按通信量升序绘制边，确保粗壮的核心主干始终压在淡细次级连线之上（painter's order）
@@ -1157,22 +1172,12 @@
         const dstPad = compact ? 6.5 : 9;
         const [sx, sy] = clipToBox(a, b.cx, b.cy, srcPad);
         const [ex, ey] = clipToBox(b, a.cx, a.cy, dstPad);
-        const dx = ex - sx, dy = ey - sy, dist = Math.hypot(dx, dy) || 1;
-        // 双向边各自向自身右侧法线对称微弯（清晰双车道分离，绝不重合）；单向边走利落直线
-        let cx = (sx + ex) / 2, cy = (sy + ey) / 2;
-        if (item.isBidirPair) {
-          const rnx = dy / dist, rny = -dx / dist;
-          const bend = Math.min(compact ? 11 : 22, Math.max(compact ? 6 : 12, dist * 0.06));
-          cx += rnx * bend;
-          cy += rny * bend;
-        }
+        const cx = (sx + ex) / 2, cy = (sy + ey) / 2;
         const ratio = item.count / maxCnt;
         const wRatio = Math.pow(ratio, 0.56);
         const sw = compact ? (0.75 + wRatio * 2.05) : (0.75 + wRatio * 3.05);
         const idleOp = compact ? (0.16 + wRatio * 0.64) : (0.14 + wRatio * 0.68);
-        const dStr = item.isBidirPair
-          ? `M${sx.toFixed(1)},${sy.toFixed(1)} Q${cx.toFixed(1)},${cy.toFixed(1)} ${ex.toFixed(1)},${ey.toFixed(1)}`
-          : `M${sx.toFixed(1)},${sy.toFixed(1)} L${ex.toFixed(1)},${ey.toFixed(1)}`;
+        const dStr = `M${sx.toFixed(1)},${sy.toFixed(1)} L${ex.toFixed(1)},${ey.toFixed(1)}`;
         const attrs = {
           d: dStr,
           class: 'g-peer',
@@ -1220,25 +1225,32 @@
         geomList.push({ item, sx, sy, cx, cy, ex, ey, tierCls, tipStr });
       }
 
-      // 高权重主干标签胶囊优先占坑（含精确切线方向小箭头），次级避让，微弱边静态自动隐藏、悬停/聚焦立现
+      // 高权重主干标签胶囊优先占坑（居中对齐直弦，自动避让已放置标签与沿途节点胶囊）
+      const nodeBoxes = Array.from(pos.values());
+      const hitsNodeBox = (px, py, hw, hh) => nodeBoxes.some(b =>
+        px + hw > b.x - 3 && px - hw < b.x + b.w + 3 && py + hh > b.y - 3 && py - hh < b.y + b.h + 3);
       const placedLbls = [];
       const pickClearLabelPt = (sx, sy, cx, cy, ex, ey, baseT, reserve) => {
-        const cands = [baseT, 0.36, 0.22, 0.44, 0.64, 0.72];
+        const cands = [baseT, 0.38, 0.62, 0.30, 0.70, 0.24, 0.76, 0.18, 0.82];
+        const hw = compact ? 16 : 20, hh = compact ? 8 : 9.5;
+        let lblClearFallback = null;
         for (const t of cands) {
           const [px, py] = quadPt(sx, sy, cx, cy, ex, ey, t);
-          if (!placedLbls.some(([ox, oy]) => Math.abs(px - ox) < 42 && Math.abs(py - oy) < 20)) {
+          if (placedLbls.some(([ox, oy]) => Math.abs(px - ox) < 44 && Math.abs(py - oy) < 20)) continue;
+          if (!hitsNodeBox(px, py, hw, hh)) {
             if (reserve) placedLbls.push([px, py]);
             return [px, py, t];
           }
+          if (!lblClearFallback) lblClearFallback = [px, py, t];
         }
-        const [px, py] = quadPt(sx, sy, cx, cy, ex, ey, baseT);
-        if (reserve) placedLbls.push([px, py]);
-        return [px, py, baseT];
+        const picked = lblClearFallback || [...quadPt(sx, sy, cx, cy, ex, ey, baseT), baseT];
+        if (reserve) placedLbls.push([picked[0], picked[1]]);
+        return picked;
       };
       const lblElems = new Array(geomList.length);
       for (let idx = geomList.length - 1; idx >= 0; idx--) {
         const g = geomList[idx], it = g.item;
-        const baseT = it.isBidirPair ? 0.28 : 0.34;
+        const baseT = 0.50;
         const reserve = g.tierCls !== 'auto-hide';
         const [lx, ly, usedT] = reserve
           ? pickClearLabelPt(g.sx, g.sy, g.cx, g.cy, g.ex, g.ey, baseT, true)
@@ -1271,7 +1283,8 @@
       }
       for (const lt of lblElems) if (lt) lblG.appendChild(lt);
     }
-    svgEl.append(edgeG, flowG, hitG, lblG);
+    svgEl.append(edgeG, flowG, hitG);
+    svgEl._nodeBoxes = Array.from(pos.values());
 
     const nodeG = ST.svg('g', { class: 'g-nodes' });
     for (const m of members) {
@@ -1292,13 +1305,13 @@
         const mPad = compact ? 10 : 19;
         const barMaxW = Math.max(12, p.w - mPad * 2);
         const barW = Math.max(4, Math.round(barMaxW * Math.min(1, share)));
-        const barH = compact ? 2 : 2.4;
-        const barY = p.y + p.h - (compact ? 4 : 4.8);
+        const barH = compact ? 2 : 2.2;
+        const barY = p.y + p.h - (compact ? 4 : (p.h <= 38 ? 4.0 : 4.8));
         g.appendChild(ST.svg('rect', { x: (p.x + mPad).toFixed(1), y: barY.toFixed(1), width: barMaxW, height: barH, rx: 1.2, class: 'nbar-bg' }));
         g.appendChild(ST.svg('rect', { x: (p.x + mPad).toFixed(1), y: barY.toFixed(1), width: barW, height: barH, rx: 1.2, class: 'nbar' }));
       }
       if (compact) {
-        const lbl = m.name.length > 10 ? m.name.slice(0, 9) + '…' : m.name;
+        const lbl = m.name.length > 12 ? m.name.slice(0, 11) + '…' : m.name;
         g.appendChild(ST.svg('circle', { cx: (p.x + 11).toFixed(1), cy: (p.y + p.h / 2 - 0.5).toFixed(1), r: 3.1, class: 'ndot ' + (m.state || '') }));
         g.appendChild(ST.svg('text', { x: (p.x + 19).toFixed(1), y: (p.y + p.h / 2 + 3.2).toFixed(1), class: 'nname' }, lbl));
       } else {
@@ -1307,10 +1320,14 @@
         const hasDirSub = hasTraffic && (s > 0 || r > 0);
         const plainSub = hasDirSub ? '' : subTextOf(m);
         const hasSub = hasDirSub || !!plainSub;
-        g.appendChild(ST.svg('circle', { cx: (p.x + 15).toFixed(1), cy: (p.y + (hasSub ? 14.5 : p.h / 2 - 1)).toFixed(1), r: 3.6, class: 'ndot ' + (m.state || '') }));
-        g.appendChild(ST.svg('text', { x: (p.x + 24).toFixed(1), y: (p.y + (hasSub ? 18 : p.h / 2 + 3)).toFixed(1), class: 'nname' }, lbl));
+        const slim = p.h <= 38;
+        const dotY = hasSub ? (slim ? 12.8 : 14.5) : (p.h / 2 - 1);
+        const nameY = hasSub ? (slim ? 16.2 : 18) : (p.h / 2 + 3);
+        const subY = slim ? 28.6 : 31.5;
+        g.appendChild(ST.svg('circle', { cx: (p.x + 15).toFixed(1), cy: (p.y + dotY).toFixed(1), r: 3.5, class: 'ndot ' + (m.state || '') }));
+        g.appendChild(ST.svg('text', { x: (p.x + 24).toFixed(1), y: (p.y + nameY).toFixed(1), class: 'nname' }, lbl));
         if (hasDirSub) {
-          const stEl = ST.svg('text', { x: (p.x + 24).toFixed(1), y: (p.y + 31.5).toFixed(1), class: 'nsub' });
+          const stEl = ST.svg('text', { x: (p.x + 24).toFixed(1), y: (p.y + subY).toFixed(1), class: 'nsub' });
           let sep = false;
           if (m.is_root) { stEl.appendChild(ST.svg('tspan', null, '主控')); sep = true; }
           if (s > 0) {
@@ -1325,7 +1342,7 @@
           g.appendChild(stEl);
         } else if (plainSub) {
           const sl = plainSub.length > 22 ? plainSub.slice(0, 21) + '…' : plainSub;
-          g.appendChild(ST.svg('text', { x: (p.x + 24).toFixed(1), y: (p.y + 31.5).toFixed(1), class: 'nsub' }, sl));
+          g.appendChild(ST.svg('text', { x: (p.x + 24).toFixed(1), y: (p.y + subY).toFixed(1), class: 'nsub' }, sl));
         }
       }
       const sCnt = sentMap.get(m.id) || 0, rCnt = recvMap.get(m.id) || 0;
@@ -1340,7 +1357,7 @@
       g.onmouseleave = () => opt.onHover?.('');
       nodeG.appendChild(g);
     }
-    svgEl.appendChild(nodeG);
+    svgEl.append(nodeG, lblG);
     return svgEl;
   };
 
@@ -1419,20 +1436,29 @@
       }
     }
 
+    const nodeBoxes = svgRoot._nodeBoxes || [];
+    const hitsNodeBox = (px, py, hw, hh) => nodeBoxes.some(b =>
+      px + hw > b.x - 2 && px - hw < b.x + b.w + 2 && py + hh > b.y - 2 && py - hh < b.y + b.h + 2);
     const placedFocus = [];
-    const pickFocusPt = (grp, cands) => {
+    const pickFocusPt = (grp, cands, isDual) => {
       const sx = +grp.dataset.sx, sy = +grp.dataset.sy, cx = +grp.dataset.cx, cy = +grp.dataset.cy, ex = +grp.dataset.ex, ey = +grp.dataset.ey;
-      const minDx = compact ? 52 : 46, minDy = compact ? 18 : 20;
+      const minDx = isDual ? (compact ? 62 : 76) : (compact ? 42 : 54);
+      const minDy = compact ? 18 : 22;
+      const hw = isDual ? (compact ? 29 : 35) : (compact ? 19 : 24);
+      const hh = compact ? 8 : 9.5;
+      let lblClearFallback = null;
       for (const t of cands) {
         const [px, py] = quadPt(sx, sy, cx, cy, ex, ey, t);
-        if (!placedFocus.some(([ox, oy]) => Math.abs(px - ox) < minDx && Math.abs(py - oy) < minDy)) {
+        if (placedFocus.some(([ox, oy]) => Math.abs(px - ox) < minDx && Math.abs(py - oy) < minDy)) continue;
+        if (!hitsNodeBox(px, py, hw, hh)) {
           placedFocus.push([px, py]);
           return [px, py, quadAngle(sx, sy, cx, cy, ex, ey, t)];
         }
+        if (!lblClearFallback) lblClearFallback = [px, py, quadAngle(sx, sy, cx, cy, ex, ey, t)];
       }
-      const [px, py] = quadPt(sx, sy, cx, cy, ex, ey, cands[0]);
-      placedFocus.push([px, py]);
-      return [px, py, quadAngle(sx, sy, cx, cy, ex, ey, cands[0])];
+      const picked = lblClearFallback || [...quadPt(sx, sy, cx, cy, ex, ey, cands[0]), quadAngle(sx, sy, cx, cy, ex, ey, cands[0])];
+      placedFocus.push([picked[0], picked[1]]);
+      return picked;
     };
 
     const lgrps = $$('.g-labels .g-lgrp', svgRoot).reverse();
@@ -1440,7 +1466,7 @@
       grp.classList.remove('dim', 'hot', 'hot-out', 'hot-in', 'hot-bi');
       if (!focus) {
         if (grp.dataset.sx) {
-          const t0 = +(grp.dataset.t || 0.30);
+          const t0 = +(grp.dataset.t || 0.50);
           const [lx, ly] = quadPt(+grp.dataset.sx, +grp.dataset.sy, +grp.dataset.cx, +grp.dataset.cy, +grp.dataset.ex, +grp.dataset.ey, t0);
           const deg0 = quadAngle(+grp.dataset.sx, +grp.dataset.sy, +grp.dataset.cx, +grp.dataset.cy, +grp.dataset.ex, +grp.dataset.ey, t0);
           layoutLabelGrp(grp, lx, ly, deg0, { compact, text: grp.dataset.cnt });
@@ -1448,7 +1474,7 @@
         continue;
       }
       const isBidir = grp.dataset.bidir === '1';
-      let dir = '', cands = [0.5], dual = null;
+      let dir = '', cands = [0.50, 0.38, 0.62, 0.30, 0.70, 0.44, 0.56], dual = null;
       if (focus.type === 'node') {
         const fid = focus.id;
         if (grp.dataset.from === fid || grp.dataset.to === fid) {
@@ -1457,21 +1483,17 @@
             const myRecv = grp.dataset.from === fid ? (+grp.dataset.ba || 0) : (+grp.dataset.ab || 0);
             dir = 'bi';
             dual = { outN: mySent, inN: myRecv };
-            cands = [0.50, 0.36, 0.64, 0.28, 0.72];
           } else {
             dir = grp.dataset.from === fid ? 'out' : 'in';
-            cands = dir === 'out' ? [0.58, 0.46, 0.68, 0.36, 0.76] : [0.30, 0.40, 0.22, 0.52, 0.66];
           }
         }
       } else if (focus.type === 'pair') {
         if (grp.dataset.from === focus.a && grp.dataset.to === focus.b) {
           if (isBidir) { dir = 'bi'; dual = { outN: +grp.dataset.ab || 0, inN: +grp.dataset.ba || 0 }; }
           else dir = 'out';
-          cands = [0.44, 0.56, 0.34];
         } else if (grp.dataset.from === focus.b && grp.dataset.to === focus.a) {
           if (isBidir) { dir = 'bi'; dual = { outN: +grp.dataset.ba || 0, inN: +grp.dataset.ab || 0 }; }
           else dir = 'in';
-          cands = [0.44, 0.56, 0.34];
         }
       }
       if (!dir) {
@@ -1479,15 +1501,24 @@
       } else {
         grp.classList.add(dir === 'bi' ? 'hot-bi' : (dir === 'out' ? 'hot-out' : 'hot-in'));
         if (grp.dataset.sx) {
-          const [lx, ly, deg] = pickFocusPt(grp, cands);
-          layoutLabelGrp(grp, lx, ly, deg, dual ? { compact, dual } : { compact, text: grp.dataset.cnt });
+          const [lx, ly, deg] = pickFocusPt(grp, cands, !!dual);
+          const oneWayText = dir === 'out' ? `发${grp.dataset.cnt}` : `收${grp.dataset.cnt}`;
+          layoutLabelGrp(grp, lx, ly, deg, dual ? { compact, dual } : { compact, text: oneWayText });
         }
       }
     }
 
+    const primaryIds = new Set();
+    if (focus?.type === 'node' && focus.id) primaryIds.add(focus.id);
+    if (focus?.type === 'pair') { primaryIds.add(focus.a); primaryIds.add(focus.b); }
+    const nodeG = $('.g-nodes', svgRoot);
+    const raiseLater = [];
     for (const gn of $$('.g-nodes .g-node', svgRoot)) {
-      gn.classList.toggle('dim', !!focus && !activeNodes.has(gn.dataset.mid));
+      const mid = gn.dataset.mid;
+      gn.classList.toggle('dim', !!focus && !activeNodes.has(mid));
+      if (focus && (primaryIds.has(mid) || gn.classList.contains('sel'))) raiseLater.push(gn);
     }
+    if (nodeG) for (const gn of raiseLater) nodeG.appendChild(gn);
   };
 
   const formatBoardText = text => {
@@ -1504,7 +1535,7 @@
     return frag;
   };
 
-  let lastCollabState = { page: '', selected: '', pair: null, mode: '' };
+  let lastCollabState = { page: '', selected: '', pair: null, mode: '', hideInactive: null };
 
   const renderCollabView = (host, collab, opt = {}) => {
     host.textContent = '';
@@ -1533,34 +1564,11 @@
       if (e.from === u) rec.ab += c; else rec.ba += c;
       rec.total += c;
     }
-    const topArteries = Array.from(pairTotals.values())
+    const allArteries = Array.from(pairTotals.values())
       .map(r => (r.ab >= r.ba ? { a: r.a, b: r.b, ab: r.ab, ba: r.ba, total: r.total } : { a: r.b, b: r.a, ab: r.ba, ba: r.ab, total: r.total }))
-      .sort((x, y) => y.total - x.total)
-      .slice(0, compact ? 3 : 4);
+      .sort((x, y) => y.total - x.total);
 
     const samePair = (p1, p2) => !!(p1 && p2 && ((p1[0] === p2[0] && p1[1] === p2[1]) || (p1[0] === p2[1] && p1[1] === p2[0])));
-
-    let selected = (opt.selected && nameOf.has(opt.selected)) ? opt.selected : '';
-    let selectedPair = (opt.pair && nameOf.has(opt.pair[0]) && nameOf.has(opt.pair[1])) ? opt.pair : null;
-    if (selectedPair) selected = '';
-    let hoveredNode = '';
-    let hoveredEdge = null;
-    let graphMode = opt.mode || (hasPeers || members.length >= 3 ? 'ring' : 'tree');
-    let hideInactive = false;
-    let showAllNodes = false;
-    const isMsgEnc = m => !!(m?.enc || /^（(?:该条代理消息|Codex 已加密)/.test(String(m?.text || '')));
-    const encTotal = msgs.filter(isMsgEnc).length;
-    const plainTotal = msgs.length - encTotal;
-    let plainOnly = encTotal > 0 && plainTotal > 0;
-    let msgDir = 'all';       // all | out | in
-    let msgQuery = '';
-    let msgLimit = compact ? 40 : 100;
-    const nodeCap = compact ? 12 : 24;
-
-    const saveViewState = () => {
-      lastCollabState = { page: curPage, selected, pair: selectedPair ? [...selectedPair] : null, mode: graphMode };
-    };
-    saveViewState();
 
     const peerDeg = new Map(), msgCnt = new Map();
     for (const e of peerEdgesAll) {
@@ -1572,9 +1580,41 @@
       for (const t of (msg.to || [])) msgCnt.set(t, (msgCnt.get(t) || 0) + 1);
     }
     const isMemberInactive = m => !m.is_root && (m.state === 'killed' || (m.state === 'finished' && !(peerDeg.get(m.id) || 0) && !(msgCnt.get(m.id) || 0)));
-    const hasInactive = members.some(isMemberInactive);
+    const inactiveCount = members.filter(isMemberInactive).length;
+    const activeNonRoot = members.filter(m => !m.is_root && !isMemberInactive(m)).length;
+    const hasInactive = inactiveCount > 0;
     const scoreOf = m => (m.is_root ? 1e6 : 0) + (m.state === 'running' ? 1e5 : 0) + (m.state === 'waiting' ? 5e4 : 0)
       + (peerDeg.get(m.id) || 0) * 100 + (msgCnt.get(m.id) || 0) * 10 + (m.state !== 'killed' ? 5 : 0);
+
+    let selected = (opt.selected && nameOf.has(opt.selected)) ? opt.selected : '';
+    let selectedPair = (opt.pair && nameOf.has(opt.pair[0]) && nameOf.has(opt.pair[1])) ? opt.pair : null;
+    if (selectedPair) selected = '';
+    let hoveredNode = '';
+    let hoveredEdge = null;
+    let graphMode = opt.mode || (hasPeers || members.length >= 3 ? 'ring' : 'tree');
+    // Swarm 存在活跃成员时默认隐藏 killed / 静默结束节点，全员历史归档时自动保留完整图谱
+    let hideInactive = opt.hideInactive != null ? !!opt.hideInactive : (hasInactive && activeNonRoot > 0);
+    let showAllNodes = false;
+    let curVisIds = new Set(members.map(m => m.id));
+    const isMsgEnc = m => !!(m?.enc || /^（(?:该条代理消息|Codex 已加密)/.test(String(m?.text || '')));
+    const encTotal = msgs.filter(isMsgEnc).length;
+    const plainTotal = msgs.length - encTotal;
+    let plainOnly = encTotal > 0 && plainTotal > 0;
+    let msgDir = 'all';       // all | out | in
+    let msgQuery = '';
+    let msgLimit = compact ? 40 : 100;
+    const nodeCap = compact ? 12 : 24;
+
+    const saveViewState = () => {
+      lastCollabState = {
+        page: curPage,
+        selected,
+        pair: selectedPair ? [...selectedPair] : null,
+        mode: graphMode,
+        hideInactive,
+      };
+    };
+    saveViewState();
 
     const uniqModels = new Set(members.map(m => m.model).filter(Boolean));
     const sharedModel = members.length >= 2 && uniqModels.size === 1 ? Array.from(uniqModels)[0] : '';
@@ -1648,7 +1688,9 @@
           el('span', 'leg-in', `${nb} → ${na}`),
         );
       } else {
-        left.appendChild(el('span', 'leg-peer', '箭头方向 = 消息流向（发→收）· 粗细深浅 = 对话频次'));
+        left.appendChild(el('span', 'leg-peer', compact
+          ? '双端箭头 = 双向 · 粗细 = 频次（悬停看发/收）'
+          : '双端箭头 = 双向对话 · 粗细深浅 = 对话频次（悬停节点查看发/收明细）'));
       }
       legend.append(left, el('span', 'leg-hint', '单击节点或连线筛选 · 双击读对话'));
     };
@@ -1677,7 +1719,7 @@
         const partners = [];
         let totOut = 0, totIn = 0;
         for (const m of members) {
-          if (m.id === fid) continue;
+          if (m.id === fid || !curVisIds.has(m.id)) continue;
           const s = dirCnt.get(`${fid}\0${m.id}`) || 0;
           const r = dirCnt.get(`${m.id}\0${fid}`) || 0;
           if (s || r) {
@@ -1724,12 +1766,13 @@
         }
         return;
       }
-      if (!topArteries.length) {
+      const visArteries = allArteries.filter(r => curVisIds.has(r.a) && curVisIds.has(r.b)).slice(0, compact ? 3 : 4);
+      if (!visArteries.length) {
         breakdownBox.hidden = true;
         return;
       }
       breakdownBox.appendChild(el('span', 'sw-bd-h', '主干通道'));
-      for (const art of topArteries) {
+      for (const art of visArteries) {
         const na = nameOf.get(art.a) || art.a, nb = nameOf.get(art.b) || art.b;
         const btn = el('button', 'sw-bd-chip');
         btn.type = 'button';
@@ -1767,14 +1810,23 @@
     const paintGraph = () => {
       bRing.classList.toggle('on', graphMode === 'ring');
       bTree.classList.toggle('on', graphMode === 'tree');
-      if (bHide) bHide.classList.toggle('on', hideInactive);
+      if (bHide) {
+        bHide.classList.toggle('on', hideInactive);
+        bHide.textContent = hideInactive
+          ? `仅看活跃（已隐藏 ${inactiveCount}）`
+          : `含已结束 (${members.length})`;
+        bHide.title = hideInactive
+          ? `已隐藏 ${inactiveCount} 个已终止/静默结束成员，点击展示全部成员`
+          : `当前含 ${inactiveCount} 个已终止/静默结束成员，点击仅保留活跃成员`;
+      }
 
       const keepIds = new Set();
       if (selected) keepIds.add(selected);
       if (selectedPair) { keepIds.add(selectedPair[0]); keepIds.add(selectedPair[1]); }
       let baseMembers = hideInactive ? members.filter(m => !isMemberInactive(m) || keepIds.has(m.id)) : members;
       if (!baseMembers.length) baseMembers = members;
-      let gCollab = { ...collab, members: baseMembers, edges: edges.filter(e => baseMembers.some(m => m.id === e.from) && baseMembers.some(m => m.id === e.to)) };
+      const baseIdSet = new Set(baseMembers.map(m => m.id));
+      let gCollab = { ...collab, members: baseMembers, edges: edges.filter(e => baseIdSet.has(e.from) && baseIdSet.has(e.to)) };
 
       graphCapBar.textContent = '';
       graphCapBar.hidden = baseMembers.length <= nodeCap;
@@ -1804,6 +1856,7 @@
           graphCapBar.appendChild(btn);
         }
       }
+      curVisIds = new Set(gCollab.members.map(m => m.id));
 
       graphBox.textContent = '';
       curSvg = renderTopologySVG(gCollab, {
@@ -1849,7 +1902,23 @@
 
     bRing.onclick = () => { if (graphMode !== 'ring') { graphMode = 'ring'; saveViewState(); paintGraph(); } };
     bTree.onclick = () => { if (graphMode !== 'tree') { graphMode = 'tree'; saveViewState(); paintGraph(); } };
-    if (bHide) bHide.onclick = () => { hideInactive = !hideInactive; paintGraph(); };
+    if (bHide) {
+      bHide.onclick = () => {
+        hideInactive = !hideInactive;
+        if (hideInactive) {
+          let changedSel = false;
+          const selM = selected ? members.find(x => x.id === selected) : null;
+          if (selM && isMemberInactive(selM)) { selected = ''; changedSel = true; }
+          if (selectedPair && selectedPair.some(id => { const mm = members.find(x => x.id === id); return mm && isMemberInactive(mm); })) {
+            selectedPair = null;
+            changedSel = true;
+          }
+          if (changedSel) paintFeed();
+        }
+        saveViewState();
+        paintGraph();
+      };
+    }
 
     const paintFeed = () => {
       boardHost.textContent = '';
@@ -2139,7 +2208,13 @@
     try {
       const data = await loadCollab(tgtPage, ST.body.dataset.sig || '', false);
       if (!b.isConnected) return;
-      renderCollabView(b, data, { compact: false, selected: inherit.selected, pair: inherit.pair, mode: inherit.mode });
+      renderCollabView(b, data, {
+        compact: false,
+        selected: inherit.selected,
+        pair: inherit.pair,
+        mode: inherit.mode,
+        hideInactive: inherit.hideInactive,
+      });
     } catch {
       if (b.isConnected) b.textContent = '读取协作数据失败：本地服务没有响应。';
     }

@@ -356,6 +356,8 @@ body.insp-open .insp{display:flex}
 .ag-row{position:relative;display:flex;align-items:center;gap:8px;padding:6px 8px 7px;border-radius:8px;color:var(--fg);text-decoration:none;overflow:hidden;transition:background-color .14s,box-shadow .14s}
 a.ag-row:hover{background:var(--bg)}
 .ag-row.on{background:color-mix(in srgb,var(--accent) 10%,var(--bg));box-shadow:0 0 0 1px color-mix(in srgb,var(--accent) 42%,var(--line2))}
+.ag-row.off{opacity:.64}
+.ag-row.off:hover,.ag-row.off.on{opacity:1}
 .ag-row .ic{width:13px;height:13px;color:var(--faint);flex:none}
 a.ag-row:hover .ic{color:var(--accent)}
 .ag-cost{flex:none;font-size:11px;font-weight:580;color:var(--mut);font-variant-numeric:tabular-nums;padding:1px 6px;border-radius:6px;background:color-mix(in srgb,var(--code) 82%,transparent)}
@@ -423,7 +425,7 @@ a.ag-row:hover .ic{color:var(--accent)}
 .sw-model-tag{margin-left:auto;padding:2px 8px;border-radius:999px;background:var(--code);color:var(--mut);font-size:11px;font-weight:520;white-space:nowrap}
 .sw-graph{border:1px solid var(--line);border-radius:12px;background:var(--panel);overflow:hidden;padding:4px}
 .sw-svg{display:block;width:100%;height:auto;min-height:120px;user-select:none}
-.swarm-drawer .sw-svg{max-width:880px;margin:0 auto}
+.swarm-drawer .sw-svg{max-width:906px;margin:0 auto}
 .g-spawn{fill:none;stroke:var(--line2);stroke-width:1.4;transition:opacity .16s}
 .g-spawn.faint{opacity:.38;stroke-dasharray:3 3}
 .g-peer{fill:none;stroke:color-mix(in srgb,var(--accent) 62%,var(--fg));opacity:var(--io,.42);stroke-linecap:round;transition:opacity .16s,stroke .16s}
@@ -500,7 +502,7 @@ a.ag-row:hover .ic{color:var(--accent)}
 .sw-leg span{display:inline-flex;align-items:center;gap:5px}
 .sw-leg-l{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
 .leg-spawn:before,.leg-peer:before,.leg-out:before,.leg-in:before{content:"━▸";display:inline-block;font-size:11px;line-height:1;letter-spacing:-1px;color:var(--line2)}
-.leg-peer:before{color:var(--accent)}
+.leg-peer:before{content:"◂━▸";color:var(--accent);letter-spacing:-1.5px}
 .leg-out{color:var(--dir-out);font-weight:580}
 .leg-out:before{color:var(--dir-out)}
 .leg-in{color:var(--dir-in);font-weight:580}

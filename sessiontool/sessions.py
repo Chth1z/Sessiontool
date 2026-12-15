@@ -1095,10 +1095,10 @@ class Catalog:
                     agent_paths[anc].setdefault('name:' + lbl.lower(), cid)
                 is_cli = (m.get('source') == 'CORTEX_TRAJECTORY_SOURCE_CLI'
                           or '/antigravity-cli/' in f['path'].replace('\\', '/').lower())
-                if m.get('status') == 'CASCADE_RUN_STATUS_RUNNING' or (not m.get('killed') and sw_info.get('state') == 'running'):
-                    g_state = 'running'
-                elif m.get('killed') or sw_info.get('state') == 'killed':
+                if m.get('killed') or sw_info.get('state') == 'killed':
                     g_state = 'killed'
+                elif m.get('status') == 'CASCADE_RUN_STATUS_RUNNING' or sw_info.get('state') == 'running':
+                    g_state = 'running'
                 elif sw_info.get('state') == 'waiting':
                     g_state = 'waiting'
                 else:
@@ -1978,7 +1978,7 @@ class Catalog:
                     mid_to_aid[mname] = mcid
                 am = (snap.agent_meta.get(mcid) or {}) if has_ag else {}
                 m_mod = am.get('model') or minfo.get('model') or ''
-                m_st = am.get('state') or minfo.get('state') or ''
+                m_st = 'killed' if minfo.get('state') == 'killed' else (am.get('state') or minfo.get('state') or '')
                 members.append({
                     'id': mname, 'aid': mcid if has_ag else '', 'name': mname,
                     'role': minfo.get('role') or am.get('role') or 'worker',

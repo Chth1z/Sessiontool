@@ -862,9 +862,10 @@ def subagents_pill(info, mode):
     if (not subs and not cs) or mode.standalone:
         return ''
     is_swarm = bool(cs and cs.get('is_swarm'))
+    is_net = is_swarm or bool(cs and (cs.get('edges') or 0) > 0) or len(subs) >= 2
     running = sum(1 for a in subs if a.get('state') == 'running')
     cls = 'sub-pill run' if running else 'sub-pill'
-    ic = icon('swarm') if is_swarm else icon('agents')
+    ic = icon('swarm') if is_net else icon('agents')
     lbl = ('Swarm · %d' % len(subs)) if is_swarm else ('%d 个子代理' % len(subs))
     run_html = '<span class="sp-run">%d 运行中</span>' % running if running else ''
     return ('<button type="button" class="%s" data-act="subagents" title="查看子代理与协作（G）">'

@@ -1563,6 +1563,28 @@ class GeminiTest(StoreCase):
         self.assertNotEqual(cat.state(s_new), sig_before)
         self.assertEqual(cat.collab(s_new)['messages'][-1]['seq'], 6)
 
+        # 即使 conversation_summaries.db 中仍残留 CASCADE_RUN_STATUS_RUNNING，members.json 已标记 killed 的成员必须保持 killed
+        db = os.path.join(self.tmp.name, 'gemini', 'antigravity', 'conversation_summaries.db')
+        con = sqlite3.connect(db)
+        try:
+            con.execute('CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, '
+                        'workspace_uris TEXT, project_id TEXT, status TEXT, source TEXT, agent_name TEXT, '
+                        'parent_conversation_id TEXT, nesting_depth INT, killed INT, raw_summary BLOB)')
+            con.executemany('INSERT INTO conversation_summaries VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', [
+                (sw_root, 'Swarm 主会话', '', '', '', 'CASCADE_RUN_STATUS_RUNNING', '', '', '', 0, 0, None),
+                (hlp_cid, 'verifier', '', '', '', 'CASCADE_RUN_STATUS_RUNNING', '', 'verifier', sw_root, 1, 0, None),
+            ])
+            con.execute('CREATE TABLE conversations_fts(conversation_id TEXT, archived INT)')
+            con.commit()
+        finally:
+            con.close()
+        cat2 = self.open()
+        s2 = cat2.by_page[s.page]
+        by_mid2 = {m['id']: m for m in cat2.collab(s2)['members']}
+        self.assertEqual(by_mid2['verifier']['state'], 'killed')
+        sub_st = {a['id']: a.get('state') for a in cat2.info(s2)['subagents']}
+        self.assertEqual(sub_st[hlp_cid], 'killed')
+
 
 class UsageTest(StoreCase):
     def build(self):

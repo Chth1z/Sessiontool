@@ -1169,7 +1169,8 @@
         })();
         btn.classList.toggle('run', runN > 0);
         btn.textContent = '';
-        btn.append(ST.icon(cs?.is_swarm ? 'swarm' : 'agents'), el('span', null, cs?.is_swarm ? `Swarm · ${subs.length}` : `${subs.length} 个子代理`));
+        const isCollabNet = !!(cs?.is_swarm || cs?.edges > 0 || subs.length >= 2);
+        btn.append(ST.icon(isCollabNet ? 'swarm' : 'agents'), el('span', null, cs?.is_swarm ? `Swarm · ${subs.length}` : `${subs.length} 个子代理`));
         if (runN) btn.appendChild(el('span', 'sp-run', `${runN} 运行中`));
       } else if (pillBtn) {
         pillBtn.remove();
