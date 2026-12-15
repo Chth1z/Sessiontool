@@ -687,6 +687,7 @@
     inspEl.addEventListener('click', e => {
       const tb = e.target.closest?.('[data-it]');
       if (tb) {
+        if (tb.dataset.it === inspTab) return;
         inspTab = tb.dataset.it;
         paintInspector();
         return;

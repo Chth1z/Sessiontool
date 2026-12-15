@@ -592,23 +592,130 @@ class Renderer:
             return self.line(esc(it['text'][:300]), it['ts'], self.anchor('m-', it['u']))
         return ''
 
+    def _peer_note_parts(self, raw_text):
+        s = (raw_text or '').strip()
+        route_hdr, body_txt = '', s
+        if s.startswith('['):
+            m = re.match(r'^\[([^\]]+)\][ \t]*\r?\n?(.*)$', s, re.S)
+            if m:
+                route_hdr = m.group(1).strip()
+                body_txt = m.group(2).strip()
+        is_enc = (not body_txt
+                  or body_txt.startswith('（Codex 已加密')
+                  or body_txt.startswith('（该条代理消息'))
+        return route_hdr, body_txt, is_enc
+
+    def note_group(self, notes):
+        """连续 2 条及以上子代理对等通信通知：聚合成单个折叠块，消除单轮数十条通信刷屏墙。"""
+        t0 = fmt(notes[0].get('ts'), '%H:%M')
+        t1 = fmt(notes[-1].get('ts'), '%H:%M')
+        tspan = ('%s–%s' % (t0, t1)) if (t0 and t1 and t0 != t1) else (t0 or t1)
+        get_lbl = getattr(self.mode, 'agent_label', None)
+        ag_counts = collections.Counter()
+        first_seen = {}
+        plain_n = 0
+        first_plain_pv = ''
+        parsed_rows = []
+        for idx, nt in enumerate(notes):
+            aids = list(dict.fromkeys(nt.get('agents') or ()))
+            for aid in aids:
+                ag_counts[aid] += 1
+                first_seen.setdefault(aid, idx)
+            route_hdr, body_txt, is_enc = self._peer_note_parts(nt.get('text') or '')
+            if not is_enc and body_txt:
+                plain_n += 1
+                if not first_plain_pv:
+                    first_plain_pv = next((ln.strip()[:56] for ln in body_txt.splitlines() if ln.strip()), '')
+            parsed_rows.append((nt, aids, route_hdr, body_txt, is_enc))
+
+        ranked_aids = sorted(ag_counts, key=lambda a: (-ag_counts[a], first_seen[a]))
+        freq_parts = []
+        for aid in ranked_aids[:4]:
+            lbl = (get_lbl(aid) if get_lbl else '') or aid[:8]
+            cnt = ag_counts[aid]
+            freq_parts.append(('%s ×%d' % (lbl, cnt)) if cnt > 1 else lbl)
+        if len(ranked_aids) > 4:
+            freq_parts.append('+%d' % (len(ranked_aids) - 4))
+
+        hint_bits = []
+        if freq_parts:
+            hint_bits.append('、'.join(freq_parts))
+        if plain_n > 0 and first_plain_pv:
+            hint_bits.append(('含 %d 条明文：%s' % (plain_n, first_plain_pv)) if plain_n < len(notes) else first_plain_pv)
+        elif plain_n == 0:
+            hint_bits.append('加密路由')
+        hint_html = '<span class="hint">%s</span>' % esc(' · '.join(hint_bits)) if hint_bits else ''
+
+        nbadges = ''
+        linked = [(aid, self.mode.agent(aid)) for aid in ranked_aids]
+        linked = [(aid, u) for aid, u in linked if u]
+        for aid, u in linked[:3]:
+            lbl = (get_lbl(aid) if get_lbl else '') or aid[:8]
+            nbadges += '<a class="badge go" href="%s" data-agent="%s" title="%s">%s →</a>' % (
+                u, esc(aid), esc(lbl), esc(lbl[:20]))
+        if len(linked) > 3:
+            nbadges += '<span class="badge">+%d</span>' % (len(linked) - 3)
+
+        items_html = []
+        for nt, aids, route_hdr, body_txt, is_enc in parsed_rows:
+            t_str = fmt(nt.get('ts'), '%H:%M:%S') or fmt(nt.get('ts'), '%H:%M')
+            h_parts = []
+            if t_str:
+                h_parts.append('<time>%s</time>' % esc(t_str))
+            if route_hdr:
+                h_parts.append('<span class="ng-route">%s</span>' % esc(route_hdr))
+            for aid in aids[:2]:
+                u = self.mode.agent(aid)
+                if u:
+                    lbl = (get_lbl(aid) if get_lbl else '') or aid[:8]
+                    h_parts.append('<a class="badge go" href="%s" data-agent="%s" title="%s">%s →</a>' % (
+                        u, esc(aid), esc(lbl), esc(lbl[:20])))
+            hdr = '<div class="ng-h">%s</div>' % ''.join(h_parts) if h_parts else ''
+            if is_enc:
+                b_html = '<div class="ng-body muted">%s</div>' % esc(body_txt or '（加密路由）')
+            else:
+                b_html = '<pre class="ng-body">%s</pre>' % esc(body_txt[:5000])
+            items_html.append('<div class="ng-item%s">%s%s</div>' % (' enc' if is_enc else '', hdr, b_html))
+
+        inner = '<div class="ng-list">%s</div>' % ''.join(items_html)
+        if not self.mode.standalone:
+            inner = '<template class="lazy-b">%s</template>' % inner
+        time_html = '<time>%s</time>' % esc(tspan) if tspan else ''
+        return '<details class="fold sys note-group"><summary><b>%d 条子代理消息</b>%s%s%s</summary>%s</details>' % (
+            len(notes), hint_html, nbadges, time_html, inner)
+
     def flow(self, items, main):
-        """一轮里的中间内容，按时间顺序。"""
+        """一轮里的中间内容，按时间顺序；连续 ≥2 条对等子代理通知自动聚合折叠。"""
         out = []
-        for it in items:
+        n = len(items)
+        i = 0
+        while i < n:
+            it = items[i]
             k = it['kind']
+            if k == 'note' and it.get('origin') == 'peer':
+                j = i + 1
+                while j < n and items[j]['kind'] == 'note' and items[j].get('origin') == 'peer':
+                    j += 1
+                if j - i >= 2:
+                    out.append(self.note_group(items[i:j]))
+                else:
+                    out.append(self.minor(it))
+                i = j
+                continue
             if k in ('asst', 'tools', 'sent'):
                 out.append(self.daymark(it, main))
             out.append(self.step(it) if k == 'asst' else self.tools(it) if k == 'tools' else self.sent(it) if k == 'sent' else self.minor(it))
+            i += 1
         return out
 
     def steps(self, t, main, cost=None):
         """中间过程：可以整块折起来，只留最终答复。cost 是这一轮的费用估算。"""
         says = sum(1 for it in t['steps'] if it['kind'] == 'asst')
         calls = sum(len(it['tools']) for it in t['steps'] if it['kind'] == 'tools')
+        peers = sum(1 for it in t['steps'] if it['kind'] == 'note' and it.get('origin') == 'peer')
         shots = sum(x['nimg'] for it in t['steps'] if it['kind'] == 'tools' for x in it['tools'])
         parts = [p for p in ('%d 段说明' % says if says else '', '%d 次工具调用' % calls if calls else '',
-                             '%d 张截图' % shots if shots else '') if p]
+                             '%d 条代理通信' % peers if peers else '', '%d 张截图' % shots if shots else '') if p]
         start = (t['prompt'] or t['steps'][0]).get('ts')
         end = (t['finals'][0] if t['finals'] else t['steps'][-1]).get('ts')
         took = duration(start, end)
@@ -1042,7 +1149,16 @@ def index_row(s, c, depth, now, i, accounts):
     spent = '<span class="spent" title="%s">%s</span>' % (esc(usage_tip(u)), cost_text(u)) if u.get('n') else ''
     n_ag = len(getattr(s, 'agent_ids', None) or s.agent_files)
     n_run = getattr(s, 'running_agents', 0)
-    if n_ag:
+    is_sw = getattr(s, 'is_swarm', False)
+    if is_sw:
+        ag_cls = 'badge ag swarm run' if n_run else 'badge ag swarm'
+        sw_t = getattr(s, 'swarm_title', '') or ''
+        tip_bits = ['Swarm 协作' + (('：' + sw_t) if sw_t else '')]
+        if n_ag:
+            tip_bits.append(('%d 个成员（%d 个运行中）' % (n_ag, n_run)) if n_run else ('%d 个成员' % n_ag))
+        subcnt = '<span class="%s" title="%s">%sSwarm%s</span>' % (
+            ag_cls, esc(' · '.join(tip_bits)), icon('swarm'), (' · %d' % n_ag) if n_ag else '')
+    elif n_ag:
         ag_cls = 'badge ag run' if n_run else 'badge ag'
         ag_tip = ('包含 %d 个子代理（%d 个运行中）' % (n_ag, n_run)) if n_run else ('包含 %d 个子代理' % n_ag)
         subcnt = '<span class="%s" title="%s">%s%d 个子代理</span>' % (ag_cls, ag_tip, icon('agents'), n_ag)

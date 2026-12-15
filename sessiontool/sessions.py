@@ -556,7 +556,7 @@ class Session:
     DEFAULTS = dict(src='claude', parent=None, parent_id=None, unlisted=False, orphan=False, archived=False, created=0,
                     record_title=None, file_title=None, model='', effort='', permission='', turns=None, branches=(),
                     account='', org='', store='', agent_files=(), agent_ids=(), running_agents=0,
-                    version='', origin='', status=None)
+                    is_swarm=False, swarm_title='', version='', origin='', status=None)
 
     def __init__(self, **kw):
         self.__dict__.update(self.DEFAULTS)
@@ -1044,7 +1044,7 @@ class Catalog:
                     agent_paths[anc].setdefault('name:' + lbl.lower(), cid)
                 is_cli = (m.get('source') == 'CORTEX_TRAJECTORY_SOURCE_CLI'
                           or '/antigravity-cli/' in f['path'].replace('\\', '/').lower())
-                if m.get('status') == 'CASCADE_RUN_STATUS_RUNNING':
+                if m.get('status') == 'CASCADE_RUN_STATUS_RUNNING' or (not m.get('killed') and sw_info.get('state') == 'running'):
                     g_state = 'running'
                 elif m.get('killed') or sw_info.get('state') == 'killed':
                     g_state = 'killed'
@@ -1097,10 +1097,12 @@ class Catalog:
             g_status = ({'status_category': 'in_progress', 'status_detail': '', 'needs_action': ''}
                         if m.get('status') == 'CASCADE_RUN_STATUS_RUNNING' else None)
             ag_ids, ag_run = _agent_summary(ag_list, agent_meta)
+            sw_obj = swarms.get(cid)
             sessions['gemini_' + cid] = Session(
                 src='gemini', id='gemini_' + cid, page=page(cid.replace('-', '')),
                 record_title=g_title, cwd=cwd, proj=proj, archived=bool(m.get('archived')),
                 cli_ids=[cid], files=[f], size=f['size'], agent_files=ag_list, agent_ids=ag_ids, running_agents=ag_run,
+                is_swarm=sw_obj is not None, swarm_title=(sw_obj.get('title') or '').strip() if sw_obj else '',
                 model=ctx.get('model') or '', effort=ctx.get('effort') or '', origin=origin, status=g_status)
 
     def _build_accounts(self, sessions, emails, names):
@@ -2087,6 +2089,8 @@ class Catalog:
                     prow = self._subagent_row(p_aid, snap, cost=cost_by_aid.get(p_aid, 0.0), is_swarm=is_swarm)
                     prow.update(sent=sent_n, recv=recv_n, total=sent_n + recv_n)
                     peers_by_aid[aid].append(prow)
+            if peers_by_aid.get(aid):
+                peers_by_aid[aid].sort(key=lambda p: (-p['total'], -p['sent'], (p.get('name') or '').lower(), p['id']))
 
         collab_title = (sw.get('title') if sw else '') or ''
         running_n = sum(1 for m in members if not m['is_root'] and m.get('state') == 'running')
@@ -2216,6 +2220,8 @@ class Catalog:
                 'edges': max(0, n_members - 1),
                 'messages': n_msgs,
             }
+            if not is_sw:
+                collab_sum['approx'] = True
         else:
             cost_map, parent_map, is_sw, collab_sum = {}, {}, False, None
         subagents = [(aid, self._subagent_row(aid, snap, cost=cost_map.get(aid, 0.0),

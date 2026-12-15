@@ -20,17 +20,24 @@
     antigravity: 'Antigravity 应用', 'antigravity-cli': '命令行（Antigravity CLI）',
   };
 
-  const subagentMeta = ag => {
+  const subagentMeta = (ag, opt = {}) => {
     const bits = [];
     if (ag.role && ag.role !== ag.name) bits.push(ag.role);
-    if (ag.model) bits.push(ag.model);
-    if (typeof ag.cost === 'number' && ag.cost > 0) bits.push(ST.money(ag.cost));
+    if (!opt.hideModel && ag.model) bits.push(ag.model);
+    if (!opt.hideCost && typeof ag.cost === 'number' && ag.cost > 0) bits.push(ST.money(ag.cost));
     const st = ST.agentState(ag.state);
     if (st) bits.push(st);
     return bits.join(' · ');
   };
   const agentHue = name => ST.hue(name || 'agent');
   const dotClass = st => 'sdot' + (st && ['running', 'finished', 'killed', 'waiting'].includes(st) ? ' ' + st : '');
+  const dirCountsFrag = (sent, recv, total) => {
+    const f = document.createDocumentFragment();
+    if (sent > 0) f.appendChild(el('span', 'd-out', `↑${sent}`));
+    if (recv > 0) f.appendChild(el('span', 'd-in', `↓${recv}`));
+    if (!(sent > 0) && !(recv > 0)) f.appendChild(el('span', 'd-mut', `${total || 1}次`));
+    return f;
+  };
 
   const usageSection = (b, u, agents) => {
     let s = ST.section(b, '费用与用量');
@@ -500,11 +507,13 @@
         const a = el('a', 'peer-chip' + (pr.state === 'running' ? ' run' : ''));
         a.href = `/agent/${encodeURIComponent(pr.id)}?from=${encodeURIComponent(aid)}`;
         a.dataset.agent = pr.id;
-        const cnt = pr.sent && pr.recv ? `发${pr.sent}/收${pr.recv}` : `${pr.total || pr.sent || pr.recv || 1}次`;
-        a.title = [pr.name, pr.model, cnt].filter(Boolean).join(' · ');
+        const cntTip = pr.sent && pr.recv ? `发出 ${pr.sent} · 收到 ${pr.recv}` : `往来 ${pr.total || pr.sent || pr.recv || 1} 条`;
+        a.title = [pr.name, pr.model, cntTip].filter(Boolean).join(' · ');
         const dot = el('i', dotClass(pr.state));
-        dot.style.setProperty('--ah', agentHue(pr.name));
-        a.append(dot, el('b', null, pr.name), el('small', null, cnt));
+        if (!pr.state || pr.state === 'waiting') dot.style.background = `hsl(${agentHue(pr.name)} 55% 55%)`;
+        const sm = el('small');
+        sm.appendChild(dirCountsFrag(pr.sent || 0, pr.recv || 0, pr.total || 0));
+        a.append(dot, el('b', null, pr.name), sm);
         row.appendChild(a);
       }
       peerBox.appendChild(row);
@@ -628,13 +637,18 @@
       hd.append(titleWrap, stat);
       card.appendChild(hd);
 
-      if (cs?.title) card.appendChild(el('div', 'ic-sub', cs.title));
+      const subModels = new Set(subs.map(a => a.model).filter(Boolean));
+      const sharedSubModel = subs.length >= 2 && subModels.size === 1 ? Array.from(subModels)[0] : '';
+      const subHeadNote = [cs?.title || '', sharedSubModel ? `模型 · ${sharedSubModel}` : ''].filter(Boolean).join(' · ');
+      if (subHeadNote) card.appendChild(el('div', 'ic-sub', subHeadNote));
       if (cs && (cs.is_swarm || cs.edges > 0 || cs.messages > 0 || subs.length >= 1)) {
         const actRow = el('div', 'ic-acts');
         const bGraph = el('button', 'ic-btn primary');
         bGraph.type = 'button';
         bGraph.dataset.act = 'swarm';
-        const lbl = cs.messages ? `协作拓扑 & 留言板（${cs.messages}）` : (cs.is_swarm ? '查看 Swarm 协作图' : '查看多代理协作图');
+        const lbl = cs.is_swarm && cs.messages
+          ? `Swarm 协作图 & 留言板（${cs.messages}）`
+          : (cs.messages && !cs.approx ? `协作拓扑 & 通信记录（${cs.messages}）` : (cs.is_swarm ? '查看 Swarm 协作图' : '查看协作拓扑 & 通信'));
         bGraph.append(ST.icon('swarm'), el('span', null, lbl));
         const bWide = ibtn('open', '全屏打开协作全景图', 'sm');
         bWide.dataset.act = 'swarm';
@@ -649,23 +663,39 @@
         card.appendChild(flt);
       }
       const subIdSet = new Set(subs.map(a => a.id));
+      const maxSubCost = Math.max(0, ...subs.map(a => (typeof a.cost === 'number' && a.cost > 0 ? a.cost : 0)));
+      const hasNested = subs.some(a => a.parent && subIdSet.has(a.parent));
+      const orderedSubs = (!hasNested && maxSubCost > 0)
+        ? [...subs].sort((a, b) => ((b.state === 'running') - (a.state === 'running')) || ((b.cost || 0) - (a.cost || 0)))
+        : subs;
       const ul = el('ul', 'ag-list');
-      for (const a of subs) {
+      for (const a of orderedSubs) {
         const li = el('li', a.parent && subIdSet.has(a.parent) ? 'child-ag' : null);
-        const meta = subagentMeta(a);
-        li.dataset.q = `${a.name} ${meta} ${a.id.slice(0, 8)}`.toLowerCase();
-        const item = el(ST.served ? 'a' : 'div', 'ag-row' + (a.state === 'running' ? ' run' : '') + (agentLiveId === a.id ? ' on' : ''));
+        const hasCost = typeof a.cost === 'number' && a.cost > 0;
+        const meta = subagentMeta(a, { hideModel: !!sharedSubModel, hideCost: hasCost });
+        const fullQ = subagentMeta(a);
+        li.dataset.q = `${a.name} ${fullQ} ${a.id.slice(0, 8)}`.toLowerCase();
+        const isTopCost = hasCost && maxSubCost > 0 && a.cost >= maxSubCost * 0.65;
+        const item = el(ST.served ? 'a' : 'div', 'ag-row' + (a.state === 'running' ? ' run' : '') + (isTopCost ? ' top' : '') + (agentLiveId === a.id ? ' on' : ''));
+        const ah = agentHue(a.name);
+        item.style.setProperty('--ah', ah);
         if (ST.served) {
           item.href = '/agent/' + encodeURIComponent(a.id);
           item.dataset.agent = a.id;
         }
         const dot = el('i', dotClass(a.state));
-        if (!a.state || a.state === 'waiting') dot.style.background = `hsl(${agentHue(a.name)} 55% 55%)`;
+        if (!a.state || a.state === 'waiting') dot.style.background = `hsl(${ah} 55% 55%)`;
         const infoBox = el('span', 'ns-info');
         infoBox.appendChild(el('b', null, a.name));
         if (meta) infoBox.appendChild(el('small', null, meta));
         item.append(dot, infoBox);
+        if (hasCost) item.appendChild(el('span', 'ag-cost', ST.money(a.cost)));
         if (ST.served) item.appendChild(ST.icon('right'));
+        if (hasCost && maxSubCost > 0) {
+          const bar = el('i', 'ag-meter');
+          bar.style.width = `calc((100% - 16px) * ${Math.max(0.05, a.cost / maxSubCost).toFixed(3)})`;
+          item.appendChild(bar);
+        }
         li.appendChild(item);
         ul.appendChild(li);
       }
@@ -688,8 +718,11 @@
           a.href = '/agent/' + encodeURIComponent(pr.id) + agFrom;
           a.dataset.agent = pr.id;
         }
-        const cnt = pr.sent && pr.recv ? `发${pr.sent}/收${pr.recv}` : `${pr.total || pr.sent || pr.recv || 1}次`;
-        a.append(el('i', dotClass(pr.state)), el('b', null, pr.name), el('small', null, cnt));
+        const dot = el('i', dotClass(pr.state));
+        if (!pr.state || pr.state === 'waiting') dot.style.background = `hsl(${agentHue(pr.name)} 55% 55%)`;
+        const sm = el('small');
+        sm.appendChild(dirCountsFrag(pr.sent || 0, pr.recv || 0, pr.total || 0));
+        a.append(dot, el('b', null, pr.name), sm);
         row.appendChild(a);
       }
       card.append(hd, row);
@@ -807,24 +840,58 @@
     const members = collab.members || [], edges = collab.edges || [];
     const compact = !!opt.compact;
     const mode = opt.mode === 'tree' ? 'tree' : 'ring';
+    const sharedModel = opt.sharedModel || '';
     const byId = new Map(members.map(m => [m.id, m]));
     const pos = new Map();
     let W, H;
 
-    const nodeH = compact ? 24 : (mode === 'ring' ? 38 : 42);
-    const nodeRx = compact ? 12 : (mode === 'ring' ? 19 : 11);
+    const peerEdges = edges.filter(e => e.kind === 'peer' && byId.has(e.from) && byId.has(e.to) && e.from !== e.to);
+    const spawnEdges = edges.filter(e => e.kind === 'spawn' && byId.has(e.from) && byId.has(e.to) && e.from !== e.to);
+
+    const sentMap = new Map(), recvMap = new Map(), volMap = new Map();
+    for (const e of peerEdges) {
+      const c = e.count || 1;
+      sentMap.set(e.from, (sentMap.get(e.from) || 0) + c);
+      recvMap.set(e.to, (recvMap.get(e.to) || 0) + c);
+      volMap.set(e.from, (volMap.get(e.from) || 0) + c);
+      volMap.set(e.to, (volMap.get(e.to) || 0) + c);
+    }
+    const maxVol = Math.max(0, ...members.map(m => volMap.get(m.id) || 0));
+    const maxCost = Math.max(0, ...members.map(m => (typeof m.cost === 'number' && m.cost > 0 ? m.cost : 0)));
+    const hasTraffic = maxVol > 0;
+
+    const subTextOf = m => {
+      const s = sentMap.get(m.id) || 0, r = recvMap.get(m.id) || 0;
+      if (hasTraffic && (s > 0 || r > 0)) {
+        const parts = [];
+        if (m.is_root) parts.push('主控');
+        if (s > 0) parts.push(`↑${s}`);
+        if (r > 0) parts.push(`↓${r}`);
+        return parts.join(' · ');
+      }
+      if (!sharedModel && m.model) return m.model;
+      if (typeof m.cost === 'number' && m.cost > 0) {
+        return [ST.money(m.cost), m.role && m.role !== m.name ? m.role : ''].filter(Boolean).join(' · ');
+      }
+      if (m.role && m.role !== m.name) return m.role;
+      return m.is_root ? '主控' : '';
+    };
+
+    const nodeH = compact ? 27 : (mode === 'ring' ? 42 : 44);
+    const nodeRx = compact ? 13.5 : (mode === 'ring' ? 21 : 11);
     const calcNodeW = m => {
       if (compact) {
         const lbl = m.name.length > 10 ? m.name.slice(0, 9) + '…' : m.name;
-        return Math.max(58, Math.min(92, Math.round(textWidthEst(lbl, 6.4) + 22)));
+        return Math.max(60, Math.min(94, Math.round(textWidthEst(lbl, 6.4) + 22)));
       }
       const lbl = m.name.length > 15 ? m.name.slice(0, 14) + '…' : m.name;
-      const sub = m.model || m.role || (m.is_root ? '主控' : '');
-      const sl = sub.length > 18 ? sub.slice(0, 17) + '…' : sub;
-      return Math.max(108, Math.min(150, Math.round(Math.max(textWidthEst(lbl, 7.2) + 28, textWidthEst(sl, 5.8) + 22))));
+      const sub = subTextOf(m);
+      const sl = sub.length > 22 ? sub.slice(0, 21) + '…' : sub;
+      const base = Math.max(textWidthEst(lbl, 7.5) + 32, textWidthEst(sl, 5.9) + 28);
+      return Math.max(m.is_root ? 128 : 112, Math.min(168, Math.round(base)));
     };
     const widths = new Map(members.map(m => [m.id, calcNodeW(m)]));
-    const maxNW = Math.max(compact ? 72 : 120, ...Array.from(widths.values()));
+    const maxNW = Math.max(compact ? 74 : 128, ...Array.from(widths.values()));
 
     if (mode === 'ring') {
       const rootM = members.find(m => m.is_root) || members[0];
@@ -832,10 +899,10 @@
       const n = members.length;
       if (compact) {
         W = 296;
-        H = n <= 2 ? 132 : Math.max(226, Math.min(286, 200 + n * 7));
+        H = n <= 2 ? 136 : Math.max(230, Math.min(290, 204 + n * 7));
       } else {
-        W = 820;
-        H = n <= 2 ? 210 : Math.max(400, Math.min(520, 350 + n * 10));
+        W = 840;
+        H = n <= 2 ? 210 : Math.max(384, Math.min(484, 330 + n * 10));
       }
       const cx = W / 2, cy = H / 2;
       if (n === 1 && rootM) {
@@ -848,8 +915,8 @@
         pos.set(others[0].id, { x: cx - ow / 2, y: H - padY - nodeH, w: ow, h: nodeH, cx, cy: H - padY - nodeH / 2, ang: Math.PI / 2 });
       } else if (rootM) {
         const ring = [rootM, ...others];
-        const rx = Math.max(compact ? 78 : 220, W / 2 - maxNW / 2 - (compact ? 6 : 16));
-        const ry = Math.max(compact ? 72 : 148, H / 2 - nodeH / 2 - (compact ? 10 : 18));
+        const rx = Math.max(compact ? 78 : 230, W / 2 - maxNW / 2 - (compact ? 6 : 18));
+        const ry = Math.max(compact ? 72 : 142, H / 2 - nodeH / 2 - (compact ? 10 : 18));
         ring.forEach((m, i) => {
           const ang = -Math.PI / 2 + (2 * Math.PI * i) / ring.length;
           const mcx = cx + rx * Math.cos(ang), mcy = cy + ry * Math.sin(ang);
@@ -895,13 +962,13 @@
         const arr = byLv.get(lv);
         for (let i = 0; i < arr.length; i += maxPerRow) rows.push(arr.slice(i, i + maxPerRow));
       }
-      const gapX = compact ? 10 : 20, gapY = compact ? 38 : 54;
+      const gapX = compact ? 10 : 20, gapY = compact ? 38 : 56;
       const maxRowW = Math.max(
         compact ? 270 : 620,
         ...rows.map(r => r.reduce((acc, m) => acc + widths.get(m.id), 0) + Math.max(0, r.length - 1) * gapX + 24),
       );
       W = maxRowW;
-      H = Math.max(compact ? 116 : 160, rows.length * nodeH + Math.max(0, rows.length - 1) * gapY + 32);
+      H = Math.max(compact ? 116 : 168, rows.length * nodeH + Math.max(0, rows.length - 1) * gapY + 32);
       rows.forEach((row, rIdx) => {
         const rowW = row.reduce((acc, m) => acc + widths.get(m.id), 0) + Math.max(0, row.length - 1) * gapX;
         let x = (W - rowW) / 2;
@@ -914,58 +981,61 @@
       });
     }
 
+    const uid = Math.random().toString(36).slice(2, 7);
     const svgEl = ST.svg('svg', {
       class: 'sw-svg' + (compact ? ' compact' : '') + ' mode-' + mode,
       viewBox: `0 0 ${W} ${H}`,
+      'data-uid': uid,
       role: 'img',
       'aria-label': mode === 'ring' ? '代理协作网络图' : '代理派生层级图',
     });
     const defs = ST.svg('defs');
-    const mkArrow = (id, cls) => {
-      const sz = compact ? 6 : 7;
+    const mkArrow = (id, cls, sz) => {
       const mk = ST.svg('marker', {
-        id, viewBox: '0 0 10 10', refX: 8.5, refY: 5,
+        id, viewBox: '0 0 10 10', refX: 8.4, refY: 5,
         markerWidth: sz, markerHeight: sz, markerUnits: 'userSpaceOnUse', orient: 'auto-start-reverse',
       });
-      mk.appendChild(ST.svg('path', { d: 'M1 2L9 5L1 8Z', class: cls }));
+      mk.appendChild(ST.svg('path', { d: 'M1 1.7L9.2 5L1 8.3Z', class: cls }));
       return mk;
     };
-    const uid = Math.random().toString(36).slice(2, 7);
-    defs.append(mkArrow(`as-${uid}`, 'arr-spawn'), mkArrow(`ap-${uid}`, 'arr-peer'));
+    defs.append(
+      mkArrow(`as-${uid}`, 'arr-spawn', compact ? 6 : 7.5),
+      mkArrow(`ap-${uid}`, 'arr-peer', compact ? 6.5 : 8.5),
+      mkArrow(`ao-${uid}`, 'arr-out', compact ? 7.2 : 9.2),
+      mkArrow(`ai-${uid}`, 'arr-in', compact ? 7.2 : 9.2),
+    );
     svgEl.appendChild(defs);
 
     const edgeG = ST.svg('g', { class: 'g-edges' });
+    const hitG = ST.svg('g', { class: 'g-hits' });
     const lblG = ST.svg('g', { class: 'g-labels' });
-
-    const peerEdges = edges.filter(e => e.kind === 'peer' && pos.has(e.from) && pos.has(e.to) && e.from !== e.to);
-    const spawnEdges = edges.filter(e => e.kind === 'spawn' && pos.has(e.from) && pos.has(e.to) && e.from !== e.to);
 
     if (mode === 'tree') {
       for (const e of spawnEdges) {
         const a = pos.get(e.from), b = pos.get(e.to);
+        if (!a || !b) continue;
         const x1 = a.cx, y1 = a.y + a.h, x2 = b.cx, y2 = b.y;
         const my = (y1 + y2) / 2;
-        const dStr = `M${x1.toFixed(1)},${y1.toFixed(1)} C${x1.toFixed(1)},${my.toFixed(1)} ${x2.toFixed(1)},${my.toFixed(1)} ${x2.toFixed(1)},${(y2 - 2).toFixed(1)}`;
+        const dStr = `M${x1.toFixed(1)},${y1.toFixed(1)} C${x1.toFixed(1)},${my.toFixed(1)} ${x2.toFixed(1)},${my.toFixed(1)} ${x2.toFixed(1)},${(y2 - 3).toFixed(1)}`;
         edgeG.appendChild(ST.svg('path', {
           d: dStr, class: 'g-spawn', 'data-from': e.from, 'data-to': e.to, 'marker-end': `url(#as-${uid})`,
         }));
       }
     } else {
-      // 环形模式：已存在对等通信弦的节点对不再重复叠画派生线；仅对无对等边的成员画浅色派生细线
       const peerPairs = new Set(peerEdges.map(e => [e.from, e.to].sort().join('\0')));
       for (const e of spawnEdges) {
         const pk = [e.from, e.to].sort().join('\0');
         if (peerPairs.has(pk)) continue;
         const a = pos.get(e.from), b = pos.get(e.to);
-        const [sx, sy] = clipToBox(a, b.cx, b.cy, 2);
-        const [ex, ey] = clipToBox(b, a.cx, a.cy, 4);
+        if (!a || !b) continue;
+        const [sx, sy] = clipToBox(a, b.cx, b.cy, 3);
+        const [ex, ey] = clipToBox(b, a.cx, a.cy, 6);
         edgeG.appendChild(ST.svg('path', {
           d: `M${sx.toFixed(1)},${sy.toFixed(1)} L${ex.toFixed(1)},${ey.toFixed(1)}`,
           class: 'g-spawn faint', 'data-from': e.from, 'data-to': e.to, 'marker-end': `url(#as-${uid})`,
         }));
       }
 
-      // 紧凑侧栏或边数密集时合并双向边为单一权重弦，极大减少交叉噪点；全屏且边数适中时保留双向分弧展示精确流向
       const mergeBidir = compact || peerEdges.length > 26;
       const drawList = [];
       if (mergeBidir) {
@@ -1010,35 +1080,34 @@
         }
       }
 
+      // 按通信量升序绘制边，确保粗壮的核心主干始终压在淡细次级连线之上（painter's order）
+      drawList.sort((a, b) => a.count - b.count);
+      const maxCnt = Math.max(1, ...drawList.map(d => d.count));
+      const descCounts = drawList.map(d => d.count).sort((a, b) => b - a);
+      const topCut = descCounts[Math.min(5, descCounts.length - 1)] || 1;
       const hideIdleLabels = compact && drawList.length > 5;
-      const placedLbls = [];
-      const pickClearLabelPt = (sx, sy, cx, cy, ex, ey, baseT) => {
-        const cands = [baseT, 0.24, 0.36, 0.20, 0.42, 0.66, 0.74];
-        for (const t of cands) {
-          const [px, py] = quadPt(sx, sy, cx, cy, ex, ey, t);
-          if (!placedLbls.some(([ox, oy]) => Math.abs(px - ox) < 22 && Math.abs(py - oy) < 14)) {
-            placedLbls.push([px, py]);
-            return [px, py, t];
-          }
-        }
-        const [px, py] = quadPt(sx, sy, cx, cy, ex, ey, baseT);
-        placedLbls.push([px, py]);
-        return [px, py, baseT];
-      };
+
+      const geomList = [];
       for (const item of drawList) {
         const a = pos.get(item.from), b = pos.get(item.to);
-        const [sx, sy] = clipToBox(a, b.cx, b.cy, item.bidir ? 4 : 2);
-        const [ex, ey] = clipToBox(b, a.cx, a.cy, 4);
+        if (!a || !b) continue;
+        const srcPad = item.bidir ? (compact ? 5.5 : 7) : (compact ? 3 : 4);
+        const dstPad = compact ? 5.5 : 7.5;
+        const [sx, sy] = clipToBox(a, b.cx, b.cy, srcPad);
+        const [ex, ey] = clipToBox(b, a.cx, a.cy, dstPad);
         const dx = ex - sx, dy = ey - sy, dist = Math.hypot(dx, dy) || 1;
-        // 双向边各自向自身右侧法线对称微弯（形成自然双车道分离，绝不重合或畸形鼓胀）；单向边走利落直线
+        // 双向边各自向自身右侧法线对称微弯（清晰双车道分离，绝不重合）；单向边走利落直线
         let cx = (sx + ex) / 2, cy = (sy + ey) / 2;
         if (item.isBidirPair) {
           const rnx = dy / dist, rny = -dx / dist;
-          const bend = Math.min(compact ? 10 : 15, Math.max(compact ? 6 : 9, dist * 0.045));
+          const bend = Math.min(compact ? 11 : 20, Math.max(compact ? 6 : 11, dist * 0.055));
           cx += rnx * bend;
           cy += rny * bend;
         }
-        const sw = Math.min(compact ? 2.1 : 2.6, 0.85 + Math.log2(1 + item.count) * (compact ? 0.20 : 0.23));
+        const ratio = item.count / maxCnt;
+        const wRatio = Math.pow(ratio, 0.56);
+        const sw = compact ? (0.75 + wRatio * 2.05) : (0.75 + wRatio * 3.05);
+        const idleOp = compact ? (0.16 + wRatio * 0.64) : (0.14 + wRatio * 0.68);
         const dStr = item.isBidirPair
           ? `M${sx.toFixed(1)},${sy.toFixed(1)} Q${cx.toFixed(1)},${cy.toFixed(1)} ${ex.toFixed(1)},${ey.toFixed(1)}`
           : `M${sx.toFixed(1)},${sy.toFixed(1)} L${ex.toFixed(1)},${ey.toFixed(1)}`;
@@ -1047,37 +1116,81 @@
           class: 'g-peer',
           'data-from': item.from,
           'data-to': item.to,
-          style: `stroke-width:${sw.toFixed(2)}`,
+          'data-cnt': String(item.count),
+          'data-ab': String(item.ab),
+          'data-ba': String(item.ba),
+          'data-bidir': item.bidir ? '1' : '0',
+          style: `stroke-width:${sw.toFixed(2)};--io:${idleOp.toFixed(2)}`,
           'marker-end': `url(#ap-${uid})`,
         };
         if (item.bidir) attrs['marker-start'] = `url(#ap-${uid})`;
         const path = ST.svg('path', attrs);
-        const fn = byId.get(item.from)?.name || item.from, tn = byId.get(item.to)?.name || item.to;
-        path.appendChild(ST.svg('title', null, item.bidir ? `${fn} ↔ ${tn}：共 ${item.count} 条（${item.ab}/${item.ba}）` : `${fn} → ${tn}：${item.count} 条`));
         edgeG.appendChild(path);
 
-        // 2D 避碰采样定位 + 无框描边光晕文字（仿原生 Swarm 图），彻底杜绝数字粘连碰撞
-        const baseT = item.isBidirPair ? 0.30 : (hideIdleLabels ? 0.34 : 0.32);
-        const [lx, ly, usedT] = hideIdleLabels
-          ? [...quadPt(sx, sy, cx, cy, ex, ey, baseT), baseT]
-          : pickClearLabelPt(sx, sy, cx, cy, ex, ey, baseT);
-        const lblTxt = String(item.count);
-        const lt = ST.svg('text', {
+        const fn = byId.get(item.from)?.name || item.from, tn = byId.get(item.to)?.name || item.to;
+        const hitPath = ST.svg('path', {
+          d: dStr,
+          class: 'g-hit',
+          'data-from': item.from,
+          'data-to': item.to,
+        });
+        hitPath.appendChild(ST.svg('title', null, item.bidir
+          ? `${fn} ↔ ${tn}：共 ${item.count} 条（${fn}→${tn} ${item.ab} · ${tn}→${fn} ${item.ba}）· 点击筛选`
+          : `${fn} → ${tn}：${item.count} 条 · 点击筛选`));
+        hitPath.onmouseenter = () => opt.onEdgeHover?.(item);
+        hitPath.onmouseleave = () => opt.onEdgeHover?.(null);
+        hitPath.onclick = () => opt.onEdgeClick?.(item);
+        hitG.appendChild(hitPath);
+
+        const tierCls = hideIdleLabels
+          ? 'auto-hide'
+          : (ratio >= 0.25 || item.count >= topCut ? 'tier-hi' : (ratio >= 0.08 || drawList.length <= 10 ? 'tier-mid' : 'auto-hide'));
+        geomList.push({ item, sx, sy, cx, cy, ex, ey, tierCls });
+      }
+
+      // 高权重主干标签优先占坑，次级避让，微弱边静态自动隐藏、悬停/聚焦立现
+      const placedLbls = [];
+      const pickClearLabelPt = (sx, sy, cx, cy, ex, ey, baseT, reserve) => {
+        const cands = [baseT, 0.36, 0.22, 0.44, 0.64, 0.72];
+        for (const t of cands) {
+          const [px, py] = quadPt(sx, sy, cx, cy, ex, ey, t);
+          if (!placedLbls.some(([ox, oy]) => Math.abs(px - ox) < 24 && Math.abs(py - oy) < 15)) {
+            if (reserve) placedLbls.push([px, py]);
+            return [px, py, t];
+          }
+        }
+        const [px, py] = quadPt(sx, sy, cx, cy, ex, ey, baseT);
+        if (reserve) placedLbls.push([px, py]);
+        return [px, py, baseT];
+      };
+      const lblElems = new Array(geomList.length);
+      for (let idx = geomList.length - 1; idx >= 0; idx--) {
+        const g = geomList[idx], it = g.item;
+        const baseT = it.isBidirPair ? 0.28 : 0.34;
+        const reserve = g.tierCls !== 'auto-hide';
+        const [lx, ly, usedT] = reserve
+          ? pickClearLabelPt(g.sx, g.sy, g.cx, g.cy, g.ex, g.ey, baseT, true)
+          : [...quadPt(g.sx, g.sy, g.cx, g.cy, g.ex, g.ey, baseT), baseT];
+        lblElems[idx] = ST.svg('text', {
           x: lx.toFixed(1),
           y: (ly + 3.5).toFixed(1),
           'text-anchor': 'middle',
-          class: 'g-lbl' + (hideIdleLabels ? ' auto-hide' : ''),
-          'data-from': item.from,
-          'data-to': item.to,
+          class: 'g-lbl ' + g.tierCls,
+          'data-from': it.from,
+          'data-to': it.to,
+          'data-cnt': String(it.count),
+          'data-ab': String(it.ab),
+          'data-ba': String(it.ba),
+          'data-bidir': it.bidir ? '1' : '0',
           'data-t': usedT.toFixed(2),
-          'data-sx': sx.toFixed(1), 'data-sy': sy.toFixed(1),
-          'data-cx': cx.toFixed(1), 'data-cy': cy.toFixed(1),
-          'data-ex': ex.toFixed(1), 'data-ey': ey.toFixed(1),
-        }, lblTxt);
-        lblG.appendChild(lt);
+          'data-sx': g.sx.toFixed(1), 'data-sy': g.sy.toFixed(1),
+          'data-cx': g.cx.toFixed(1), 'data-cy': g.cy.toFixed(1),
+          'data-ex': g.ex.toFixed(1), 'data-ey': g.ey.toFixed(1),
+        }, String(it.count));
       }
+      for (const lt of lblElems) if (lt) lblG.appendChild(lt);
     }
-    svgEl.append(edgeG, lblG);
+    svgEl.append(edgeG, hitG, lblG);
 
     const nodeG = ST.svg('g', { class: 'g-nodes' });
     for (const m of members) {
@@ -1085,28 +1198,61 @@
       if (!p) continue;
       const hue = agentHue(m.name);
       const isInactive = m.state === 'killed' || m.state === 'finished';
+      const vol = volMap.get(m.id) || 0;
+      const share = m.is_root ? 1 : (hasTraffic ? (vol / maxVol) : (maxCost > 0 ? (m.cost || 0) / maxCost : 0.5));
+      const isSel = opt.selected === m.id || (opt.selectedPair && (opt.selectedPair[0] === m.id || opt.selectedPair[1] === m.id));
       const g = ST.svg('g', {
-        class: 'g-node' + (m.is_root ? ' root' : '') + (opt.selected === m.id ? ' sel' : '') + (m.state === 'running' ? ' run' : '') + (isInactive ? ' off' : ''),
+        class: 'g-node' + (m.is_root ? ' root' : '') + (isSel ? ' sel' : '') + (m.state === 'running' ? ' run' : '') + (isInactive ? ' off' : ''),
         'data-mid': m.id,
-        style: `--nh:${hue}`,
+        style: `--nh:${hue};--na:${Math.max(0.22, Math.min(1, share)).toFixed(2)}`,
       });
-      g.appendChild(ST.svg('rect', { x: p.x.toFixed(1), y: p.y.toFixed(1), width: p.w, height: p.h, rx: nodeRx }));
+      g.appendChild(ST.svg('rect', { x: p.x.toFixed(1), y: p.y.toFixed(1), width: p.w, height: p.h, rx: nodeRx, class: 'npill' }));
+      if ((hasTraffic || maxCost > 0) && share > 0) {
+        const mPad = compact ? 10 : 19;
+        const barMaxW = Math.max(12, p.w - mPad * 2);
+        const barW = Math.max(4, Math.round(barMaxW * Math.min(1, share)));
+        const barH = compact ? 2 : 2.4;
+        const barY = p.y + p.h - (compact ? 4 : 4.8);
+        g.appendChild(ST.svg('rect', { x: (p.x + mPad).toFixed(1), y: barY.toFixed(1), width: barMaxW, height: barH, rx: 1.2, class: 'nbar-bg' }));
+        g.appendChild(ST.svg('rect', { x: (p.x + mPad).toFixed(1), y: barY.toFixed(1), width: barW, height: barH, rx: 1.2, class: 'nbar' }));
+      }
       if (compact) {
         const lbl = m.name.length > 10 ? m.name.slice(0, 9) + '…' : m.name;
-        g.appendChild(ST.svg('circle', { cx: (p.x + 11).toFixed(1), cy: (p.y + p.h / 2).toFixed(1), r: 3.2, class: 'ndot ' + (m.state || '') }));
-        g.appendChild(ST.svg('text', { x: (p.x + 19).toFixed(1), y: (p.y + p.h / 2 + 3.8).toFixed(1), class: 'nname' }, lbl));
+        g.appendChild(ST.svg('circle', { cx: (p.x + 11).toFixed(1), cy: (p.y + p.h / 2 - 0.5).toFixed(1), r: 3.1, class: 'ndot ' + (m.state || '') }));
+        g.appendChild(ST.svg('text', { x: (p.x + 19).toFixed(1), y: (p.y + p.h / 2 + 3.2).toFixed(1), class: 'nname' }, lbl));
       } else {
         const lbl = m.name.length > 15 ? m.name.slice(0, 14) + '…' : m.name;
-        const sub = m.model || m.role || (m.is_root ? '主控' : '');
-        const hasSub = !!sub;
-        g.appendChild(ST.svg('circle', { cx: (p.x + 14).toFixed(1), cy: (p.y + (hasSub ? 14 : p.h / 2)).toFixed(1), r: 3.6, class: 'ndot ' + (m.state || '') }));
-        g.appendChild(ST.svg('text', { x: (p.x + 23).toFixed(1), y: (p.y + (hasSub ? 17.5 : p.h / 2 + 4)).toFixed(1), class: 'nname' }, lbl));
-        if (hasSub) {
-          const sl = sub.length > 18 ? sub.slice(0, 17) + '…' : sub;
-          g.appendChild(ST.svg('text', { x: (p.x + 23).toFixed(1), y: (p.y + 31).toFixed(1), class: 'nsub' }, sl));
+        const s = sentMap.get(m.id) || 0, r = recvMap.get(m.id) || 0;
+        const hasDirSub = hasTraffic && (s > 0 || r > 0);
+        const plainSub = hasDirSub ? '' : subTextOf(m);
+        const hasSub = hasDirSub || !!plainSub;
+        g.appendChild(ST.svg('circle', { cx: (p.x + 15).toFixed(1), cy: (p.y + (hasSub ? 14.5 : p.h / 2 - 1)).toFixed(1), r: 3.6, class: 'ndot ' + (m.state || '') }));
+        g.appendChild(ST.svg('text', { x: (p.x + 24).toFixed(1), y: (p.y + (hasSub ? 18 : p.h / 2 + 3)).toFixed(1), class: 'nname' }, lbl));
+        if (hasDirSub) {
+          const stEl = ST.svg('text', { x: (p.x + 24).toFixed(1), y: (p.y + 31.5).toFixed(1), class: 'nsub' });
+          let sep = false;
+          if (m.is_root) { stEl.appendChild(ST.svg('tspan', null, '主控')); sep = true; }
+          if (s > 0) {
+            if (sep) stEl.appendChild(ST.svg('tspan', null, ' · '));
+            stEl.appendChild(ST.svg('tspan', { class: 'n-out' }, `↑${s}`));
+            sep = true;
+          }
+          if (r > 0) {
+            if (sep) stEl.appendChild(ST.svg('tspan', null, ' '));
+            stEl.appendChild(ST.svg('tspan', { class: 'n-in' }, `↓${r}`));
+          }
+          g.appendChild(stEl);
+        } else if (plainSub) {
+          const sl = plainSub.length > 22 ? plainSub.slice(0, 21) + '…' : plainSub;
+          g.appendChild(ST.svg('text', { x: (p.x + 24).toFixed(1), y: (p.y + 31.5).toFixed(1), class: 'nsub' }, sl));
         }
       }
-      g.appendChild(ST.svg('title', null, [m.name, m.role, m.model, ST.agentState(m.state), m.cost ? ST.money(m.cost) : ''].filter(Boolean).join(' · ')));
+      const sCnt = sentMap.get(m.id) || 0, rCnt = recvMap.get(m.id) || 0;
+      g.appendChild(ST.svg('title', null, [
+        m.name, m.role, m.model,
+        (sCnt || rCnt) ? `发出 ${sCnt} · 收到 ${rCnt}` : '',
+        ST.agentState(m.state), m.cost ? ST.money(m.cost) : '',
+      ].filter(Boolean).join(' · ')));
       g.onclick = () => opt.onSelect?.(m);
       g.ondblclick = () => { if (m.aid && ST.served) openAgent(m.aid, false); };
       g.onmouseenter = () => opt.onHover?.(m.id);
@@ -1117,43 +1263,131 @@
     return svgEl;
   };
 
-  const applySvgFocus = (svgRoot, focusId) => {
+  const applySvgFocus = (svgRoot, focus) => {
     if (!svgRoot) return;
-    const activeNodes = new Set(focusId ? [focusId] : []);
+    const uid = svgRoot.dataset.uid || '';
+    const activeNodes = new Set();
+    if (focus?.type === 'node' && focus.id) activeNodes.add(focus.id);
+    if (focus?.type === 'pair') { activeNodes.add(focus.a); activeNodes.add(focus.b); }
+
     for (const p of $$('.g-edges path', svgRoot)) {
-      if (!focusId) {
-        p.classList.remove('dim', 'hot');
+      const isPeer = p.classList.contains('g-peer');
+      const isBidir = p.dataset.bidir === '1';
+      p.classList.remove('dim', 'hot', 'hot-out', 'hot-in');
+      if (!focus) {
+        if (isPeer) {
+          p.setAttribute('marker-end', `url(#ap-${uid})`);
+          if (isBidir) p.setAttribute('marker-start', `url(#ap-${uid})`);
+          else p.removeAttribute('marker-start');
+        } else {
+          p.setAttribute('marker-end', `url(#as-${uid})`);
+        }
+        continue;
+      }
+      let dir = '';
+      if (focus.type === 'node') {
+        const fid = focus.id;
+        if (p.dataset.from === fid || p.dataset.to === fid) {
+          activeNodes.add(p.dataset.from);
+          activeNodes.add(p.dataset.to);
+          if (isBidir) {
+            const mySent = p.dataset.from === fid ? (+p.dataset.ab || 0) : (+p.dataset.ba || 0);
+            const myRecv = p.dataset.from === fid ? (+p.dataset.ba || 0) : (+p.dataset.ab || 0);
+            dir = mySent >= myRecv ? 'out' : 'in';
+          } else {
+            dir = p.dataset.from === fid ? 'out' : 'in';
+          }
+        }
+      } else if (focus.type === 'pair') {
+        if (p.dataset.from === focus.a && p.dataset.to === focus.b) dir = 'out';
+        else if (p.dataset.from === focus.b && p.dataset.to === focus.a) dir = 'in';
+      }
+      if (!dir) {
+        p.classList.add('dim');
+        if (isPeer) {
+          p.setAttribute('marker-end', `url(#ap-${uid})`);
+          if (isBidir) p.setAttribute('marker-start', `url(#ap-${uid})`);
+        }
       } else {
-        const hit = p.dataset.from === focusId || p.dataset.to === focusId;
-        p.classList.toggle('dim', !hit);
-        p.classList.toggle('hot', hit);
-        if (hit) { activeNodes.add(p.dataset.from); activeNodes.add(p.dataset.to); }
+        const cls = dir === 'out' ? 'hot-out' : 'hot-in';
+        const mk = dir === 'out' ? `url(#ao-${uid})` : `url(#ai-${uid})`;
+        p.classList.add(cls);
+        p.setAttribute('marker-end', mk);
+        if (isBidir) p.setAttribute('marker-start', mk);
       }
     }
-    for (const lt of $$('.g-labels .g-lbl', svgRoot)) {
-      if (!focusId) {
-        lt.classList.remove('dim', 'hot');
-        // 恢复避碰后的初始位置
+
+    const placedFocus = [];
+    const pickFocusPt = (lt, cands) => {
+      const sx = +lt.dataset.sx, sy = +lt.dataset.sy, cx = +lt.dataset.cx, cy = +lt.dataset.cy, ex = +lt.dataset.ex, ey = +lt.dataset.ey;
+      for (const t of cands) {
+        const [px, py] = quadPt(sx, sy, cx, cy, ex, ey, t);
+        if (!placedFocus.some(([ox, oy]) => Math.abs(px - ox) < 26 && Math.abs(py - oy) < 15)) {
+          placedFocus.push([px, py]);
+          return [px, py];
+        }
+      }
+      const [px, py] = quadPt(sx, sy, cx, cy, ex, ey, cands[0]);
+      placedFocus.push([px, py]);
+      return [px, py];
+    };
+
+    const lbls = $$('.g-labels .g-lbl', svgRoot).reverse();
+    for (const lt of lbls) {
+      lt.classList.remove('dim', 'hot', 'hot-out', 'hot-in');
+      if (!focus) {
+        lt.textContent = lt.dataset.cnt || lt.textContent;
         if (lt.dataset.sx) {
           const [lx, ly] = quadPt(+lt.dataset.sx, +lt.dataset.sy, +lt.dataset.cx, +lt.dataset.cy, +lt.dataset.ex, +lt.dataset.ey, +(lt.dataset.t || 0.30));
           lt.setAttribute('x', lx.toFixed(1));
           lt.setAttribute('y', (ly + 3.5).toFixed(1));
         }
+        continue;
+      }
+      const isBidir = lt.dataset.bidir === '1';
+      let dir = '', cands = [0.5];
+      if (focus.type === 'node') {
+        const fid = focus.id;
+        if (lt.dataset.from === fid || lt.dataset.to === fid) {
+          if (isBidir) {
+            const mySent = lt.dataset.from === fid ? (+lt.dataset.ab || 0) : (+lt.dataset.ba || 0);
+            const myRecv = lt.dataset.from === fid ? (+lt.dataset.ba || 0) : (+lt.dataset.ab || 0);
+            dir = mySent >= myRecv ? 'out' : 'in';
+            lt.textContent = mySent && myRecv ? `↑${mySent}/↓${myRecv}` : (mySent ? `↑${mySent}` : `↓${myRecv}`);
+            cands = [0.5, 0.38, 0.62];
+          } else {
+            dir = lt.dataset.from === fid ? 'out' : 'in';
+            lt.textContent = lt.dataset.cnt || lt.textContent;
+            // 出边 t=0.58、入边 t=0.30（等效距聚焦点 70%），纵向横向双错峰 + 2D 避碰
+            cands = dir === 'out' ? [0.58, 0.46, 0.68, 0.36, 0.76] : [0.30, 0.40, 0.22, 0.52, 0.66];
+          }
+        }
+      } else if (focus.type === 'pair') {
+        if (lt.dataset.from === focus.a && lt.dataset.to === focus.b) {
+          dir = 'out';
+          lt.textContent = isBidir ? `↑${lt.dataset.ab}/↓${lt.dataset.ba}` : (lt.dataset.cnt || lt.textContent);
+          cands = [0.44, 0.56, 0.34];
+        } else if (lt.dataset.from === focus.b && lt.dataset.to === focus.a) {
+          dir = 'in';
+          lt.textContent = isBidir ? `↑${lt.dataset.ba}/↓${lt.dataset.ab}` : (lt.dataset.cnt || lt.textContent);
+          cands = [0.44, 0.56, 0.34];
+        }
+      }
+      if (!dir) {
+        lt.classList.add('dim');
+        lt.textContent = lt.dataset.cnt || lt.textContent;
       } else {
-        const hit = lt.dataset.from === focusId || lt.dataset.to === focusId;
-        lt.classList.toggle('dim', !hit);
-        lt.classList.toggle('hot', hit);
-        // 聚焦时把标签放到靠近对端节点的错峰位置（出边 t=0.62、入边 t=0.28），各对端角度与弧线双向错开保证零碰撞
-        if (hit && lt.dataset.sx) {
-          const t = lt.dataset.from === focusId ? 0.62 : 0.28;
-          const [lx, ly] = quadPt(+lt.dataset.sx, +lt.dataset.sy, +lt.dataset.cx, +lt.dataset.cy, +lt.dataset.ex, +lt.dataset.ey, t);
+        lt.classList.add(dir === 'out' ? 'hot-out' : 'hot-in');
+        if (lt.dataset.sx) {
+          const [lx, ly] = pickFocusPt(lt, cands);
           lt.setAttribute('x', lx.toFixed(1));
           lt.setAttribute('y', (ly + 3.5).toFixed(1));
         }
       }
     }
+
     for (const gn of $$('.g-nodes .g-node', svgRoot)) {
-      gn.classList.toggle('dim', !!focusId && !activeNodes.has(gn.dataset.mid));
+      gn.classList.toggle('dim', !!focus && !activeNodes.has(gn.dataset.mid));
     }
   };
 
@@ -1171,9 +1405,12 @@
     return frag;
   };
 
+  let lastCollabState = { page: '', selected: '', pair: null, mode: '' };
+
   const renderCollabView = (host, collab, opt = {}) => {
     host.textContent = '';
     const compact = !!opt.compact;
+    const curPage = ST.body.dataset.page || '';
     const members = collab?.members || [], edges = collab?.edges || [], msgs = collab?.messages || [], threads = collab?.threads || [];
     if (!members.length && !msgs.length) {
       host.appendChild(el('p', 'empty', '当前会话暂无多代理协作记录。'));
@@ -1181,9 +1418,34 @@
     }
     const nameOf = new Map(members.map(m => [m.id, m.name]));
     const aidOf = new Map(members.map(m => [m.id, m.aid]));
-    const hasPeers = edges.some(e => e.kind === 'peer');
-    let selected = opt.selected || '';
-    let hovered = '';
+    const peerEdgesAll = edges.filter(e => e.kind === 'peer' && e.from !== e.to);
+    const hasPeers = peerEdgesAll.length > 0;
+
+    // 预建精确有向边索引与全网主干通道排名（O(E)，零重算）
+    const dirCnt = new Map();
+    const pairTotals = new Map();
+    for (const e of peerEdgesAll) {
+      const c = e.count || 1;
+      dirCnt.set(`${e.from}\0${e.to}`, (dirCnt.get(`${e.from}\0${e.to}`) || 0) + c);
+      const [u, v] = [e.from, e.to].sort();
+      const pk = `${u}\0${v}`;
+      let rec = pairTotals.get(pk);
+      if (!rec) { rec = { a: u, b: v, ab: 0, ba: 0, total: 0 }; pairTotals.set(pk, rec); }
+      if (e.from === u) rec.ab += c; else rec.ba += c;
+      rec.total += c;
+    }
+    const topArteries = Array.from(pairTotals.values())
+      .map(r => (r.ab >= r.ba ? { a: r.a, b: r.b, ab: r.ab, ba: r.ba, total: r.total } : { a: r.b, b: r.a, ab: r.ba, ba: r.ab, total: r.total }))
+      .sort((x, y) => y.total - x.total)
+      .slice(0, compact ? 3 : 4);
+
+    const samePair = (p1, p2) => !!(p1 && p2 && ((p1[0] === p2[0] && p1[1] === p2[1]) || (p1[0] === p2[1] && p1[1] === p2[0])));
+
+    let selected = (opt.selected && nameOf.has(opt.selected)) ? opt.selected : '';
+    let selectedPair = (opt.pair && nameOf.has(opt.pair[0]) && nameOf.has(opt.pair[1])) ? opt.pair : null;
+    if (selectedPair) selected = '';
+    let hoveredNode = '';
+    let hoveredEdge = null;
     let graphMode = opt.mode || (hasPeers || members.length >= 3 ? 'ring' : 'tree');
     let hideInactive = false;
     let showAllNodes = false;
@@ -1196,12 +1458,15 @@
     let msgLimit = compact ? 40 : 100;
     const nodeCap = compact ? 12 : 24;
 
+    const saveViewState = () => {
+      lastCollabState = { page: curPage, selected, pair: selectedPair ? [...selectedPair] : null, mode: graphMode };
+    };
+    saveViewState();
+
     const peerDeg = new Map(), msgCnt = new Map();
-    for (const e of edges) {
-      if (e.kind === 'peer') {
-        peerDeg.set(e.from, (peerDeg.get(e.from) || 0) + (e.count || 1));
-        peerDeg.set(e.to, (peerDeg.get(e.to) || 0) + (e.count || 1));
-      }
+    for (const e of peerEdgesAll) {
+      peerDeg.set(e.from, (peerDeg.get(e.from) || 0) + (e.count || 1));
+      peerDeg.set(e.to, (peerDeg.get(e.to) || 0) + (e.count || 1));
     }
     for (const msg of msgs) {
       msgCnt.set(msg.from, (msgCnt.get(msg.from) || 0) + 1);
@@ -1211,6 +1476,9 @@
     const hasInactive = members.some(isMemberInactive);
     const scoreOf = m => (m.is_root ? 1e6 : 0) + (m.state === 'running' ? 1e5 : 0) + (m.state === 'waiting' ? 5e4 : 0)
       + (peerDeg.get(m.id) || 0) * 100 + (msgCnt.get(m.id) || 0) * 10 + (m.state !== 'killed' ? 5 : 0);
+
+    const uniqModels = new Set(members.map(m => m.model).filter(Boolean));
+    const sharedModel = members.length >= 2 && uniqModels.size === 1 ? Array.from(uniqModels)[0] : '';
 
     const top = el('div', 'sw-head');
     const titleBox = el('div', 'sw-ht');
@@ -1244,19 +1512,168 @@
       bHide.type = 'button';
       ctrlBar.appendChild(bHide);
     }
+    if (sharedModel) {
+      ctrlBar.appendChild(el('span', 'sw-model-tag', `模型 · ${sharedModel}`));
+    }
 
     const graphCapBar = el('div', 'sw-cap');
     const graphBox = el('div', 'sw-graph');
+    const breakdownBox = el('div', 'sw-breakdown');
     const legend = el('div', 'sw-leg');
     const boardHost = el('div', 'sw-feed');
     let curSvg = null;
+
+    const currentFocus = () => {
+      if (hoveredEdge) return { type: 'pair', a: hoveredEdge.from, b: hoveredEdge.to };
+      if (hoveredNode) return { type: 'node', id: hoveredNode };
+      if (selectedPair) return { type: 'pair', a: selectedPair[0], b: selectedPair[1] };
+      if (selected) return { type: 'node', id: selected };
+      return null;
+    };
+
+    const paintLegend = focus => {
+      legend.textContent = '';
+      const left = el('span', 'sw-leg-l');
+      if (graphMode === 'tree') {
+        left.appendChild(el('span', 'leg-spawn', '实线箭头：父代理派生子代理'));
+      } else if (focus?.type === 'node') {
+        const nm = nameOf.get(focus.id) || focus.id;
+        left.append(
+          el('span', 'leg-out', `发出（${nm} → 对方）`),
+          el('span', 'leg-in', `收到（对方 → ${nm}）`),
+        );
+      } else if (focus?.type === 'pair') {
+        const na = nameOf.get(focus.a) || focus.a, nb = nameOf.get(focus.b) || focus.b;
+        left.append(
+          el('span', 'leg-out', `${na} → ${nb}`),
+          el('span', 'leg-in', `${nb} → ${na}`),
+        );
+      } else {
+        left.appendChild(el('span', 'leg-peer', '粗细与深浅 = 通信占比（悬停节点区分发/收）'));
+      }
+      legend.append(left, el('span', 'leg-hint', '单击节点或连线筛选 · 双击读对话'));
+    };
+
+    const paintBreakdown = focus => {
+      breakdownBox.textContent = '';
+      if (!hasPeers || graphMode === 'tree') {
+        breakdownBox.hidden = true;
+        return;
+      }
+      breakdownBox.hidden = false;
+      if (focus?.type === 'pair') {
+        const na = nameOf.get(focus.a) || focus.a, nb = nameOf.get(focus.b) || focus.b;
+        const ab = dirCnt.get(`${focus.a}\0${focus.b}`) || 0;
+        const ba = dirCnt.get(`${focus.b}\0${focus.a}`) || 0;
+        const row = el('div', 'sw-bd-pair');
+        row.appendChild(el('span', 'sw-bd-h', `${na} ↔ ${nb}（共 ${ab + ba} 条）`));
+        if (ab > 0) row.appendChild(el('span', 'd-out', `${na} → ${nb}：${ab}`));
+        if (ba > 0) row.appendChild(el('span', 'd-in', `${nb} → ${na}：${ba}`));
+        row.appendChild(el('span', 'sp-tip', selectedPair && samePair(selectedPair, [focus.a, focus.b]) ? '已锁定此对话对' : '单击连线筛选此对话对'));
+        breakdownBox.appendChild(row);
+        return;
+      }
+      if (focus?.type === 'node') {
+        const fid = focus.id, nm = nameOf.get(fid) || fid;
+        const partners = [];
+        let totOut = 0, totIn = 0;
+        for (const m of members) {
+          if (m.id === fid) continue;
+          const s = dirCnt.get(`${fid}\0${m.id}`) || 0;
+          const r = dirCnt.get(`${m.id}\0${fid}`) || 0;
+          if (s || r) {
+            totOut += s; totIn += r;
+            partners.push({ id: m.id, name: m.name, s, r, total: s + r });
+          }
+        }
+        partners.sort((a, b) => b.total - a.total);
+        const hd = el('span', 'sw-bd-h');
+        hd.append(el('span', null, nm), el('small', null, `共 ${totOut + totIn}`), dirCountsFrag(totOut, totIn, 0));
+        breakdownBox.appendChild(hd);
+        if (!partners.length) {
+          breakdownBox.appendChild(el('span', 'd-mut', '暂无对等通信记录'));
+          return;
+        }
+        for (const pt of partners.slice(0, compact ? 5 : 10)) {
+          const btn = el('button', 'sw-bd-chip');
+          btn.type = 'button';
+          btn.title = `筛选 ${nm} 与 ${pt.name} 的全部往来（发出 ${pt.s} · 收到 ${pt.r}）`;
+          const dot = el('i');
+          dot.style.background = `hsl(${agentHue(pt.name)} 56% 54%)`;
+          btn.append(dot, el('b', null, pt.name), dirCountsFrag(pt.s, pt.r, pt.total));
+          btn.onmouseenter = () => {
+            applySvgFocus(curSvg, { type: 'pair', a: fid, b: pt.id });
+            paintLegend({ type: 'pair', a: fid, b: pt.id });
+          };
+          btn.onmouseleave = () => {
+            const f = currentFocus();
+            applySvgFocus(curSvg, f);
+            paintLegend(f);
+          };
+          btn.onclick = () => {
+            selected = '';
+            selectedPair = [fid, pt.id];
+            hoveredNode = '';
+            hoveredEdge = null;
+            msgDir = 'all';
+            msgLimit = compact ? 40 : 100;
+            saveViewState();
+            paintGraph();
+            paintFeed();
+          };
+          breakdownBox.appendChild(btn);
+        }
+        return;
+      }
+      if (!topArteries.length) {
+        breakdownBox.hidden = true;
+        return;
+      }
+      breakdownBox.appendChild(el('span', 'sw-bd-h', '主干通道'));
+      for (const art of topArteries) {
+        const na = nameOf.get(art.a) || art.a, nb = nameOf.get(art.b) || art.b;
+        const btn = el('button', 'sw-bd-chip');
+        btn.type = 'button';
+        btn.title = `${na} → ${nb} ${art.ab} 条 · ${nb} → ${na} ${art.ba} 条（点击筛选）`;
+        btn.append(el('b', null, `${na} ↔ ${nb}`), el('span', 'd-mut', String(art.total)));
+        btn.onmouseenter = () => {
+          applySvgFocus(curSvg, { type: 'pair', a: art.a, b: art.b });
+          paintLegend({ type: 'pair', a: art.a, b: art.b });
+        };
+        btn.onmouseleave = () => {
+          const f = currentFocus();
+          applySvgFocus(curSvg, f);
+          paintLegend(f);
+        };
+        btn.onclick = () => {
+          selected = '';
+          selectedPair = [art.a, art.b];
+          msgDir = 'all';
+          msgLimit = compact ? 40 : 100;
+          saveViewState();
+          paintGraph();
+          paintFeed();
+        };
+        breakdownBox.appendChild(btn);
+      }
+    };
+
+    const syncVisualFocus = updateBreakdown => {
+      const f = currentFocus();
+      applySvgFocus(curSvg, f);
+      paintLegend(f);
+      if (updateBreakdown) paintBreakdown(f);
+    };
 
     const paintGraph = () => {
       bRing.classList.toggle('on', graphMode === 'ring');
       bTree.classList.toggle('on', graphMode === 'tree');
       if (bHide) bHide.classList.toggle('on', hideInactive);
 
-      let baseMembers = hideInactive ? members.filter(m => !isMemberInactive(m) || m.id === selected) : members;
+      const keepIds = new Set();
+      if (selected) keepIds.add(selected);
+      if (selectedPair) { keepIds.add(selectedPair[0]); keepIds.add(selectedPair[1]); }
+      let baseMembers = hideInactive ? members.filter(m => !isMemberInactive(m) || keepIds.has(m.id)) : members;
       if (!baseMembers.length) baseMembers = members;
       let gCollab = { ...collab, members: baseMembers, edges: edges.filter(e => baseMembers.some(m => m.id === e.from) && baseMembers.some(m => m.id === e.to)) };
 
@@ -1267,9 +1684,9 @@
           const picked = new Set(
             [...baseMembers].sort((a, b) => scoreOf(b) - scoreOf(a)).slice(0, nodeCap).map(m => m.id),
           );
-          if (selected) {
-            picked.add(selected);
-            const sm = baseMembers.find(x => x.id === selected);
+          for (const kid of keepIds) {
+            picked.add(kid);
+            const sm = baseMembers.find(x => x.id === kid);
             if (sm?.parent) picked.add(sm.parent);
           }
           const visMembers = baseMembers.filter(m => picked.has(m.id));
@@ -1294,44 +1711,84 @@
         compact,
         mode: graphMode,
         selected,
+        selectedPair,
+        sharedModel,
         onSelect: m => {
+          selectedPair = null;
           selected = selected === m.id ? '' : m.id;
           msgDir = 'all';
           msgLimit = compact ? 40 : 100;
+          saveViewState();
           paintGraph();
           paintFeed();
         },
         onHover: mid => {
-          hovered = mid;
-          applySvgFocus(curSvg, hovered || selected);
+          hoveredNode = mid;
+          hoveredEdge = null;
+          syncVisualFocus(true);
+        },
+        onEdgeHover: item => {
+          hoveredEdge = item;
+          if (item) hoveredNode = '';
+          syncVisualFocus(true);
+        },
+        onEdgeClick: item => {
+          const next = [item.from, item.to];
+          selectedPair = samePair(selectedPair, next) ? null : next;
+          selected = '';
+          hoveredEdge = null;
+          msgDir = 'all';
+          msgLimit = compact ? 40 : 100;
+          saveViewState();
+          paintGraph();
+          paintFeed();
         },
       });
       graphBox.appendChild(curSvg);
-      applySvgFocus(curSvg, hovered || selected);
-
-      legend.textContent = '';
-      if (graphMode === 'ring') {
-        legend.append(
-          el('span', 'leg-peer', '连线粗细 = 通信频次（悬停节点查看精确往来）'),
-          el('span', 'leg-hint', '单击筛选 · 双击读对话'),
-        );
-      } else {
-        legend.append(
-          el('span', 'leg-spawn', '实线箭头：父代理派生子代理'),
-          el('span', 'leg-hint', '单击筛选 · 双击读对话'),
-        );
-      }
+      syncVisualFocus(true);
     };
 
-    bRing.onclick = () => { if (graphMode !== 'ring') { graphMode = 'ring'; paintGraph(); } };
-    bTree.onclick = () => { if (graphMode !== 'tree') { graphMode = 'tree'; paintGraph(); } };
+    bRing.onclick = () => { if (graphMode !== 'ring') { graphMode = 'ring'; saveViewState(); paintGraph(); } };
+    bTree.onclick = () => { if (graphMode !== 'tree') { graphMode = 'tree'; saveViewState(); paintGraph(); } };
     if (bHide) bHide.onclick = () => { hideInactive = !hideInactive; paintGraph(); };
 
     const paintFeed = () => {
       boardHost.textContent = '';
-      if (selected) {
+      const basePool = plainOnly ? msgs.filter(m => !isMsgEnc(m)) : msgs;
+
+      if (selectedPair) {
+        const [pa, pb] = selectedPair;
+        const na = nameOf.get(pa) || pa, nb = nameOf.get(pb) || pb;
+        const nAB = basePool.filter(m => m.from === pa && (m.to || []).includes(pb)).length;
+        const nBA = basePool.filter(m => m.from === pb && (m.to || []).includes(pa)).length;
+        const selBar = el('div', 'sw-sel');
+        selBar.appendChild(el('span', 'sw-sel-t', `对话对：${na} ↔ ${nb}`));
+        const acts = el('span', 'sw-sel-a');
+        const clr = el('button', 'ic-btn sm', '清除');
+        clr.type = 'button';
+        clr.onclick = () => { selectedPair = null; msgDir = 'all'; msgLimit = compact ? 40 : 100; saveViewState(); paintGraph(); paintFeed(); };
+        acts.appendChild(clr);
+        selBar.appendChild(acts);
+        boardHost.appendChild(selBar);
+
+        const dirBar = el('div', 'sw-dirs');
+        for (const [k, label, cls] of [
+          ['all', `双向往来 (${nAB + nBA})`, ''],
+          ['out', `${na} → ${nb} (${nAB})`, ' dir-out'],
+          ['in', `${nb} → ${na} (${nBA})`, ' dir-in'],
+        ]) {
+          const db = el('button', 'sw-tag' + cls + (msgDir === k ? ' on' : ''), label);
+          db.type = 'button';
+          db.onclick = () => { msgDir = k; msgLimit = compact ? 40 : 100; paintFeed(); };
+          dirBar.appendChild(db);
+        }
+        boardHost.appendChild(dirBar);
+      } else if (selected) {
         const m = members.find(x => x.id === selected);
         if (m) {
+          const nOut = basePool.filter(x => x.from === selected).length;
+          const nIn = basePool.filter(x => (x.to || []).includes(selected)).length;
+          const nAll = basePool.filter(x => x.from === selected || (x.to || []).includes(selected)).length;
           const selBar = el('div', 'sw-sel');
           const selInfo = el('span', 'sw-sel-t', `已筛：${m.name}${m.model ? ' · ' + m.model : ''}`);
           const acts = el('span', 'sw-sel-a');
@@ -1343,14 +1800,18 @@
           }
           const clr = el('button', 'ic-btn sm', '清除');
           clr.type = 'button';
-          clr.onclick = () => { selected = ''; msgDir = 'all'; msgLimit = compact ? 40 : 100; paintGraph(); paintFeed(); };
+          clr.onclick = () => { selected = ''; msgDir = 'all'; msgLimit = compact ? 40 : 100; saveViewState(); paintGraph(); paintFeed(); };
           acts.appendChild(clr);
           selBar.append(selInfo, acts);
           boardHost.appendChild(selBar);
 
           const dirBar = el('div', 'sw-dirs');
-          for (const [k, label] of [['all', '全部往来'], ['out', '发出'], ['in', '收到']]) {
-            const db = el('button', 'sw-tag' + (msgDir === k ? ' on' : ''), label);
+          for (const [k, label, cls] of [
+            ['all', `全部往来 (${nAll})`, ''],
+            ['out', `发出 ↑ (${nOut})`, ' dir-out'],
+            ['in', `收到 ↓ (${nIn})`, ' dir-in'],
+          ]) {
+            const db = el('button', 'sw-tag' + cls + (msgDir === k ? ' on' : ''), label);
             db.type = 'button';
             db.onclick = () => { msgDir = k; msgLimit = compact ? 40 : 100; paintFeed(); };
             dirBar.appendChild(db);
@@ -1371,7 +1832,7 @@
             for (const tk of th.tasks) {
               const b = el('button', 'sw-tag' + (selected === tk ? ' on' : ''), nameOf.get(tk) || tk);
               b.type = 'button';
-              b.onclick = () => { selected = selected === tk ? '' : tk; msgDir = 'all'; paintGraph(); paintFeed(); };
+              b.onclick = () => { selectedPair = null; selected = selected === tk ? '' : tk; msgDir = 'all'; saveViewState(); paintGraph(); paintFeed(); };
               tags.appendChild(b);
             }
             card.appendChild(tags);
@@ -1415,7 +1876,14 @@
       const paintMessagesOnly = () => {
         listWrap.textContent = '';
         let cur = plainOnly ? msgs.filter(m => !isMsgEnc(m)) : msgs;
-        if (selected) {
+        if (selectedPair) {
+          const [pa, pb] = selectedPair;
+          cur = cur.filter(msg => {
+            const isAB = msg.from === pa && (msg.to || []).includes(pb);
+            const isBA = msg.from === pb && (msg.to || []).includes(pa);
+            return msgDir === 'out' ? isAB : msgDir === 'in' ? isBA : (isAB || isBA);
+          });
+        } else if (selected) {
           cur = cur.filter(msg => {
             const isOut = msg.from === selected;
             const isIn = (msg.to || []).includes(selected);
@@ -1429,10 +1897,10 @@
             return qw.every(w => hay.includes(w));
           });
         }
-        const filtered = !!(selected || qw.length || plainOnly);
+        const filtered = !!(selected || selectedPair || qw.length || plainOnly);
         feedHeadRow.firstChild.textContent = `${collab.is_swarm ? 'Swarm 留言板' : '代理通信记录'}（${cur.length}${filtered ? '/' + msgs.length : ''}）`;
         if (!cur.length) {
-          listWrap.appendChild(el('p', 'sw-none', plainOnly && !qw.length ? '该筛选下暂无可读明文记录（可点击上方切换查看全部含加密路由）。' : ((selected || qw.length) ? '没有匹配的通信记录。' : '暂无通信记录。')));
+          listWrap.appendChild(el('p', 'sw-none', plainOnly && !qw.length ? '该筛选下暂无可读明文记录（可点击上方切换查看全部含加密路由）。' : ((selected || selectedPair || qw.length) ? '没有匹配的通信记录。' : '暂无通信记录。')));
           return;
         }
         const list = el('div', 'sw-board');
@@ -1451,7 +1919,10 @@
         for (const msg of slice) {
           const rawTxt = String(msg.text || '');
           const isEnc = isMsgEnc(msg);
-          const row = el('article', 'sw-msg' + (msg.kind === 'spawn' ? ' spawn' : '') + (isEnc ? ' enc' : ''));
+          let dirCls = '';
+          if (selectedPair) dirCls = msg.from === selectedPair[0] ? ' dir-out' : ' dir-in';
+          else if (selected) dirCls = msg.from === selected ? ' dir-out' : ((msg.to || []).includes(selected) ? ' dir-in' : '');
+          const row = el('article', 'sw-msg' + (msg.kind === 'spawn' ? ' spawn' : '') + (isEnc ? ' enc' : '') + dirCls);
           const mh = el('header');
           const fromName = nameOf.get(msg.from) || msg.from;
           const fromAid = aidOf.get(msg.from);
@@ -1497,7 +1968,7 @@
       paintMessagesOnly();
     };
 
-    host.append(ctrlBar, graphCapBar, graphBox, legend, boardHost);
+    host.append(ctrlBar, graphCapBar, graphBox, breakdownBox, legend, boardHost);
     paintGraph();
     paintFeed();
   };
@@ -1516,10 +1987,12 @@
   const openSwarm = async page => {
     const b = ST.openLayer('drawer wide swarm-drawer', '协作拓扑图 & 留言板');
     b.appendChild(el('div', 'shimmer'));
+    const tgtPage = page || ST.body.dataset.page || '';
+    const inherit = lastCollabState.page === tgtPage ? lastCollabState : {};
     try {
-      const data = await loadCollab(page || ST.body.dataset.page, ST.body.dataset.sig || '', false);
+      const data = await loadCollab(tgtPage, ST.body.dataset.sig || '', false);
       if (!b.isConnected) return;
-      renderCollabView(b, data, { compact: false });
+      renderCollabView(b, data, { compact: false, selected: inherit.selected, pair: inherit.pair, mode: inherit.mode });
     } catch {
       if (b.isConnected) b.textContent = '读取协作数据失败：本地服务没有响应。';
     }

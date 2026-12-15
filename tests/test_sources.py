@@ -437,6 +437,7 @@ class CodexTest(StoreCase):
         self.assertIn('模型模块回归全部通过', notes[0]['text'])
         page = render.session_page(s, c, render.ServerMode(cat.agents, cat.agent_labels), info=cat.info(s))
         self.assertIn('子代理消息 ·', page)
+        self.assertNotIn('note-group', page)
         self.assertIn('href="/agent/%s"' % child_id, page)
         st = stats.compute(cat, src='codex')
         self.assertEqual(len(st['quota']), 1)
@@ -873,11 +874,17 @@ class CodexTest(StoreCase):
             cx(7, 'response_item', {'type': 'function_call_output', 'call_id': 'sm_br', 'output': 'sent'}),
         ], name=beta_tid)
 
-        # 无自定义 agent_path 时优雅回退到 agent_nickname（Huygens）
+        # gamma (Huygens) 给 desktop_2 发 3 条消息，验证 desktop_2 的 peers 按 (-total, -sent, name) 降序排列（Huygens 3 条排在 models 1 条之前）
         self.rollout([
             cx(4, 'session_meta', {'id': gamma_tid, 'cwd': 'C:\\work\\cxcipher', 'source': {'subagent': {'thread_spawn': {
                 'parent_thread_id': root_tid, 'agent_nickname': 'Huygens'}}}}),
-            cx(5, 'response_item', {'type': 'message', 'role': 'assistant',
+            cx(5, 'response_item', {'type': 'function_call', 'name': 'send_message', 'call_id': 'gm_1',
+                                    'arguments': json.dumps({'target': '/root/desktop_2', 'message': '同步一'})}),
+            cx(6, 'response_item', {'type': 'function_call', 'name': 'send_message', 'call_id': 'gm_2',
+                                    'arguments': json.dumps({'target': '/root/desktop_2', 'message': '同步二'})}),
+            cx(7, 'response_item', {'type': 'function_call', 'name': 'send_message', 'call_id': 'gm_3',
+                                    'arguments': json.dumps({'target': '/root/desktop_2', 'message': '同步三'})}),
+            cx(8, 'response_item', {'type': 'message', 'role': 'assistant',
                                     'content': [{'type': 'output_text', 'text': '辅助完成'}]}),
         ], name=gamma_tid)
 
@@ -890,12 +897,19 @@ class CodexTest(StoreCase):
         # 含工具检索绝不命中 Fernet 密文碎片
         self.assertEqual(cat.search('gAAAAABp9x', tools=True), [])
 
-        # 自定义 agent_path 末段名优先于随机科学家昵称；无 agent_path 时回退昵称
+        # 自定义 agent_path 末段名优先于随机科学家昵称；无 agent_path 时回退昵称；首次轻量 info() 标记 collab_summary.approx=True
+        cat._collab.clear()
         info = cat.info(s)
+        self.assertTrue(info['collab_summary'].get('approx'))
         sub_names = {r['id']: r['name'] for r in info['subagents']}
         self.assertEqual(sub_names, {alpha_tid: 'models', beta_tid: 'desktop_2', gamma_tid: 'Huygens'})
 
         cb = cat.collab(s)
+        # _collab 缓存就绪后再次调用 info() 则携带精确计数且无 approx 标记
+        self.assertFalse(cat.info(s)['collab_summary'].get('approx', False))
+        # 验证子代理 peers 按总往来量降序排列
+        ag_beta_info = cat.agent_info(beta_tid)
+        self.assertEqual([(p['name'], p['total']) for p in ag_beta_info['peers']], [('Huygens', 3), ('models', 1)])
         cb_dump = json.dumps(cb, ensure_ascii=False)
         self.assertNotIn('gAAAAA', cb_dump)
         self.assertNotIn('Message Type:', cb_dump)
@@ -921,6 +935,15 @@ class CodexTest(StoreCase):
         rendered = render.session_page(s, c, render.ServerMode(cat.agents, cat.agent_labels), info=info)
         self.assertNotIn('gAAAAA', rendered)
         self.assertNotIn('Payload:', rendered)
+        # 连续 ≥2 条对等子代理通知聚合为单个 .note-group（服务模式惰性包裹，过程摘要计入“2 条代理通信”）
+        self.assertIn('<details class="fold sys note-group"><summary><b>2 条子代理消息</b>', rendered)
+        self.assertIn('desktop_2 ×2 · 含 1 条明文：最终汇报第一段', rendered)
+        self.assertIn('2 条代理通信', rendered)
+        self.assertIn('<template class="lazy-b"><div class="ng-list">', rendered)
+        standalone_html = export_html(cat, s)
+        self.assertIn('<details class="fold sys note-group">', standalone_html)
+        self.assertIn('<div class="ng-list"><div class="ng-item enc">', standalone_html)
+        self.assertNotIn('<template class="lazy-b"><div class="ng-list">', standalone_html)
 
 
 class GeminiTest(StoreCase):
@@ -1491,9 +1514,15 @@ class GeminiTest(StoreCase):
         # 即使没有 conversation_summaries.db，members.json 也能把全部 Swarm 成员归入主会话下而不泄露为顶层孤立会话
         self.assertEqual(len(cat.sessions), 1)
         s = cat.sessions[0]
+        self.assertTrue(s.is_swarm)
+        self.assertEqual(s.swarm_title, 'Sessiontool 三栏工作区共创')
         info = cat.info(s)
         self.assertTrue(info['collab_summary']['is_swarm'])
+        self.assertFalse(info['collab_summary'].get('approx', False))
         self.assertEqual(info['collab_summary']['title'], 'Sessiontool 三栏工作区共创')
+        idx_html = self.app.index_html()
+        self.assertIn('class="badge ag swarm run"', idx_html)
+        self.assertIn('Swarm · 3</span>', idx_html)
         self.assertEqual((info['plan']['done'], info['plan']['total']), (1, 3))
         self.assertEqual([(w['kind'], w['domain']) for w in info['web_sources']],
                          [('search', 'developer.mozilla.org'), ('fetch', 'developer.mozilla.org')])
