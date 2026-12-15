@@ -42,6 +42,21 @@ JS_TOOL = re.compile(r'\btools\.(\w+)\s*\(')
 JS_SPAWN = re.compile(r'\b(?:tools\.spawn_agent|spawn)\s*\(')
 SHELL_FLAGS = ('-lc', '-c', '-Command', '-command', '/c', '/C')
 STEM_UUID_RE = re.compile(r'(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])', re.I)
+AGENT_ENV_RE = re.compile(
+    r'^\s*Message Type:\s*([A-Za-z0-9_-]+)\s*\r?\n'
+    r'(?:Task name:[^\n]*\r?\n)?'
+    r'(?:Sender:[^\n]*\r?\n)?'
+    r'Payload:[ \t]*\r?\n?'
+)
+
+
+def agent_label(apath='', nickname='', role=''):
+    """子代理显示名：优先采用用户自定义 agent_path 末段名（如 /root/desktop_2 → desktop_2），缺失时回退昵称与角色。"""
+    p = str(apath or '').strip().rstrip('/')
+    leaf = p.rsplit('/', 1)[-1].strip() if p else ''
+    if leaf and leaf.lower() != 'root':
+        return leaf
+    return str(nickname or '').strip() or str(role or '').strip()
 
 
 def clean_approval(val):
@@ -451,13 +466,18 @@ def parse_line(d, ctx, extra=None):
             if isinstance(ts, dict):
                 if isinstance(ts.get('parent_thread_id'), str) and ts['parent_thread_id']:
                     ctx.setdefault('parent', ts['parent_thread_id'])
-                if isinstance(ts.get('agent_path'), str) and ts['agent_path'].strip():
-                    ctx.setdefault('agent_path', ts['agent_path'].strip())
-                if isinstance(ts.get('agent_role'), str) and ts['agent_role'].strip():
-                    ctx.setdefault('agent_role', ts['agent_role'].strip())
-                lbl = ts.get('agent_nickname') or ts.get('agent_role') or (str(ts.get('agent_path') or '').rsplit('/', 1)[-1])
-                if isinstance(lbl, str) and lbl.strip():
-                    ctx.setdefault('agent_name', lbl.strip())
+                apath = str(ts.get('agent_path') or '').strip()
+                role = str(ts.get('agent_role') or '').strip()
+                nick = str(ts.get('agent_nickname') or '').strip()
+                if apath:
+                    ctx.setdefault('agent_path', apath)
+                if role:
+                    ctx.setdefault('agent_role', role)
+                if nick:
+                    ctx.setdefault('agent_nick', nick)
+                lbl = agent_label(apath, nick, role)
+                if lbl:
+                    ctx.setdefault('agent_name', lbl)
             src_val = 'subagent'
         for k, v in (('sid', p.get('id')), ('cwd', p.get('cwd')), ('version', p.get('cli_version')), ('origin', p.get('originator')),
                      ('source', src_val), ('acct', p.get('creator_account_id')), ('provider', p.get('model_provider')),
@@ -544,17 +564,40 @@ def parse_line(d, ctx, extra=None):
         return [(role, {'b': blocks} if role == 'user' else {'b': blocks, 'model': model}, '\n'.join(texts), '')], None
     if pt == 'agent_message':
         raw_c = p.get('content')
+        has_enc = False
         if isinstance(raw_c, str):
             texts = [raw_c] if raw_c.strip() else []
         else:
-            texts = [c.get('text') for c in (raw_c or ())
-                     if isinstance(c, dict) and c.get('type') in ('input_text', 'output_text', 'text') and (c.get('text') or '').strip()]
-        if not texts:
+            texts = []
+            for c in (raw_c or ()):
+                if not isinstance(c, dict):
+                    continue
+                ct = c.get('type')
+                if ct == 'encrypted_content' or c.get('encrypted_content'):
+                    has_enc = True
+                elif ct in ('input_text', 'output_text', 'text') and (c.get('text') or '').strip():
+                    texts.append(c.get('text'))
+        if not texts and not has_enc:
             return [], None
         author, recipient = str(p.get('author') or '').strip(), str(p.get('recipient') or '').strip()
         route = ('%s → %s' % (author, recipient)) if author and recipient else (author or recipient)
         joined = '\n\n'.join(texts)
-        body = ('[%s]\n%s' % (route, joined)) if route else joined
+        msg_type = ''
+        payload_text = joined
+        m_env = AGENT_ENV_RE.match(joined)
+        if m_env:
+            msg_type = m_env.group(1).strip().upper()
+            payload_text = joined[m_env.end():]
+        pmsg = trim_peer_text(payload_text, 1200)
+        is_cipher = not pmsg and (has_enc or bool(m_env))
+        if not pmsg and not is_cipher:
+            return [], None
+        if is_cipher:
+            enc_note = '（Codex 已加密该条正文，本地仅保留路由与时间）'
+            body = ('[%s]%s' % (route, enc_note)) if route else enc_note
+        else:
+            clean_full = payload_text.strip()
+            body = ('[%s]\n%s' % (route, clean_full)) if route else clean_full
         self_path = (ctx.get('agent_path') or '/root').strip()
         ags = ['path:' + ep for ep in dict.fromkeys((author, recipient)) if ep and ep != '/root' and ep != self_path]
         rec = {'b': [['text', body]], 'origin': 'peer'}
@@ -562,8 +605,11 @@ def parse_line(d, ctx, extra=None):
             rec['peer_from'] = author
         if recipient:
             rec['peer_to'] = recipient
-        pmsg = trim_peer_text(joined, 1200)
-        if pmsg:
+        if msg_type:
+            rec['msg_type'] = msg_type
+        if is_cipher:
+            rec['cipher'] = 1
+        elif pmsg:
             rec['peer_msg'] = pmsg
         if ags:
             rec['agents'] = ags
@@ -582,6 +628,7 @@ def parse_line(d, ctx, extra=None):
             extra_blk['paths'] = paths
         if cid and (shown == 'spawn_agent' or (name in ('exec', 'js') and JS_SPAWN.search(code))):
             extra_blk['rel'] = 'spawn'
+            extra_blk['msg_type'] = 'NEW_TASK'
             sp = ctx.setdefault('_spawns', [])
             sp.append(cid)
             if len(sp) > 32:
@@ -597,6 +644,7 @@ def parse_line(d, ctx, extra=None):
                 extra_blk['cipher'] = 1
         elif shown in ('send_message', 'followup_task'):
             extra_blk['rel'] = 'peer'
+            extra_blk['msg_type'] = 'NEW_TASK' if shown == 'followup_task' else 'MESSAGE'
             to = inp.get('target') or inp.get('id')
             if isinstance(to, str) and to.strip():
                 s_to = to.strip()

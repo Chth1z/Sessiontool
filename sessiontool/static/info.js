@@ -922,8 +922,12 @@
     });
     const defs = ST.svg('defs');
     const mkArrow = (id, cls) => {
-      const mk = ST.svg('marker', { id, viewBox: '0 0 10 10', refX: 8, refY: 5, markerWidth: 5.5, markerHeight: 5.5, orient: 'auto-start-reverse' });
-      mk.appendChild(ST.svg('path', { d: 'M1 1.5L9 5L1 8.5Z', class: cls }));
+      const sz = compact ? 6 : 7;
+      const mk = ST.svg('marker', {
+        id, viewBox: '0 0 10 10', refX: 8.5, refY: 5,
+        markerWidth: sz, markerHeight: sz, markerUnits: 'userSpaceOnUse', orient: 'auto-start-reverse',
+      });
+      mk.appendChild(ST.svg('path', { d: 'M1 2L9 5L1 8Z', class: cls }));
       return mk;
     };
     const uid = Math.random().toString(36).slice(2, 7);
@@ -983,7 +987,7 @@
             bidir: r.ab > 0 && r.ba > 0,
             ab: forward ? r.ab : r.ba,
             ba: forward ? r.ba : r.ab,
-            bendSign: 0,
+            isBidirPair: false,
           });
         }
       } else {
@@ -992,12 +996,8 @@
           const k = [e.from, e.to].sort().join('\0');
           pairCnt.set(k, (pairCnt.get(k) || 0) + 1);
         }
-        const seenPair = new Map();
         for (const e of peerEdges) {
           const k = [e.from, e.to].sort().join('\0');
-          const totalInPair = pairCnt.get(k) || 1;
-          const idx = seenPair.get(k) || 0;
-          seenPair.set(k, idx + 1);
           drawList.push({
             from: e.from,
             to: e.to,
@@ -1005,16 +1005,15 @@
             bidir: false,
             ab: e.count || 1,
             ba: 0,
-            bendSign: totalInPair > 1 ? (idx % 2 === 0 ? 1 : -1) : 0,
+            isBidirPair: (pairCnt.get(k) || 1) > 1,
           });
         }
       }
 
       const hideIdleLabels = compact && drawList.length > 5;
-      const centerX = W / 2, centerY = H / 2;
       const placedLbls = [];
       const pickClearLabelPt = (sx, sy, cx, cy, ex, ey, baseT) => {
-        const cands = [baseT, 0.23, 0.37, 0.19, 0.43, 0.66, 0.74];
+        const cands = [baseT, 0.24, 0.36, 0.20, 0.42, 0.66, 0.74];
         for (const t of cands) {
           const [px, py] = quadPt(sx, sy, cx, cy, ex, ey, t);
           if (!placedLbls.some(([ox, oy]) => Math.abs(px - ox) < 22 && Math.abs(py - oy) < 14)) {
@@ -1031,21 +1030,18 @@
         const [sx, sy] = clipToBox(a, b.cx, b.cy, item.bidir ? 4 : 2);
         const [ex, ey] = clipToBox(b, a.cx, a.cy, 4);
         const dx = ex - sx, dy = ey - sy, dist = Math.hypot(dx, dy) || 1;
-        const nx = -dy / dist, ny = dx / dist;
-        // 无双向分弧时向圆心微弯，双向分弧时向两侧对称分离
-        let cx, cy;
-        if (item.bendSign !== 0) {
-          const bend = (compact ? 11 : 17) * item.bendSign;
-          cx = (sx + ex) / 2 + nx * bend;
-          cy = (sy + ey) / 2 + ny * bend;
-        } else {
-          const mx = (sx + ex) / 2, my = (sy + ey) / 2;
-          const pull = compact ? 0.12 : 0.14;
-          cx = mx + (centerX - mx) * pull;
-          cy = my + (centerY - my) * pull;
+        // 双向边各自向自身右侧法线对称微弯（形成自然双车道分离，绝不重合或畸形鼓胀）；单向边走利落直线
+        let cx = (sx + ex) / 2, cy = (sy + ey) / 2;
+        if (item.isBidirPair) {
+          const rnx = dy / dist, rny = -dx / dist;
+          const bend = Math.min(compact ? 10 : 15, Math.max(compact ? 6 : 9, dist * 0.045));
+          cx += rnx * bend;
+          cy += rny * bend;
         }
-        const sw = Math.min(compact ? 3.2 : 4.2, 1.0 + Math.log2(1 + item.count) * (compact ? 0.45 : 0.58));
-        const dStr = `M${sx.toFixed(1)},${sy.toFixed(1)} Q${cx.toFixed(1)},${cy.toFixed(1)} ${ex.toFixed(1)},${ey.toFixed(1)}`;
+        const sw = Math.min(compact ? 2.1 : 2.6, 0.85 + Math.log2(1 + item.count) * (compact ? 0.20 : 0.23));
+        const dStr = item.isBidirPair
+          ? `M${sx.toFixed(1)},${sy.toFixed(1)} Q${cx.toFixed(1)},${cy.toFixed(1)} ${ex.toFixed(1)},${ey.toFixed(1)}`
+          : `M${sx.toFixed(1)},${sy.toFixed(1)} L${ex.toFixed(1)},${ey.toFixed(1)}`;
         const attrs = {
           d: dStr,
           class: 'g-peer',
@@ -1061,7 +1057,7 @@
         edgeG.appendChild(path);
 
         // 2D 避碰采样定位 + 无框描边光晕文字（仿原生 Swarm 图），彻底杜绝数字粘连碰撞
-        const baseT = item.bendSign !== 0 ? 0.30 : (hideIdleLabels ? 0.34 : 0.32);
+        const baseT = item.isBidirPair ? 0.30 : (hideIdleLabels ? 0.34 : 0.32);
         const [lx, ly, usedT] = hideIdleLabels
           ? [...quadPt(sx, sy, cx, cy, ex, ey, baseT), baseT]
           : pickClearLabelPt(sx, sy, cx, cy, ex, ey, baseT);
@@ -1191,6 +1187,10 @@
     let graphMode = opt.mode || (hasPeers || members.length >= 3 ? 'ring' : 'tree');
     let hideInactive = false;
     let showAllNodes = false;
+    const isMsgEnc = m => !!(m?.enc || /^（(?:该条代理消息|Codex 已加密)/.test(String(m?.text || '')));
+    const encTotal = msgs.filter(isMsgEnc).length;
+    const plainTotal = msgs.length - encTotal;
+    let plainOnly = encTotal > 0 && plainTotal > 0;
     let msgDir = 'all';       // all | out | in
     let msgQuery = '';
     let msgLimit = compact ? 40 : 100;
@@ -1381,26 +1381,24 @@
         boardHost.appendChild(thBox);
       }
 
-      let shown = msgs;
-      if (selected) {
-        shown = shown.filter(msg => {
-          const isOut = msg.from === selected;
-          const isIn = (msg.to || []).includes(selected);
-          return msgDir === 'out' ? isOut : msgDir === 'in' ? isIn : (isOut || isIn);
-        });
-      }
-      const qWords = ST.terms(msgQuery);
-      if (qWords.length) {
-        shown = shown.filter(msg => {
-          const hay = `${nameOf.get(msg.from) || msg.from} ${(msg.to || []).map(x => nameOf.get(x) || x).join(' ')} ${msg.text || ''}`.toLowerCase();
-          return qWords.every(w => hay.includes(w));
-        });
-      }
-
       const feedHeadRow = el('div', 'sw-feed-h');
-      const filtered = !!(selected || qWords.length);
-      feedHeadRow.appendChild(el('div', 'sw-sec-h', `${collab.is_swarm ? 'Swarm 留言板' : '代理通信记录'}（${shown.length}${filtered ? '/' + msgs.length : ''}）`));
+      feedHeadRow.appendChild(el('div', 'sw-sec-h', `${collab.is_swarm ? 'Swarm 留言板' : '代理通信记录'}（${msgs.length}）`));
       boardHost.appendChild(feedHeadRow);
+
+      if (encTotal > 0) {
+        const encBar = el('div', 'sw-enc-bar');
+        if (plainTotal > 0) {
+          encBar.appendChild(el('span', null, `共 ${msgs.length} 条通信：${plainTotal} 条含可读正文，${encTotal} 条正文由 Codex 服务端加密`));
+          const togPlain = el('button', 'sw-tag' + (plainOnly ? ' on' : ''), plainOnly ? `仅看明文 (${plainTotal})` : `含加密路由 (${msgs.length})`);
+          togPlain.type = 'button';
+          togPlain.title = '切换只看可读明文消息，或展开全部含加密路由记录';
+          togPlain.onclick = () => { plainOnly = !plainOnly; msgLimit = compact ? 40 : 100; paintFeed(); };
+          encBar.appendChild(togPlain);
+        } else {
+          encBar.appendChild(el('span', null, `本地记录了 ${encTotal} 条路由与时间（Codex 已服务端加密其正文内容）`));
+        }
+        boardHost.appendChild(encBar);
+      }
 
       if (msgs.length > 12) {
         const sInp = el('input', 'sub-filter sw-search');
@@ -1416,7 +1414,7 @@
 
       const paintMessagesOnly = () => {
         listWrap.textContent = '';
-        let cur = msgs;
+        let cur = plainOnly ? msgs.filter(m => !isMsgEnc(m)) : msgs;
         if (selected) {
           cur = cur.filter(msg => {
             const isOut = msg.from === selected;
@@ -1431,9 +1429,10 @@
             return qw.every(w => hay.includes(w));
           });
         }
-        feedHeadRow.firstChild.textContent = `${collab.is_swarm ? 'Swarm 留言板' : '代理通信记录'}（${cur.length}${(selected || qw.length) ? '/' + msgs.length : ''}）`;
+        const filtered = !!(selected || qw.length || plainOnly);
+        feedHeadRow.firstChild.textContent = `${collab.is_swarm ? 'Swarm 留言板' : '代理通信记录'}（${cur.length}${filtered ? '/' + msgs.length : ''}）`;
         if (!cur.length) {
-          listWrap.appendChild(el('p', 'sw-none', (selected || qw.length) ? '没有匹配的通信记录。' : '暂无通信记录。'));
+          listWrap.appendChild(el('p', 'sw-none', plainOnly && !qw.length ? '该筛选下暂无可读明文记录（可点击上方切换查看全部含加密路由）。' : ((selected || qw.length) ? '没有匹配的通信记录。' : '暂无通信记录。')));
           return;
         }
         const list = el('div', 'sw-board');
@@ -1451,7 +1450,7 @@
         const clampLen = compact ? 320 : 680;
         for (const msg of slice) {
           const rawTxt = String(msg.text || '');
-          const isEnc = rawTxt.startsWith('（该条代理消息') || rawTxt.startsWith('（Codex 已加密');
+          const isEnc = isMsgEnc(msg);
           const row = el('article', 'sw-msg' + (msg.kind === 'spawn' ? ' spawn' : '') + (isEnc ? ' enc' : ''));
           const mh = el('header');
           const fromName = nameOf.get(msg.from) || msg.from;
@@ -1467,6 +1466,8 @@
           if (msg.to?.length) {
             mh.appendChild(el('span', 'sw-to', '→ ' + msg.to.map(x => nameOf.get(x) || x).join(', ')));
           }
+          if (msg.msg_type === 'FINAL_ANSWER') mh.appendChild(el('span', 'sw-kind', '最终汇报'));
+          else if (msg.msg_type === 'NEW_TASK') mh.appendChild(el('span', 'sw-kind muted', '任务指派'));
           if (msg.seq) mh.appendChild(el('span', 'sw-seq', `#${msg.seq}`));
           if (msg.time) mh.appendChild(el('time', null, String(msg.time).slice(5, 19)));
           row.appendChild(mh);

@@ -18,7 +18,7 @@ import threading
 from . import providers
 from .util import file_stamp, load_json_dict
 
-SCHEMA = 20
+SCHEMA = 21
 BULK_MIN_FILES = 16
 BULK_MIN_BYTES = 8 * 1024 * 1024
 

@@ -342,10 +342,10 @@ class CodexTest(StoreCase):
         self.assertEqual(hints['spawn_agent'], 'inference: 跑推理检查')
         self.assertEqual(hints['send_message'], '/root/inference: 汇报进度')
         info = cat.info(s)
-        self.assertEqual(info['subagents'], [{'id': child_id, 'name': 'Hooke', 'model': 'GPT-6.2 Sol', 'cost': 0.00143}])
+        self.assertEqual(info['subagents'], [{'id': child_id, 'name': 'inference', 'model': 'GPT-6.2 Sol', 'cost': 0.00143}])
         page = render.session_page(s, c, render.ServerMode(cat.agents, cat.agent_labels), info=info)
         self.assertIn('href="/agent/%s"' % child_id, page)
-        self.assertIn('查看子代理（Hooke）→', page)
+        self.assertIn('查看子代理（inference）→', page)
         # Codex 子代理页自带模型、推理强度、用量与详情抽屉
         ag_info = cat.agent_info(child_id)
         self.assertEqual((ag_info['model'], ag_info['effort'], ag_info['agent_path'], ag_info['usage']['n']),
@@ -770,11 +770,11 @@ class CodexTest(StoreCase):
         ag_boyle = json.loads(get('/api/agent?id=' + boyle_tid)[1])
         self.assertEqual([x['id'] for x in ag_boyle['subagents']], [jr_tid])
         self.assertEqual([(p['id'], p['name'], p['sent'], p['recv'], p['total']) for p in ag_boyle['peers']],
-                         [(goodall_tid, 'Goodall', 2, 1, 3)])
+                         [(goodall_tid, 'explore', 2, 1, 3)])
         ag_goodall = json.loads(get('/api/agent?id=' + goodall_tid)[1])
         self.assertEqual(ag_goodall['subagents'], [])
         self.assertEqual([(p['id'], p['name'], p['sent'], p['recv'], p['total']) for p in ag_goodall['peers']],
-                         [(boyle_tid, 'Boyle', 1, 2, 3)])
+                         [(boyle_tid, 'models', 1, 2, 3)])
 
         # 4) /api/collab 与离线导出 #collab
         collab = json.loads(get('/api/collab?page=' + s.page)[1])
@@ -791,10 +791,33 @@ class CodexTest(StoreCase):
         root_tid = '01a29000-0000-7000-8000-000000000001'
         alpha_tid = '01a29000-1111-7000-8000-000000000011'
         beta_tid = '01a29000-2222-7000-8000-000000000022'
+        gamma_tid = '01a29000-3333-7000-8000-000000000033'
         fernet_spawn_a = 'gAAAAABp9xK7' + ('A1b2C3d4_-' * 12) + '=='
         fernet_spawn_b = 'gAAAAABp9xK8' + ('E5f6G7h8_-' * 12) + '=='
+        fernet_spawn_g = 'gAAAAABp9xK9' + ('R7s8T9u0_-' * 12) + '=='
         fernet_peer_ab = 'gAAAAABp9xL2' + ('J9k0L1m2_-' * 12) + '=='
+        fernet_peer_br = 'gAAAAABp9xL5' + ('U1v2W3x4_-' * 12) + '=='
         fernet_unrecv = 'gAAAAABp9xM9' + ('N3p4Q5r6_-' * 12) + '=='
+
+        final_body = '最终汇报第一段：完成 desktop_2 渲染管线审计。\n\n最终汇报第二段：全部测试通过。'
+        final_env = (
+            'Message Type: FINAL_ANSWER\n'
+            'Task name: /root/desktop_2\n'
+            'Sender: /root/desktop_2\n'
+            'Payload:\n' + final_body
+        )
+        empty_msg_env = (
+            'Message Type: MESSAGE\n'
+            'Task name: /root/desktop_2\n'
+            'Sender: /root/models\n'
+            'Payload:\n'
+        )
+        empty_task_env = (
+            'Message Type: NEW_TASK\n'
+            'Task name: /root/desktop_2\n'
+            'Sender: /root\n'
+            'Payload:\n'
+        )
 
         self.rollout([
             cx(0, 'session_meta', {'id': root_tid, 'cwd': 'C:\\work\\cxcipher'}),
@@ -802,60 +825,102 @@ class CodexTest(StoreCase):
             cx(2, 'response_item', {'type': 'message', 'role': 'user',
                                     'content': [{'type': 'input_text', 'text': '测试加密子代理通信净化'}]}),
             cx(3, 'response_item', {'type': 'function_call', 'name': 'spawn_agent', 'call_id': 'sp_a',
-                                    'arguments': json.dumps({'task_name': '/root/alpha', 'message': fernet_spawn_a})}),
+                                    'arguments': json.dumps({'task_name': '/root/models', 'message': fernet_spawn_a})}),
             cx(3, 'response_item', {'type': 'function_call_output', 'call_id': 'sp_a', 'output': alpha_tid}),
             cx(4, 'response_item', {'type': 'function_call', 'name': 'spawn_agent', 'call_id': 'sp_b',
-                                    'arguments': json.dumps({'task_name': '/root/beta', 'message': fernet_spawn_b})}),
+                                    'arguments': json.dumps({'task_name': '/root/desktop_2', 'message': fernet_spawn_b})}),
             cx(4, 'response_item', {'type': 'function_call_output', 'call_id': 'sp_b', 'output': beta_tid}),
-            # 发送给 beta 但接收方尚未落盘 agent_message 的孤立加密催办
+            cx(4, 'response_item', {'type': 'function_call', 'name': 'spawn_agent', 'call_id': 'sp_g',
+                                    'arguments': json.dumps({'message': fernet_spawn_g})}),
+            cx(4, 'response_item', {'type': 'function_call_output', 'call_id': 'sp_g', 'output': gamma_tid}),
+            # 发送给 desktop_2 但接收方尚未落盘 agent_message 的孤立加密催办
             cx(8, 'response_item', {'type': 'function_call', 'name': 'followup_task', 'call_id': 'fu_b',
-                                    'arguments': json.dumps({'target': '/root/beta', 'message': fernet_unrecv})}),
+                                    'arguments': json.dumps({'target': '/root/desktop_2', 'message': fernet_unrecv})}),
             cx(8, 'response_item', {'type': 'function_call_output', 'call_id': 'fu_b', 'output': 'ok'}),
-            cx(9, 'response_item', {'type': 'message', 'role': 'assistant',
-                                    'content': [{'type': 'output_text', 'text': '完成'}]}),
+            # 接收来自 desktop_2 的加密 MESSAGE 信封 + 明文 FINAL_ANSWER 信封（同方向不得互相冲抵！）
+            cx(8, 'response_item', {'type': 'agent_message', 'author': '/root/desktop_2', 'recipient': '/root',
+                                    'content': [{'type': 'input_text', 'text': empty_msg_env},
+                                                {'type': 'encrypted_content', 'encrypted_content': 'ENC_BLOB_1'}]}),
+            cx(9, 'response_item', {'type': 'agent_message', 'author': '/root/desktop_2', 'recipient': '/root',
+                                    'content': [{'type': 'input_text', 'text': final_env}]}),
+            cx(10, 'response_item', {'type': 'message', 'role': 'assistant',
+                                     'content': [{'type': 'output_text', 'text': '完成'}]}),
         ], name=root_tid)
 
         self.rollout([
             cx(3, 'session_meta', {'id': alpha_tid, 'cwd': 'C:\\work\\cxcipher', 'source': {'subagent': {'thread_spawn': {
-                'parent_thread_id': root_tid, 'agent_path': '/root/alpha', 'agent_nickname': 'Alpha'}}}}),
+                'parent_thread_id': root_tid, 'agent_path': '/root/models', 'agent_nickname': 'Boyle'}}}}),
             cx(4, 'response_item', {'type': 'message', 'role': 'user',
                                     'content': [{'type': 'input_text', 'text': 'Alpha 首问明文：审计存储引擎\n\n保持零回归'}]}),
             cx(5, 'response_item', {'type': 'function_call', 'name': 'send_message', 'call_id': 'sm_ab',
-                                    'arguments': json.dumps({'target': '/root/beta', 'message': fernet_peer_ab})}),
+                                    'arguments': json.dumps({'target': '/root/desktop_2', 'message': fernet_peer_ab})}),
             cx(5, 'response_item', {'type': 'function_call_output', 'call_id': 'sm_ab', 'output': 'sent'}),
         ], name=alpha_tid)
 
-        multiline_plain = '审计结论第一段：FTS5 detail=none 可省 100MB。\n\n审计结论第二段：用 LIKE 做精确复核。'
         self.rollout([
             cx(4, 'session_meta', {'id': beta_tid, 'cwd': 'C:\\work\\cxcipher', 'source': {'subagent': {'thread_spawn': {
-                'parent_thread_id': root_tid, 'agent_path': '/root/beta', 'agent_nickname': 'Beta'}}}}),
-            cx(4, 'response_item', {'type': 'message', 'role': 'user',
-                                    'content': [{'type': 'input_text', 'text': 'Beta 首问明文：复核检索精度'}]}),
-            cx(6, 'response_item', {'type': 'agent_message', 'author': '/root/alpha', 'recipient': '/root/beta',
-                                    'content': [{'type': 'input_text', 'text': multiline_plain}]}),
+                'parent_thread_id': root_tid, 'agent_path': '/root/desktop_2', 'agent_nickname': 'Locke'}}}}),
+            # 对应 spawn_agent 的初始加密 NEW_TASK 信封（不应额外生成重复 peer 边）
+            cx(4, 'response_item', {'type': 'agent_message', 'author': '/root', 'recipient': '/root/desktop_2',
+                                    'content': [{'type': 'input_text', 'text': empty_task_env},
+                                                {'type': 'encrypted_content', 'encrypted_content': 'ENC_TASK_0'}]}),
+            # 对应 models 发来的加密 MESSAGE 信封（与发送端 send_message 一对一合并为 1 条，绝不双计，且绝不泄露空 Payload: 信封头）
+            cx(6, 'response_item', {'type': 'agent_message', 'author': '/root/models', 'recipient': '/root/desktop_2',
+                                    'content': [{'type': 'input_text', 'text': empty_msg_env},
+                                                {'type': 'encrypted_content', 'encrypted_content': 'ENC_MSG_1'}]}),
+            cx(7, 'response_item', {'type': 'function_call', 'name': 'send_message', 'call_id': 'sm_br',
+                                    'arguments': json.dumps({'target': '/root', 'message': fernet_peer_br})}),
+            cx(7, 'response_item', {'type': 'function_call_output', 'call_id': 'sm_br', 'output': 'sent'}),
         ], name=beta_tid)
+
+        # 无自定义 agent_path 时优雅回退到 agent_nickname（Huygens）
+        self.rollout([
+            cx(4, 'session_meta', {'id': gamma_tid, 'cwd': 'C:\\work\\cxcipher', 'source': {'subagent': {'thread_spawn': {
+                'parent_thread_id': root_tid, 'agent_nickname': 'Huygens'}}}}),
+            cx(5, 'response_item', {'type': 'message', 'role': 'assistant',
+                                    'content': [{'type': 'output_text', 'text': '辅助完成'}]}),
+        ], name=gamma_tid)
 
         cat = self.open()
         s = {x.id: x for x in cat.sessions}['codex_' + root_tid]
         c = cat.content(s)
         all_hints = [t['hint'] for it in c['items'] if it['kind'] == 'tools' for t in it['tools']]
         self.assertTrue(all('gAAAAA' not in h for h in all_hints), all_hints)
-        self.assertEqual(all_hints, ['/root/alpha', '/root/beta', '/root/beta'])
+        self.assertEqual(all_hints, ['/root/models', '/root/desktop_2', '', '/root/desktop_2'])
         # 含工具检索绝不命中 Fernet 密文碎片
         self.assertEqual(cat.search('gAAAAABp9x', tools=True), [])
+
+        # 自定义 agent_path 末段名优先于随机科学家昵称；无 agent_path 时回退昵称
+        info = cat.info(s)
+        sub_names = {r['id']: r['name'] for r in info['subagents']}
+        self.assertEqual(sub_names, {alpha_tid: 'models', beta_tid: 'desktop_2', gamma_tid: 'Huygens'})
 
         cb = cat.collab(s)
         cb_dump = json.dumps(cb, ensure_ascii=False)
         self.assertNotIn('gAAAAA', cb_dump)
-        # spawn_agent 密文回退到子代理可读首问；send_message 密文与接收方多段明文 agent_message 合并为 1 条完整明文；无明文时显示加密提示
+        self.assertNotIn('Message Type:', cb_dump)
+        self.assertNotIn('Payload:', cb_dump)
+
+        # FINAL_ANSWER 剥离 4 行信封头保留纯多段明文（enc 未设，msg_type='FINAL_ANSWER'）
+        finals = [m for m in cb['messages'] if m.get('msg_type') == 'FINAL_ANSWER']
+        self.assertEqual(len(finals), 1)
+        self.assertEqual(finals[0]['text'], final_body)
+        self.assertFalse(finals[0].get('enc', False))
+
+        # MESSAGE / NEW_TASK 加密条携带 enc=True 与诚实说明，且与发送端密文一对一去重（models->desktop_2 为 1；desktop_2->root 为 1 加密 + 1 明文 = 2；root->desktop_2 为 1 followup）
+        enc_msgs = [m for m in cb['messages'] if m.get('enc')]
+        self.assertTrue(any(m.get('msg_type') == 'MESSAGE' and '代理消息正文' in m['text'] for m in enc_msgs))
+        self.assertTrue(any(m.get('msg_type') == 'NEW_TASK' and '任务指派正文' in m['text'] for m in enc_msgs))
         msg_texts = [m['text'] for m in cb['messages']]
         self.assertIn('Alpha 首问明文：审计存储引擎\n\n保持零回归', msg_texts)
-        self.assertIn(multiline_plain, msg_texts)
-        self.assertIn('（该条代理消息正文已被 Codex 加密）', msg_texts)
+
         peer_edges = {(e['from'], e['to']): e['count'] for e in cb['edges'] if e['kind'] == 'peer'}
         self.assertEqual(peer_edges[(alpha_tid, beta_tid)], 1)
+        self.assertEqual(peer_edges[(beta_tid, 'root')], 2)
         self.assertEqual(peer_edges[('root', beta_tid)], 1)
-        self.assertNotIn('gAAAAA', render.session_page(s, c, render.ServerMode(cat.agents, cat.agent_labels), info=cat.info(s)))
+        rendered = render.session_page(s, c, render.ServerMode(cat.agents, cat.agent_labels), info=info)
+        self.assertNotIn('gAAAAA', rendered)
+        self.assertNotIn('Payload:', rendered)
 
 
 class GeminiTest(StoreCase):

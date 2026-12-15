@@ -912,7 +912,7 @@ class Catalog:
                     if v in (None, '', {}, []):
                         continue
                     if k in ('cwd', 'acct', 'origin', 'source', 'parent', 'agent_path', 'agent_role', 'agent_name',
-                             'forked_from', 'meta_ts'):
+                             'agent_nick', 'forked_from', 'meta_ts'):
                         mctx.setdefault(k, v)
                     else:
                         mctx[k] = v
@@ -929,24 +929,30 @@ class Catalog:
                 agents[tid] = own_files[-1]
                 agent_files_by_id[tid] = own_files
                 agents_of[anc].extend(own_files)
-                lbl = (t.get('_agent_name') or ctx.get('agent_name') or t.get('name') or '').strip()
+                apath = (t.get('_agent_path') or ctx.get('agent_path') or '').strip()
+                nick = (t.get('_agent_nick') or t.get('agent_nickname') or ctx.get('agent_nick') or '').strip()
+                role = (ctx.get('agent_role') or t.get('_agent_role') or t.get('agent_role') or '').strip()
+                lbl = (codex_mod.agent_label(apath, nick, role)
+                       or t.get('_agent_name') or ctx.get('agent_name') or t.get('name') or '').strip()
                 if lbl:
                     agent_labels[tid] = lbl
-                apath = (t.get('_agent_path') or ctx.get('agent_path') or '').strip()
                 if apath:
                     agent_paths[anc][apath.lower()] = tid
                     short = apath.rsplit('/', 1)[-1].lower()
-                    if short:
+                    if short and short != 'root':
                         agent_paths[anc].setdefault(short, tid)
                 if lbl:
                     agent_paths[anc].setdefault(lbl.lower(), tid)
                     agent_paths[anc].setdefault('name:' + lbl.lower(), tid)
+                if nick:
+                    agent_paths[anc].setdefault(nick.lower(), tid)
+                    agent_paths[anc].setdefault('name:' + nick.lower(), tid)
                 direct_p = parent_of.get(tid) or ''
                 agent_meta[tid] = {
                     'model': t.get('model') or ctx.get('model') or '',
                     'effort': t.get('reasoning_effort') or ctx.get('effort') or '',
                     'state': '',
-                    'role': ctx.get('agent_role') or t.get('agent_role') or '',
+                    'role': role,
                     'path': apath,
                     'parent': direct_p if (direct_p and direct_p != anc and direct_p in codex_by_id) else '',
                     'origin': ctx.get('origin') or t.get('originator') or '',
@@ -1712,10 +1718,16 @@ class Catalog:
             if afs and afs[0]['src'] == 'codex':
                 fid_cutoffs.update(_segment_cutoffs(afs))
 
+        def enc_placeholder(mt):
+            if mt == 'NEW_TASK':
+                return '（Codex 已加密该条任务指派正文 · 本地仅保留路由与时间）'
+            return '（Codex 已加密该条代理消息正文 · 本地仅保留路由与时间）'
+
         calls_by_key = {}
         ordered_calls = []
         seen_notes = set()
-        incoming_notes = []
+        incoming_plain = []
+        incoming_cipher = []
         json_loads = json.loads
         for row in self.index.collab_events(list(fid_actor)):
             fid = row['file']
@@ -1745,6 +1757,7 @@ class Catalog:
                         'peer_to': extra.get('peer_to') or '',
                         'peer_msg': extra.get('peer_msg') or '',
                         'cipher': bool(extra.get('cipher')),
+                        'msg_type': extra.get('msg_type') or '',
                     }
                     if cid:
                         calls_by_key[(actor_aid, cid)] = entry
@@ -1762,12 +1775,16 @@ class Catalog:
                             if res_ags and not tu['rel']:
                                 tu['rel'] = 'spawn'
                 if d.get('origin') == 'peer':
-                    pmsg = trim_peer_text(d.get('peer_msg') or '')
-                    if not pmsg:
+                    is_ciph = bool(d.get('cipher'))
+                    mtype = d.get('msg_type') or ''
+                    pmsg = '' if is_ciph else trim_peer_text(d.get('peer_msg') or '')
+                    if not is_ciph and not pmsg:
                         raw_txt = '\n\n'.join(b[1] for b in (d.get('b') or ()) if b[0] == 'text')
                         pmsg = trim_peer_text(raw_txt)
-                    nkey = (actor_aid, rts, pmsg)
-                    if pmsg and nkey not in seen_notes:
+                    if not pmsg and not is_ciph:
+                        continue
+                    nkey = (actor_aid, row['off'], rts, mtype, pmsg)
+                    if nkey not in seen_notes:
                         seen_notes.add(nkey)
                         src_ep = resolve_ep(d.get('peer_from') or '')
                         dst_ep = resolve_ep(d.get('peer_to') or '')
@@ -1779,15 +1796,22 @@ class Catalog:
                             if len(cands) == 1:
                                 src_ep = cands[0]
                         if src_ep is not None and src_ep != dst_ep:
-                            incoming_notes.append((rts, src_ep, dst_ep, pmsg))
+                            if is_ciph:
+                                incoming_cipher.append((rts, src_ep, dst_ep, mtype))
+                            else:
+                                incoming_plain.append((rts, src_ep, dst_ep, pmsg, mtype))
 
         raw_spawn_msgs = []
         plain_out = collections.defaultdict(list)
         cipher_out = collections.defaultdict(list)
         plain_in = collections.defaultdict(list)
+        cipher_in = collections.defaultdict(list)
+        spawn_cipher_cnt = collections.Counter()
 
-        for ts_v, src_ep, dst_ep, pmsg in incoming_notes:
-            plain_in[(src_ep, dst_ep)].append((ts_v, pmsg))
+        for ts_v, src_ep, dst_ep, pmsg, mtype in incoming_plain:
+            plain_in[(src_ep, dst_ep)].append((ts_v, pmsg, mtype))
+        for ts_v, src_ep, dst_ep, mtype in incoming_cipher:
+            cipher_in[(src_ep, dst_ep)].append((ts_v, mtype))
 
         for tu in ordered_calls:
             rel = tu['rel']
@@ -1797,19 +1821,19 @@ class Catalog:
                 for tgt in targets:
                     if actor_aid and tgt not in parent_aid and not creates_cycle(tgt, actor_aid):
                         parent_aid[tgt] = actor_aid
+                    if tu['cipher']:
+                        spawn_cipher_cnt[(actor_aid, tgt)] += 1
                 if targets:
                     s_txt = tu['peer_msg']
                     if not s_txt and len(targets) == 1 and not (sw and sw.get('board')):
                         s_txt = self._agent_first_readable_prompt(targets[0], snap)
                     if not s_txt and not tu['cipher'] and tu['hint'] and not is_opaque_cipher(tu['hint']):
                         s_txt = tu['hint']
-                    if not s_txt and tu['cipher']:
-                        # 加密 spawn_agent 无可读首问时，若已有接收端明文往来则不输出纯路径占位，避免噪声卡片
-                        if not any(plain_in.get((actor_aid, t)) for t in targets):
-                            role = (snap.agent_meta.get(targets[0]) or {}).get('role') or '' if len(targets) == 1 else ''
-                            s_txt = ('派生子代理（%s）' % role) if role else '派生子代理'
                     if s_txt:
-                        raw_spawn_msgs.append((tu['ts'], actor_aid, targets, s_txt))
+                        raw_spawn_msgs.append((tu['ts'], actor_aid, targets, s_txt, False, tu['msg_type']))
+                    elif tu['cipher']:
+                        mt = tu['msg_type'] or 'NEW_TASK'
+                        raw_spawn_msgs.append((tu['ts'], actor_aid, targets, enc_placeholder(mt), True, mt))
             elif rel == 'peer':
                 targets = [x for x in tu['agents'] if x in ag_set and x != actor_aid]
                 if not targets and tu['peer_to']:
@@ -1819,37 +1843,60 @@ class Catalog:
                 for tgt in targets:
                     pair = (actor_aid, tgt)
                     if tu['peer_msg'] and not tu['cipher']:
-                        plain_out[pair].append((tu['ts'], tu['peer_msg']))
+                        plain_out[pair].append((tu['ts'], tu['peer_msg'], tu['msg_type']))
                     else:
                         h_clean = '' if is_opaque_cipher(tu['hint']) else tu['hint']
-                        cipher_out[pair].append((tu['ts'], h_clean, tu['cipher']))
+                        cipher_out[pair].append((tu['ts'], h_clean, tu['cipher'], tu['msg_type']))
 
-        # 明文优先合并：接收方有明文 agent_message 时优先采用明文并彻底丢弃发送方 Fernet 密文；仅在确实无任何明文时降级提示
+        # 明文/加密对账合并：
+        # 1) FINAL_ANSWER 始终作为独立明文回报输出（不冲抵同方向 send_message）；
+        # 2) 直发明文消息优先取更多的一侧；
+        # 3) 接收端加密信封（MESSAGE/NEW_TASK）先扣除对应 spawn_agent 产生的首条 NEW_TASK，再与发送端密文一对一去重合并
         raw_peer_msgs = []
-        for pair in dict.fromkeys(list(plain_out) + list(plain_in) + list(cipher_out)):
+        all_pairs = dict.fromkeys(list(plain_out) + list(plain_in) + list(cipher_out) + list(cipher_in))
+        for pair in all_pairs:
             src_aid, dst_aid = pair
             p_out = plain_out.get(pair, ())
-            p_in = plain_in.get(pair, ())
+            p_in_all = plain_in.get(pair, ())
             c_out = cipher_out.get(pair, ())
-            if p_out and not c_out:
-                chosen = p_out if len(p_out) >= len(p_in) else p_in
-                for ts_v, txt in chosen:
-                    raw_peer_msgs.append((ts_v, src_aid, [dst_aid], txt))
-            elif p_in:
-                for ts_v, txt in p_in:
-                    raw_peer_msgs.append((ts_v, src_aid, [dst_aid], txt))
-                for ts_v, txt in p_out:
-                    raw_peer_msgs.append((ts_v, src_aid, [dst_aid], txt))
-                for ts_v, h_clean, is_ciph in c_out[len(p_in):]:
-                    fallback = '（该条代理消息正文已被 Codex 加密）' if is_ciph else (h_clean or '（代理通信）')
-                    raw_peer_msgs.append((ts_v, src_aid, [dst_aid], fallback))
-            elif p_out:
-                for ts_v, txt in p_out:
-                    raw_peer_msgs.append((ts_v, src_aid, [dst_aid], txt))
-            elif c_out:
-                for ts_v, h_clean, is_ciph in c_out:
-                    fallback = '（该条代理消息正文已被 Codex 加密）' if is_ciph else (h_clean or '（代理通信）')
-                    raw_peer_msgs.append((ts_v, src_aid, [dst_aid], fallback))
+            c_in_all = cipher_in.get(pair, ())
+
+            p_in_final = [x for x in p_in_all if x[2] == 'FINAL_ANSWER']
+            p_in_msg = [x for x in p_in_all if x[2] != 'FINAL_ANSWER']
+
+            if p_out and not c_out and not c_in_all:
+                chosen = p_out if len(p_out) >= len(p_in_msg) else p_in_msg
+                for ts_v, txt, mt in chosen:
+                    raw_peer_msgs.append((ts_v, src_aid, [dst_aid], txt, False, mt))
+                covered_by_plain = len(p_in_msg)
+            else:
+                for ts_v, txt, mt in p_in_msg:
+                    raw_peer_msgs.append((ts_v, src_aid, [dst_aid], txt, False, mt))
+                for ts_v, txt, mt in p_out:
+                    raw_peer_msgs.append((ts_v, src_aid, [dst_aid], txt, False, mt))
+                covered_by_plain = len(p_in_msg)
+
+            sp_ciph_n = spawn_cipher_cnt.get(pair, 0)
+            in_nt = sum(1 for _, mt in c_in_all if mt == 'NEW_TASK')
+            out_nt = sum(1 for _, _, _, mt in c_out if mt == 'NEW_TASK')
+            drop_nt = min(sp_ciph_n, max(0, in_nt - out_nt))
+            c_in_peer = []
+            for ts_v, mt in c_in_all:
+                if drop_nt > 0 and mt == 'NEW_TASK':
+                    drop_nt -= 1
+                    continue
+                c_in_peer.append((ts_v, mt))
+
+            for ts_v, mt in c_in_peer:
+                raw_peer_msgs.append((ts_v, src_aid, [dst_aid], enc_placeholder(mt), True, mt))
+            for ts_v, h_clean, is_ciph, mt in c_out[len(c_in_peer) + covered_by_plain:]:
+                if is_ciph:
+                    raw_peer_msgs.append((ts_v, src_aid, [dst_aid], enc_placeholder(mt), True, mt))
+                else:
+                    raw_peer_msgs.append((ts_v, src_aid, [dst_aid], h_clean or '（代理通信）', False, mt))
+
+            for ts_v, txt, mt in p_in_final:
+                raw_peer_msgs.append((ts_v, src_aid, [dst_aid], txt, False, mt))
 
         is_swarm = bool(sw)
         members = []
@@ -1977,31 +2024,36 @@ class Catalog:
         # 补充非 Swarm（或 Swarm 之外通过 send_message 点对点发送）的通信与派生记录
         timed_events = []
         if not (is_swarm and sw.get('board')):
-            for ts_v, src_aid, dst_aids, txt in raw_spawn_msgs:
+            for ts_v, src_aid, dst_aids, txt, is_enc, mtype in raw_spawn_msgs:
                 s_mid = aid_to_mid.get(src_aid, root_mid)
                 d_mids = [aid_to_mid[d] for d in dst_aids if d in aid_to_mid]
                 if d_mids and txt:
-                    timed_events.append((ts_us(ts_v), ts_v, s_mid, d_mids, 'spawn', txt))
-        for ts_v, src_aid, dst_aids, txt in raw_peer_msgs:
+                    timed_events.append((ts_us(ts_v), ts_v, s_mid, d_mids, 'spawn', txt, is_enc, mtype))
+        for ts_v, src_aid, dst_aids, txt, is_enc, mtype in raw_peer_msgs:
             s_mid = aid_to_mid.get(src_aid, root_mid)
             d_mids = [aid_to_mid[d] for d in dst_aids if d in aid_to_mid and aid_to_mid[d] != s_mid]
             if d_mids:
                 for dm in d_mids:
                     peer_counts[(s_mid, dm)] += 1
-                timed_events.append((ts_us(ts_v), ts_v, s_mid, d_mids, 'peer', txt))
+                timed_events.append((ts_us(ts_v), ts_v, s_mid, d_mids, 'peer', txt, is_enc, mtype))
 
         if timed_events:
             timed_events.sort(key=lambda x: (x[0], x[1]))
             base_seq = len(messages)
-            for idx, (_us, ts_v, s_mid, d_mids, knd, txt) in enumerate(timed_events, 1):
-                messages.append({
+            for idx, (_us, ts_v, s_mid, d_mids, knd, txt, is_enc, mtype) in enumerate(timed_events, 1):
+                item = {
                     'seq': base_seq + idx,
                     'from': s_mid,
                     'to': d_mids,
                     'kind': knd,
                     'time': _fmt_collab_time(ts_v),
                     'text': txt,
-                })
+                }
+                if is_enc:
+                    item['enc'] = True
+                if mtype:
+                    item['msg_type'] = mtype
+                messages.append(item)
 
         edges = []
         for m in members:

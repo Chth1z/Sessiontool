@@ -8,7 +8,7 @@ import re
 import sqlite3
 import threading
 
-from . import gemini as gemini_mod
+from . import codex as codex_mod, gemini as gemini_mod
 from .util import file_stamp as _file_stamp, readonly_sqlite
 
 # 清单里只留用得到的字段：完整的记录带着几十 KB 的提示词快照，缓存起来没有意义
@@ -500,19 +500,28 @@ class Sources:
                                         cur.setdefault('_parent', ts['parent_thread_id'])
                                     if isinstance(ts.get('agent_path'), str) and ts['agent_path'].strip():
                                         cur.setdefault('_agent_path', ts['agent_path'].strip())
-                                    lbl = ts.get('agent_nickname') or ts.get('agent_role') or (
-                                        str(ts.get('agent_path') or '').rsplit('/', 1)[-1])
+                                    if isinstance(ts.get('agent_nickname'), str) and ts['agent_nickname'].strip():
+                                        cur.setdefault('_agent_nick', ts['agent_nickname'].strip())
+                                    if isinstance(ts.get('agent_role'), str) and ts['agent_role'].strip():
+                                        cur.setdefault('_agent_role', ts['agent_role'].strip())
+                                    lbl = codex_mod.agent_label(ts.get('agent_path'), ts.get('agent_nickname'), ts.get('agent_role'))
                                     if lbl:
-                                        cur.setdefault('_agent_name', str(lbl).strip())
+                                        cur.setdefault('_agent_name', lbl)
                             if r.get('attached_thread_parent_id'):
                                 cur.setdefault('_parent', r['attached_thread_parent_id'])
                             if isinstance(r.get('agent_path'), str) and r['agent_path'].strip():
                                 cur.setdefault('_agent_path', r['agent_path'].strip())
-                            if not cur.get('_agent_name'):
-                                lbl = r.get('agent_nickname') or r.get('agent_role') or (
-                                    str(r.get('agent_path') or '').rsplit('/', 1)[-1])
-                                if lbl:
-                                    cur['_agent_name'] = str(lbl).strip()
+                            if isinstance(r.get('agent_nickname'), str) and r['agent_nickname'].strip():
+                                cur.setdefault('_agent_nick', r['agent_nickname'].strip())
+                            if isinstance(r.get('agent_role'), str) and r['agent_role'].strip():
+                                cur.setdefault('_agent_role', r['agent_role'].strip())
+                            lbl_top = codex_mod.agent_label(
+                                cur.get('_agent_path') or r.get('agent_path'),
+                                cur.get('_agent_nick') or r.get('agent_nickname'),
+                                cur.get('_agent_role') or r.get('agent_role'),
+                            )
+                            if lbl_top:
+                                cur['_agent_name'] = lbl_top
                         try:
                             for parent_id, child_id in con.execute('SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges'):
                                 if parent_id and child_id:
